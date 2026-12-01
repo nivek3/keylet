@@ -7,6 +7,7 @@ use eframe::egui::{self, Id, TextEdit};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
+pub(super) const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
 pub(super) const SEED_CLIPBOARD_NOTICE: &str =
     "Clears after 60s while open. Other apps may keep a copy.";
 /// The phrase card starts at its content's height, then keeps its revealed height so
@@ -364,7 +365,7 @@ impl WalletApp {
                     });
                     ctx.request_repaint();
                 }
-                Err(_) => self.message = "Unable to copy the seed phrase.".into(),
+                Err(_) => self.message = SEED_COPY_ERROR.into(),
             }
         }
         if hide {

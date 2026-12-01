@@ -6,7 +6,6 @@ mod setup;
 mod wallets;
 
 use crate::catalog::Catalog;
-use crate::error::failure_message;
 use crate::theme;
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
@@ -135,6 +134,28 @@ fn page_scroll(stage: Stage) -> egui::ScrollArea {
 }
 
 impl WalletApp {
+    fn set_error(&mut self, error: Failure) {
+        self.message = match error {
+            Failure::Settings => {
+                "Unable to read authentication settings. Open Settings and save an option."
+            }
+            Failure::Mnemonic => "Check the seed phrase words and their order.",
+            Failure::Address => {
+                "The seed phrase, passphrase, or path doesn't match this Ethereum address."
+            }
+            Failure::PublicKey => {
+                "The seed phrase, passphrase, or path doesn't match this Ed25519 public key."
+            }
+            Failure::Duplicate => "That name already exists. The existing wallet was not changed.",
+            Failure::Configuration => {
+                "The app's signing or secure-input configuration is invalid. Rebuild with your Personal Team."
+            }
+            Failure::Authentication => "macOS authentication was not completed. Nothing was unlocked.",
+            _ => "Check the name, path, and passphrase. Nothing was saved.",
+        }
+        .into();
+    }
+
     fn prepare_authentication(&mut self) {
         self.revealed.clear();
         // Authentication can block the UI timer; clear our sensitive copy first.
@@ -386,7 +407,7 @@ impl eframe::App for WalletApp {
         if let Err(error) = self.secure_input.set(focused && contains_secrets) {
             self.wipe_draft();
             self.cli_result.set(Some(Err(error)));
-            self.message = failure_message(error).into();
+            self.set_error(error);
             self.stage = Stage::Fatal;
         }
         self.clipboard.tick(Instant::now());

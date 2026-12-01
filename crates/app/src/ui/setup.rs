@@ -1,9 +1,8 @@
 use super::phrase::{
-    MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, backup_buttons, backup_fields, phrase_card,
-    secret_field,
+    MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR, backup_buttons,
+    backup_fields, phrase_card, secret_field,
 };
 use super::{Session, Stage, WalletApp};
-use crate::error::failure_message;
 use crate::{
     catalog::Catalog,
     macos,
@@ -271,7 +270,7 @@ impl WalletApp {
                     self.message.clear();
                     self.stage = Stage::Secrets;
                 }
-                Err(e) => self.message = failure_message(e).into(),
+                Err(error) => self.set_error(error),
             }
         }
     }
@@ -313,7 +312,7 @@ impl WalletApp {
             && focused
             && let Err(error) = self.prepare()
         {
-            self.message = failure_message(error).into();
+            self.set_error(error);
         }
         if cancel {
             if self.session == Session::Import {
@@ -383,8 +382,11 @@ impl WalletApp {
             && let Some(pending) = &self.pending
         {
             match self.clipboard.copy(pending.phrase()) {
-                Ok(()) => ctx.request_repaint(),
-                Err(e) => self.message = failure_message(e).into(),
+                Ok(()) => {
+                    self.message.clear();
+                    ctx.request_repaint();
+                }
+                Err(_) => self.message = SEED_COPY_ERROR.into(),
             }
         }
         if next && focused {
@@ -428,12 +430,12 @@ impl WalletApp {
                 })
             };
             let result = confirmation.and_then(|()| self.save());
-            if let Err(e) = result {
-                self.message = if e == Failure::Input && !skip {
-                    "Check each word against its number. Nothing was saved.".into()
-                } else {
-                    failure_message(e).into()
-                };
+            match result {
+                Err(Failure::Input) if !skip => {
+                    self.message = "Check each word against its number. Nothing was saved.".into();
+                }
+                Err(error) => self.set_error(error),
+                Ok(()) => {}
             }
         }
         if cancel {

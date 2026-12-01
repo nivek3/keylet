@@ -10,7 +10,7 @@ use crate::theme;
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
     model::{
-        Curve, DEFAULT_ETH_PATH, DeletePlan, Failure, KeyRequest, PendingWallet, Result,
+        Curve, DEFAULT_ETH_PATH, DeletePlan, KeyRequest, PendingWallet, Result, WalletError,
         WalletSetup, WalletSummary,
     },
 };
@@ -246,7 +246,7 @@ impl WalletApp {
                 self.wallets = entries;
                 self.message.clear();
             }
-            Err(Failure::CatalogChanged) => {
+            Err(WalletError::CatalogChanged) => {
                 self.message =
                     "The wallet list changed during sync. Run Sync from Keychain again.".into();
             }
@@ -524,9 +524,9 @@ pub fn run(
             Ok(Box::new(app))
         }),
     )
-    .map_err(|_| Failure::Configuration)?;
+    .map_err(|_| WalletError::Configuration)?;
     if cli_mode {
-        outcome.take().unwrap_or(Err(Failure::Cancelled))
+        outcome.take().unwrap_or(Err(WalletError::Cancelled))
     } else {
         outcome.take().unwrap_or(Ok(()))
     }
@@ -881,11 +881,11 @@ mod tests {
     #[test]
     fn saved_wallet_reports_delivery_failure_without_claiming_save_failed() {
         assert_eq!(saved_message(true, Ok(())), "");
-        let message = saved_message(true, Err(Failure::Transport));
+        let message = saved_message(true, Err(WalletError::Transport));
         assert!(message.contains("Wallet saved in Keychain"));
         assert!(message.contains("Do not import it again"));
         assert!(!message.contains("Nothing was saved"));
-        let message = saved_message(false, Err(Failure::Transport));
+        let message = saved_message(false, Err(WalletError::Transport));
         assert!(message.contains("Sync from Keychain"));
         assert!(message.contains("could not be delivered"));
     }

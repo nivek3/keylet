@@ -1,6 +1,6 @@
 use super::WalletApp;
 use crate::{
-    model::{Failure, Result},
+    model::{Result, WalletError},
     theme,
 };
 use eframe::egui;
@@ -23,13 +23,13 @@ fn reload_setting(field: &mut String, write: Option<Result<()>>, read: Result<u6
 pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
     let minutes = minutes.trim();
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     minutes
         .parse::<u64>()
         .ok()
         .and_then(|value| value.checked_mul(60))
-        .ok_or(Failure::Input)
+        .ok_or(WalletError::Input)
 }
 
 impl WalletApp {
@@ -87,10 +87,10 @@ impl WalletApp {
 mod tests {
     #[test]
     fn partial_settings_save_displays_readback_and_marks_unknown_values() {
-        use crate::model::Failure;
+        use crate::model::WalletError;
         let mut field = String::from("90");
         assert_eq!(
-            super::reload_setting(&mut field, Some(Err(Failure::Settings)), Ok(300)),
+            super::reload_setting(&mut field, Some(Err(WalletError::Settings)), Ok(300)),
             "save failed. Current duration is 5 min"
         );
         assert_eq!(field, "5");
@@ -100,7 +100,7 @@ mod tests {
         );
         assert_eq!(field, "0");
         assert_eq!(
-            super::reload_setting(&mut field, None, Err(Failure::Settings)),
+            super::reload_setting(&mut field, None, Err(WalletError::Settings)),
             "save skipped. Current duration is unknown"
         );
         assert_eq!(field, "");

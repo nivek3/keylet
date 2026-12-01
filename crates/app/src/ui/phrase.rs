@@ -1,6 +1,6 @@
 use super::WalletApp;
 use crate::{
-    model::{Failure, Result},
+    model::{Result, WalletError},
     theme,
 };
 use eframe::egui::{self, Id, TextEdit};
@@ -55,7 +55,7 @@ impl BackupConfirmation {
         for word in &self.words {
             let word = word.trim();
             if word.is_empty() || word.len() > 8 || !word.bytes().all(|c| c.is_ascii_alphabetic()) {
-                return Err(Failure::Input);
+                return Err(WalletError::Input);
             }
             if !phrase.is_empty() {
                 phrase.push(' ');

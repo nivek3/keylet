@@ -7,8 +7,8 @@ use crate::{
     catalog::Catalog,
     macos,
     model::{
-        Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, Failure, PendingWallet, Result, StoredWallet,
-        WalletSetup, WalletSummary, check_passphrase, derive, normalize,
+        Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, PendingWallet, Result, StoredWallet,
+        WalletError, WalletSetup, WalletSummary, check_passphrase, derive, normalize,
     },
     theme::{self, WalletChoice},
 };
@@ -168,7 +168,11 @@ impl WalletApp {
 
     fn save(&mut self) -> Result<()> {
         self.prepare_authentication();
-        let wallet = self.pending.as_ref().ok_or(Failure::Input)?.for_save()?;
+        let wallet = self
+            .pending
+            .as_ref()
+            .ok_or(WalletError::Input)?
+            .for_save()?;
         let summary = WalletSummary::from_wallet(&self.name, wallet, &[])?;
         self.vault.insert(&summary, wallet)?;
         let indexed = Catalog::for_group(&self.vault.group)
@@ -316,7 +320,7 @@ impl WalletApp {
         }
         if cancel {
             if self.session == Session::Import {
-                self.cli_result.set(Some(Err(Failure::Cancelled)));
+                self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             self.back();
@@ -419,19 +423,19 @@ impl WalletApp {
             let confirmation = if skip {
                 self.pending
                     .as_mut()
-                    .ok_or(Failure::Input)
+                    .ok_or(WalletError::Input)
                     .map(PendingWallet::skip_backup)
             } else {
                 self.backup_confirmation.phrase().and_then(|phrase| {
                     self.pending
                         .as_mut()
-                        .ok_or(Failure::Input)?
+                        .ok_or(WalletError::Input)?
                         .confirm(&phrase)
                 })
             };
             let result = confirmation.and_then(|()| self.save());
             match result {
-                Err(Failure::Input) if !skip => {
+                Err(WalletError::Input) if !skip => {
                     self.message = "Check each word against its number. Nothing was saved.".into();
                 }
                 Err(error) => self.message = error.user_message().into(),

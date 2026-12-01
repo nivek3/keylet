@@ -1,4 +1,4 @@
-use crate::model::{Failure, Result, WalletSummary, validate_name};
+use crate::model::{Result, WalletError, WalletSummary, validate_name};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -31,9 +31,9 @@ impl Catalog {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
-        let home = std::env::var_os("HOME").ok_or(Failure::Catalog)?;
+        let home = std::env::var_os("HOME").ok_or(WalletError::Catalog)?;
         Ok(Self {
             path: PathBuf::from(home)
                 .join("Library/Application Support/Keylet")
@@ -44,7 +44,7 @@ impl Catalog {
 
     fn validate(mut names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
         if names.len() > 10000 {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
         for entry in &names {
             entry.validate()?;
@@ -62,26 +62,26 @@ impl Catalog {
         {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(Failure::Catalog),
+            Err(_) => return Err(WalletError::Catalog),
         };
         let mut bytes = Vec::new();
         file.take(1_048_577)
             .read_to_end(&mut bytes)
-            .map_err(|_| Failure::Catalog)?;
+            .map_err(|_| WalletError::Catalog)?;
         if bytes.len() > 1_048_576 {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
-        let entries = serde_json::from_slice(&bytes).map_err(|_| Failure::Catalog)?;
+        let entries = serde_json::from_slice(&bytes).map_err(|_| WalletError::Catalog)?;
         Self::validate(entries)
     }
 
     fn lock(&self) -> Result<File> {
-        let parent = self.path.parent().ok_or(Failure::Catalog)?;
+        let parent = self.path.parent().ok_or(WalletError::Catalog)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(|_| Failure::Catalog)?;
+            .map_err(|_| WalletError::Catalog)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -90,19 +90,19 @@ impl Catalog {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(parent.join("wallets.lock"))
-            .map_err(|_| Failure::Catalog)?;
+            .map_err(|_| WalletError::Catalog)?;
         // SAFETY: `lock` is an open file, so its descriptor is valid for this call.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
         Ok(lock)
     }
 
     fn write(&self, names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
         let names = Self::validate(names)?;
-        let bytes = serde_json::to_vec(&names).map_err(|_| Failure::Catalog)?;
+        let bytes = serde_json::to_vec(&names).map_err(|_| WalletError::Catalog)?;
         if bytes.len() > 1_048_576 {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
         self.write_bytes(&bytes)?;
         Ok(names)
@@ -111,7 +111,7 @@ impl Catalog {
     fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Failure::Catalog)?
+            .map_err(|_| WalletError::Catalog)?
             .as_nanos();
         let temp = self
             .path
@@ -121,11 +121,11 @@ impl Catalog {
             .create_new(true)
             .mode(0o600)
             .open(&temp)
-            .map_err(|_| Failure::Catalog)?;
+            .map_err(|_| WalletError::Catalog)?;
         let result = (|| {
-            file.write_all(bytes).map_err(|_| Failure::Catalog)?;
-            file.sync_all().map_err(|_| Failure::Catalog)?;
-            fs::rename(&temp, &self.path).map_err(|_| Failure::Catalog)
+            file.write_all(bytes).map_err(|_| WalletError::Catalog)?;
+            file.sync_all().map_err(|_| WalletError::Catalog)?;
+            fs::rename(&temp, &self.path).map_err(|_| WalletError::Catalog)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -143,7 +143,7 @@ impl Catalog {
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        validate_name(name).map_err(|_| Failure::Catalog)?;
+        validate_name(name).map_err(|_| WalletError::Catalog)?;
         let _lock = self.lock()?;
         let mut names = self.load()?;
         names.retain(|n| n.name != name);
@@ -158,7 +158,7 @@ impl Catalog {
         let entries = authenticated_entries()?;
         let _lock = self.lock()?;
         if self.revision()? != revision {
-            return Err(Failure::CatalogChanged);
+            return Err(WalletError::CatalogChanged);
         }
         self.write(entries)
     }
@@ -167,7 +167,7 @@ impl Catalog {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Failure::Catalog),
+            Err(_) => return Err(WalletError::Catalog),
         };
         Ok(Some(CatalogRevision {
             device: metadata.dev(),
@@ -200,7 +200,7 @@ mod tests {
                 Ok(vec![WalletSummary::named("stale-snapshot".into())])
             })
         });
-        assert_eq!(result, Err(Failure::CatalogChanged));
+        assert_eq!(result, Err(WalletError::CatalogChanged));
         assert_eq!(names(catalog.load().unwrap()), ["new-wallet"]);
         fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
@@ -241,12 +241,15 @@ mod tests {
             fs::metadata(&c.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(c.sync(|| Err(Failure::Cancelled)), Err(Failure::Cancelled));
+        assert_eq!(
+            c.sync(|| Err(WalletError::Cancelled)),
+            Err(WalletError::Cancelled)
+        );
         assert_eq!(names(c.load().unwrap()), ["first", "second"]);
         c.remove("first").unwrap();
         assert_eq!(names(c.load().unwrap()), ["second"]);
         fs::write(&c.path, b"invalid metadata").unwrap();
-        assert_eq!(c.load(), Err(Failure::Catalog));
+        assert_eq!(c.load(), Err(WalletError::Catalog));
         assert!(c.upsert(WalletSummary::named("third".into())).is_err());
         assert_eq!(
             names(
@@ -281,12 +284,12 @@ mod tests {
         });
         assert_eq!(c.load().unwrap().len(), 8);
         fs::write(&c.path, br#"["../bad"]"#).unwrap();
-        assert_eq!(c.load(), Err(Failure::Catalog));
+        assert_eq!(c.load(), Err(WalletError::Catalog));
         fs::write(&c.path, vec![b' '; 1_048_577]).unwrap();
-        assert_eq!(c.load(), Err(Failure::Catalog));
+        assert_eq!(c.load(), Err(WalletError::Catalog));
         let link = c.path.with_file_name("link.json");
         std::os::unix::fs::symlink(&c.path, &link).unwrap();
-        assert_eq!(Catalog { path: link }.load(), Err(Failure::Catalog));
+        assert_eq!(Catalog { path: link }.load(), Err(WalletError::Catalog));
         assert!(Catalog::for_group("../bad").is_err());
         fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
     }

@@ -1,5 +1,5 @@
 use super::{Session, WalletApp};
-use crate::{catalog::Catalog, model::Failure, theme};
+use crate::{catalog::Catalog, model::WalletError, theme};
 use eframe::egui::{self, ViewportCommand};
 use std::io::Write;
 
@@ -62,7 +62,7 @@ impl WalletApp {
         }
         if cancel {
             if self.session == Session::Delete {
-                self.cli_result.set(Some(Err(Failure::Cancelled)));
+                self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
                 self.return_to_wallets();
@@ -81,7 +81,7 @@ impl WalletApp {
         let result = self
             .deletion
             .as_mut()
-            .ok_or(Failure::Input)
+            .ok_or(WalletError::Input)
             .and_then(|plan| {
                 plan.execute(|name| {
                     vault.delete_authenticated(name)?;

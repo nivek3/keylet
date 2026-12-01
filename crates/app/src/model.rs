@@ -3,7 +3,7 @@ pub use wallet_crypto::Curve;
 use wallet_crypto::{DeriveError, PublicKey, Seed, encode_hex};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub use crate::error::{Failure, Result};
+pub use crate::error::{Result, WalletError};
 
 #[derive(Serialize, Deserialize)]
 pub struct KeyRequest {
@@ -18,7 +18,7 @@ impl KeyRequest {
         if self.curve.valid_wallet_path(&self.path) {
             Ok(())
         } else {
-            Err(Failure::Input)
+            Err(WalletError::Input)
         }
     }
 
@@ -33,7 +33,7 @@ impl KeyRequest {
             || !expected.starts_with("0x")
             || !expected[2..].bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         Ok(())
     }
@@ -43,7 +43,7 @@ pub fn validate_name(name: &str) -> Result<()> {
     if wallet_crypto::valid_wallet_name(name) {
         Ok(())
     } else {
-        Err(Failure::Input)
+        Err(WalletError::Input)
     }
 }
 
@@ -56,7 +56,7 @@ pub struct DeletePlan {
 impl DeletePlan {
     pub fn new(mut names: Vec<String>) -> Result<Self> {
         if names.is_empty() {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         for name in &names {
             validate_name(name)?;
@@ -72,7 +72,7 @@ impl DeletePlan {
 
     pub fn execute(&mut self, mut delete: impl FnMut(&str) -> Result<()>) -> Result<()> {
         if !self.confirmed || self.remaining.is_empty() {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         self.confirmed = false;
         // Keep the confirmed snapshot; a failure stops before touching any later names.
@@ -139,7 +139,7 @@ impl WalletSummary {
     /// Covers the wallet name, curves, paths and public addresses in their serialized order.
     pub fn fingerprint(&self) -> Result<[u8; 32]> {
         use sha3::{Digest, Sha3_256};
-        let bytes = serde_json::to_vec(self).map_err(|_| Failure::Catalog)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| WalletError::Catalog)?;
         Ok(Sha3_256::digest(bytes).into())
     }
 
@@ -248,7 +248,7 @@ impl WalletSummary {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_name(&self.name).map_err(|_| Failure::Catalog)?;
+        validate_name(&self.name).map_err(|_| WalletError::Catalog)?;
         let ethereum = |eth: &String| {
             eth.len() == 42
                 && eth.starts_with("0x")
@@ -295,7 +295,7 @@ impl WalletSummary {
                     || !self.solana_accounts.is_empty()
                     || !self.saved_accounts.is_empty()))
         {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
         if self.ethereum_accounts.len() > limit
             || self.solana_accounts.len() > limit
@@ -304,12 +304,12 @@ impl WalletSummary {
             || !self.solana_accounts.iter().all(solana)
             || !self.saved_accounts.iter().all(saved)
         {
-            return Err(Failure::Catalog);
+            return Err(WalletError::Catalog);
         }
         match (&self.ethereum_address, &self.solana_address) {
             (None, None) => Ok(()),
             (Some(eth), Some(sol)) if ethereum(eth) && solana(sol) => Ok(()),
-            _ => Err(Failure::Catalog),
+            _ => Err(WalletError::Catalog),
         }
     }
 
@@ -369,9 +369,9 @@ impl WalletSeed {
         };
         if expected.is_some_and(|value| !identifier.eq_ignore_ascii_case(value)) {
             return Err(if request.curve == Curve::Secp256k1 {
-                Failure::Address
+                WalletError::Address
             } else {
-                Failure::PublicKey
+                WalletError::PublicKey
             });
         }
         Ok(Derived {
@@ -385,19 +385,19 @@ impl WalletSeed {
 
 fn check_wallet(wallet: &StoredWallet) -> Result<()> {
     if wallet.version != 1 {
-        return Err(Failure::Corrupt);
+        return Err(WalletError::Corrupt);
     }
     if wallet.mnemonic.is_empty() || wallet.mnemonic.len() > 4096 || wallet.passphrase.len() > 4096
     {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     Ok(())
 }
 
-fn derive_failure(error: DeriveError) -> Failure {
+fn derive_failure(error: DeriveError) -> WalletError {
     match error {
-        DeriveError::InvalidMnemonic => Failure::Mnemonic,
-        DeriveError::InvalidPath | DeriveError::DerivationFailed => Failure::Derivation,
+        DeriveError::InvalidMnemonic => WalletError::Mnemonic,
+        DeriveError::InvalidPath | DeriveError::DerivationFailed => WalletError::Derivation,
     }
 }
 
@@ -422,15 +422,15 @@ impl SignerKey {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self> {
-        let (&tag, secret) = data.split_first().ok_or(Failure::Corrupt)?;
+        let (&tag, secret) = data.split_first().ok_or(WalletError::Corrupt)?;
         let curve = match tag {
             Self::ED25519_TAG => Curve::Ed25519,
             Self::SECP256K1_TAG => Curve::Secp256k1,
-            _ => return Err(Failure::Corrupt),
+            _ => return Err(WalletError::Corrupt),
         };
         let key = Self {
             curve,
-            secret: Zeroizing::new(secret.try_into().map_err(|_| Failure::Corrupt)?),
+            secret: Zeroizing::new(secret.try_into().map_err(|_| WalletError::Corrupt)?),
         };
         key.validate()?;
         Ok(key)
@@ -440,7 +440,7 @@ impl SignerKey {
         if self.curve == Curve::Secp256k1
             && wallet_crypto::secp256k1_public_key(&self.secret).is_none()
         {
-            return Err(Failure::Corrupt);
+            return Err(WalletError::Corrupt);
         }
         Ok(())
     }
@@ -449,7 +449,7 @@ impl SignerKey {
 /// Copy the key at a wallet path into a standalone signer key.
 pub fn derive_signer(wallet: &StoredWallet, curve: Curve, path: &str) -> Result<SignerKey> {
     if !curve.valid_signer_path(path) {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     check_wallet(wallet)?;
     let (secret, _) = wallet_crypto::derive(&wallet.mnemonic, &wallet.passphrase, curve, path)
@@ -473,7 +473,7 @@ pub fn derive(
 
 pub fn check_passphrase(passphrase: &str, confirmation: &str, empty: bool) -> Result<()> {
     if passphrase.len() > 4096 || confirmation.len() > 4096 {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     if if empty {
         passphrase.is_empty() && confirmation.is_empty()
@@ -482,7 +482,7 @@ pub fn check_passphrase(passphrase: &str, confirmation: &str, empty: bool) -> Re
     } {
         Ok(())
     } else {
-        Err(Failure::Input)
+        Err(WalletError::Input)
     }
 }
 
@@ -516,7 +516,7 @@ impl PendingWallet {
         if self.ready_to_save {
             Ok(())
         } else {
-            Err(Failure::Input)
+            Err(WalletError::Input)
         }
     }
 
@@ -528,7 +528,7 @@ impl PendingWallet {
         if self.ready_to_save {
             Ok(&self.wallet)
         } else {
-            Err(Failure::Input)
+            Err(WalletError::Input)
         }
     }
 }
@@ -577,19 +577,19 @@ mod tests {
         let mut called = Vec::new();
         assert_eq!(
             plan.execute(|_| panic!("unconfirmed deletion")),
-            Err(Failure::Input)
+            Err(WalletError::Input)
         );
         plan.confirmed = true;
         assert_eq!(
             plan.execute(|name| {
                 called.push(name.to_owned());
                 if name == "b" {
-                    Err(Failure::Authentication)
+                    Err(WalletError::Authentication)
                 } else {
                     Ok(())
                 }
             }),
-            Err(Failure::Authentication)
+            Err(WalletError::Authentication)
         );
         assert_eq!(called, ["a", "b"]);
         assert_eq!(plan.deleted, 1);
@@ -597,7 +597,7 @@ mod tests {
         assert!(!plan.confirmed);
         assert_eq!(
             plan.execute(|_| panic!("retry requires new confirmation")),
-            Err(Failure::Input)
+            Err(WalletError::Input)
         );
         plan.confirmed = true;
         plan.execute(|name| {
@@ -611,8 +611,8 @@ mod tests {
         let mut cancelled = DeletePlan::new(vec!["kept".into()]).unwrap();
         cancelled.confirmed = true;
         assert_eq!(
-            cancelled.execute(|_| Err(Failure::Cancelled)),
-            Err(Failure::Cancelled)
+            cancelled.execute(|_| Err(WalletError::Cancelled)),
+            Err(WalletError::Cancelled)
         );
         assert_eq!(cancelled.remaining, ["kept"]);
         assert_eq!(cancelled.deleted, 0);
@@ -629,12 +629,12 @@ mod tests {
     #[test]
     fn path_name_and_public_identifier_boundaries() {
         for name in ["", "x\n", "-x", "钱包", &"x".repeat(65)] {
-            assert_eq!(validate_name(name), Err(Failure::Input));
+            assert_eq!(validate_name(name), Err(WalletError::Input));
         }
         for path in ["m", "m/0'/1", "m/2147483648'", "m/0'\n", "m//0'"] {
             assert_eq!(
                 request(Curve::Ed25519, path).validate(),
-                Err(Failure::Input)
+                Err(WalletError::Input)
             );
         }
         for path in [
@@ -644,7 +644,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(Curve::Secp256k1, path).validate(),
-                Err(Failure::Input)
+                Err(WalletError::Input)
             );
         }
         assert!(serde_json::from_str::<KeyRequest>(r#"{"name":"x","path":"m/0'"}"#).is_err());
@@ -884,7 +884,7 @@ mod tests {
                 &request(Curve::Ed25519, "m/0'"),
                 Some(&format!("0x{}", "0".repeat(64)))
             ),
-            Err(Failure::PublicKey)
+            Err(WalletError::PublicKey)
         ));
         assert!(matches!(
             derive(
@@ -892,7 +892,7 @@ mod tests {
                 &request(Curve::Secp256k1, "m/44'/60'/0'/0/0"),
                 Some(&pair.identifier)
             ),
-            Err(Failure::Address)
+            Err(WalletError::Address)
         ));
     }
 

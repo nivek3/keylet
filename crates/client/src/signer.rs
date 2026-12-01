@@ -10,12 +10,12 @@ use k256::ecdsa::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     io::Write,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -73,36 +73,111 @@ struct Session {
     last_used: Instant,
 }
 
-// One session per signer and TTL; never caches signatures or failures.
-static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, Session>>> = OnceLock::new();
+// A present key with no session reserves a slot while a caller uses or closes its helper.
+#[derive(Default)]
+struct SessionPool {
+    slots: Mutex<HashMap<SessionKey, Option<Session>>>,
+    available: Condvar,
+}
 
-/// Bounds retained helper processes. Other sessions close when their app process
-/// exited or when they have been idle longer than their `authTTL`: the window
-/// starts at authentication, before the last use, so it has already ended. If
-/// `keep` needs a new session, the least recently used ones close to make room.
-fn prune(sessions: &mut HashMap<SessionKey, Session>, keep: &SessionKey, now: Instant) {
-    sessions.retain(|key, session| {
-        if key == keep {
-            return true;
+static SESSIONS: OnceLock<SessionPool> = OnceLock::new();
+
+struct SessionLease<'a> {
+    pool: &'a SessionPool,
+    key: &'a SessionKey,
+    session: Option<Session>,
+}
+
+impl Drop for SessionLease<'_> {
+    fn drop(&mut self) {
+        let mut slots = self
+            .pool
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = self.session.take() {
+            slots.insert(self.key.clone(), Some(session));
+        } else {
+            slots.remove(self.key);
         }
-        let running = matches!(session.process.child.try_wait(), Ok(None));
-        let expired = key.ttl.is_some_and(|ttl| {
-            now.saturating_duration_since(session.last_used) > Duration::from_secs(ttl)
-        });
-        running && !expired
-    });
-    if sessions.contains_key(keep) {
-        return;
+        self.pool.available.notify_all();
     }
-    while sessions.len() >= MAX_SESSIONS {
-        let Some(oldest) = sessions
-            .iter()
-            .min_by_key(|(_, session)| session.last_used)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        sessions.remove(&oldest);
+}
+
+/// Prefer a dead or expired idle helper. Otherwise make room with the oldest idle helper.
+fn idle_session_to_close(
+    slots: &mut HashMap<SessionKey, Option<Session>>,
+    key: &SessionKey,
+) -> Option<SessionKey> {
+    let now = Instant::now();
+    let needs_room = slots.len() >= MAX_SESSIONS && !slots.contains_key(key);
+    let mut oldest = None;
+    for (other, slot) in slots {
+        let Some(session) = slot else { continue };
+        if other == key {
+            continue;
+        }
+        if !matches!(session.process.child.try_wait(), Ok(None))
+            || other
+                .ttl
+                .is_some_and(|ttl| now.duration_since(session.last_used) > Duration::from_secs(ttl))
+        {
+            return Some(other.clone());
+        }
+        if needs_room && oldest.is_none_or(|(_, last)| session.last_used < last) {
+            oldest = Some((other, session.last_used));
+        }
+    }
+    oldest.map(|(other, _)| other.clone())
+}
+
+impl SessionPool {
+    fn checkout<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        cancelled: &impl Fn() -> bool,
+    ) -> BridgeResult<SessionLease<'a>> {
+        loop {
+            if cancelled() {
+                return Err("CANCELLED");
+            }
+            let mut slots = self.slots.lock().map_err(|_| "KEYCHAIN_ERROR")?;
+            if let Some(retire) = idle_session_to_close(&mut slots, key) {
+                let session = slots.get_mut(&retire).and_then(Option::take);
+                drop(slots);
+                // Count this helper against the limit until its child has been reaped.
+                let closing = SessionLease {
+                    pool: self,
+                    key: &retire,
+                    session: None,
+                };
+                drop(session);
+                drop(closing);
+                continue;
+            }
+            let has_room = slots.len() < MAX_SESSIONS;
+            let session = match slots.entry(key.clone()) {
+                Entry::Occupied(mut entry) if entry.get().is_some() => entry.get_mut().take(),
+                Entry::Vacant(entry) if has_room => {
+                    entry.insert(None);
+                    None
+                }
+                _ => {
+                    // Cancellation is a polled callback and cannot signal this condition variable.
+                    drop(
+                        self.available
+                            .wait_timeout(slots, Duration::from_millis(50))
+                            .map_err(|_| "KEYCHAIN_ERROR")?,
+                    );
+                    continue;
+                }
+            };
+            return Ok(SessionLease {
+                pool: self,
+                key,
+                session,
+            });
+        }
     }
 }
 
@@ -211,53 +286,38 @@ fn sign_with(
         name,
         ttl,
     };
-    let mut sessions = SESSIONS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| "KEYCHAIN_ERROR")?;
-    if cancelled() {
-        return Err("CANCELLED");
-    }
-    prune(&mut sessions, &key, Instant::now());
-    let alive = match sessions.get_mut(&key) {
-        Some(session) => session
+    let mut lease = SESSIONS
+        .get_or_init(SessionPool::default)
+        .checkout(&key, &cancelled)?;
+    let mut cached = lease.session.take();
+    if let Some(session) = &mut cached
+        && session
             .process
             .child
             .try_wait()
             .map_err(|_| "TRANSPORT_ERROR")?
-            .is_none(),
-        None => false,
-    };
-    if !alive {
-        sessions.remove(&key);
+            .is_some()
+    {
+        cached = None;
+    }
+    let mut process = if let Some(session) = cached {
+        session.process
+    } else {
         let mut args = vec!["signer".to_owned(), "session".to_owned(), key.name.clone()];
         if let Some(ttl) = key.ttl {
             args.extend(["--ttl".to_owned(), ttl.to_string()]);
         }
-        let process = HelperProcess::start(&key.helper, &args, true)?;
-        sessions.insert(
-            key.clone(),
-            Session {
-                process,
-                last_used: Instant::now(),
-            },
-        );
-    }
-    let session = sessions.get_mut(&key).ok_or("TRANSPORT_ERROR")?;
+        HelperProcess::start(&key.helper, &args, true)?
+    };
     let frame = json!({ "payload": encode_hex(&payload) });
-    let result = session
-        .process
-        .write_line(&frame.to_string())
-        .and_then(|()| session.process.read_line(TIMEOUT, &cancelled))
-        .and_then(|(line, err)| parse_signature(&key.name, &payload, &line, &err));
-    match result {
-        Ok(_) => session.last_used = Instant::now(),
-        // The app ends a session on any error; start fresh on the next call.
-        Err(_) => {
-            sessions.remove(&key);
-        }
-    }
-    result
+    process.write_line(&frame.to_string())?;
+    let (line, err) = process.read_line(TIMEOUT, &cancelled)?;
+    let signature = parse_signature(&key.name, &payload, &line, &err)?;
+    lease.session = Some(Session {
+        process,
+        last_used: Instant::now(),
+    });
+    Ok(signature)
 }
 
 fn public_key_with(
@@ -664,7 +724,7 @@ mod tests {
     static SESSION_TESTS: Mutex<()> = Mutex::new(());
 
     fn helper_sessions(helper: &Path) -> Vec<Option<u64>> {
-        let sessions = SESSIONS.get().unwrap().lock().unwrap();
+        let sessions = SESSIONS.get().unwrap().slots.lock().unwrap();
         let mut ttls: Vec<_> = sessions
             .keys()
             .filter(|key| key.helper == helper)
@@ -672,6 +732,88 @@ mod tests {
             .collect();
         ttls.sort();
         ttls
+    }
+
+    #[test]
+    fn busy_sessions_keep_their_slots_and_waiters_can_cancel() {
+        let pool = SessionPool::default();
+        let keys: Vec<_> = (0..=MAX_SESSIONS)
+            .map(|index| SessionKey {
+                helper: PathBuf::from("helper"),
+                name: index.to_string(),
+                ttl: None,
+            })
+            .collect();
+        let mut leases: Vec<_> = keys[..MAX_SESSIONS]
+            .iter()
+            .map(|key| pool.checkout(key, &|| false).unwrap())
+            .collect();
+
+        // Both the same key and a ninth key must wait. Neither may evict a busy signer.
+        for key in [&keys[0], &keys[MAX_SESSIONS]] {
+            let polled = std::cell::Cell::new(false);
+            assert_eq!(
+                pool.checkout(key, &|| polled.replace(true)).err(),
+                Some("CANCELLED")
+            );
+        }
+        drop(leases.pop());
+        let extra = pool.checkout(&keys[MAX_SESSIONS], &|| false).unwrap();
+        assert_eq!(pool.slots.lock().unwrap().len(), MAX_SESSIONS);
+        drop(extra);
+    }
+
+    #[test]
+    fn another_signer_can_finish_while_a_session_waits_for_authentication() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let _serial = SESSION_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let response = ed_response("ready", &[1]);
+        let (root, helper) = fixture(&format!(
+            r#"while read -r line; do
+    if [ "$3" = waiting ]; then
+        touch "$0.waiting"
+        read -r release || exit 1
+    fi
+    echo '{response}'
+done"#
+        ));
+        let sign = |name, cancelled: &dyn Fn() -> bool| {
+            sign_with(
+                &json!({"name": name, "payload": "0x01"}),
+                || Ok(helper.clone()),
+                cancelled,
+            )
+        };
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancelled = || stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| sign("waiting", &cancelled));
+            while !helper.with_extension("sh.waiting").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "waiting helper did not receive its request"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (tx, rx) = mpsc::channel();
+            let signing = scope.spawn(move || tx.send(sign("ready", &|| false)).unwrap());
+            let ready = rx.recv_timeout(Duration::from_secs(3));
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(waiting.join().unwrap().err(), Some("CANCELLED"));
+            signing.join().unwrap();
+            assert_eq!(
+                ready.expect("independent signer was blocked").unwrap().name,
+                "ready"
+            );
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

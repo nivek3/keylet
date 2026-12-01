@@ -300,15 +300,14 @@ fn sign_with(
     {
         cached = None;
     }
-    let mut process = match cached {
-        Some(session) => session.process,
-        None => {
-            let mut args = vec!["signer".to_owned(), "session".to_owned(), key.name.clone()];
-            if let Some(ttl) = key.ttl {
-                args.extend(["--ttl".to_owned(), ttl.to_string()]);
-            }
-            HelperProcess::start(&key.helper, &args, true)?
+    let mut process = if let Some(session) = cached {
+        session.process
+    } else {
+        let mut args = vec!["signer".to_owned(), "session".to_owned(), key.name.clone()];
+        if let Some(ttl) = key.ttl {
+            args.extend(["--ttl".to_owned(), ttl.to_string()]);
         }
+        HelperProcess::start(&key.helper, &args, true)?
     };
     let frame = json!({ "payload": encode_hex(&payload) });
     process.write_line(&frame.to_string())?;
@@ -804,10 +803,11 @@ done"#
                 thread::sleep(Duration::from_millis(5));
             }
             let (tx, rx) = mpsc::channel();
-            scope.spawn(move || tx.send(sign("ready", &|| false)).unwrap());
+            let signing = scope.spawn(move || tx.send(sign("ready", &|| false)).unwrap());
             let ready = rx.recv_timeout(Duration::from_secs(3));
             stop.store(true, Ordering::Relaxed);
             assert_eq!(waiting.join().unwrap().err(), Some("CANCELLED"));
+            signing.join().unwrap();
             assert_eq!(
                 ready.expect("independent signer was blocked").unwrap().name,
                 "ready"

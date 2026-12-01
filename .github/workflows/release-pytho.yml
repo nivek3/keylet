@@ -1,0 +1,79 @@
+name: Release Python
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Prepare verified wheels without publishing to PyPI'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-python-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Collect the wheels tested by Checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml \
+            --branch main --commit "$(git rev-parse HEAD)" --status success \
+            --json databaseId,event --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0].databaseId // empty')
+          if [[ -z "$run_id" ]]; then
+            echo "::error::No successful Checks run on main for $RELEASE_TAG."
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/dist"
+          for arch in arm64 x86_64; do
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name "keylet-py-$arch" --dir "$RUNNER_TEMP/$arch"
+            wheel="keylet_py-${RELEASE_TAG#v}-cp310-abi3-macosx_14_0_${arch}.whl"
+            cp "$RUNNER_TEMP/$arch/$wheel" "$RUNNER_TEMP/dist/$wheel"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: keylet-py-${{ inputs.tag }}
+          path: ${{ runner.temp }}/dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: prepare
+    if: ${{ !inputs.draft }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/keylet-py/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: keylet-py-${{ inputs.tag }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1

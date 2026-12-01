@@ -80,3 +80,9 @@ maturin build --release
 ```
 
 Install the resulting wheel in a separate virtual environment and run `tests/test_installed.py` with its Python interpreter. The fixture tests use a development wheel built with `maturin build --profile dev`. Install it in a separate environment and run `tests/test_fixture.py`. The fixture tests use public keys and a simulated helper, so they require no App or wallet. The release wheel omits the fixture entry point.
+
+## Publish a release
+
+Run **Release Python** from GitHub Actions with an existing tag such as `v0.2.0`. The tag must point to a commit with a successful **Checks** run on `main` and available wheel artifacts for both macOS architectures. The default draft run collects the tested wheels and checks their filenames against the tag. Clear **draft** to publish those wheels to PyPI.
+
+Before the first workflow upload, configure a GitHub Trusted Publisher in the PyPI settings for `keylet-py` with owner `nivek3`, repository `keylet`, workflow `release-pytho.yml`, and environment `pypi`.

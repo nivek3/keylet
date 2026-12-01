@@ -85,4 +85,4 @@ Install the resulting wheel in a separate virtual environment and run `tests/tes
 
 Run **Release Python** from GitHub Actions with an existing tag such as `v0.2.0`. The tag must point to a commit with a successful **Checks** run on `main` and available wheel artifacts for both macOS architectures. The default draft run collects the tested wheels and checks their filenames against the tag. Clear **draft** to publish those wheels to PyPI.
 
-Before the first workflow upload, configure a GitHub Trusted Publisher in the PyPI settings for `keylet-py` with owner `nivek3`, repository `keylet`, workflow `release-pytho.yml`, and environment `pypi`.
+Before the first workflow upload, configure a GitHub Trusted Publisher in the PyPI settings for `keylet-py` with owner `nivek3`, repository `keylet`, workflow `release-python.yml`, and environment `pypi`.

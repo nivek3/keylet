@@ -486,6 +486,13 @@ pub fn check_passphrase(passphrase: &str, confirmation: &str, empty: bool) -> Re
     }
 }
 
+/// Creating a wallet waits for a backup confirmation. Importing one can be saved at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalletSetup {
+    Create,
+    Import,
+}
+
 // Creation requires a matching backup or an explicit choice to skip it.
 pub struct PendingWallet {
     wallet: StoredWallet,
@@ -493,10 +500,10 @@ pub struct PendingWallet {
 }
 
 impl PendingWallet {
-    pub fn new(wallet: StoredWallet, creating: bool) -> Self {
+    pub fn new(wallet: StoredWallet, setup: WalletSetup) -> Self {
         Self {
             wallet,
-            ready_to_save: !creating,
+            ready_to_save: setup == WalletSetup::Import,
         }
     }
 
@@ -896,7 +903,7 @@ mod tests {
         assert!(check_passphrase(" ", " ", true).is_err());
         assert!(check_passphrase("", "", true).is_ok());
         assert!(check_passphrase("x", "y", false).is_err());
-        let mut pending = PendingWallet::new(wallet(""), true);
+        let mut pending = PendingWallet::new(wallet(""), WalletSetup::Create);
         assert!(pending.for_save().is_err());
         assert!(pending.confirm("wrong backup").is_err());
         assert!(pending.for_save().is_err());
@@ -908,13 +915,17 @@ mod tests {
 
     #[test]
     fn explicit_backup_skip_preserves_wallet_and_does_not_authorize_other_drafts() {
-        let mut pending = PendingWallet::new(wallet("test-passphrase"), true);
+        let mut pending = PendingWallet::new(wallet("test-passphrase"), WalletSetup::Create);
         assert!(pending.for_save().is_err());
         pending.skip_backup();
         let saved = pending.for_save().unwrap();
         assert_eq!(saved.mnemonic, WORDS);
         assert_eq!(saved.passphrase, "test-passphrase");
-        assert!(PendingWallet::new(wallet(""), true).for_save().is_err());
+        assert!(
+            PendingWallet::new(wallet(""), WalletSetup::Create)
+                .for_save()
+                .is_err()
+        );
         assert!(pending.confirm("wrong backup").is_err());
         assert!(pending.for_save().is_err());
     }

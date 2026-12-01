@@ -26,7 +26,7 @@ const wallet = new Wallet(privateKey);
 console.log(wallet.address); // 不要输出私钥或整个 wallet 对象。
 ```
 
-https://github.com/user-attachments/assets/3554d122-92ed-412b-bce7-057f6dcdcdff
+[观看钱包创建、系统认证及 Node.js 和 Python SDK 演示（1 分 3 秒）](docs/demo.mp4)
 
 ## 能做什么
 

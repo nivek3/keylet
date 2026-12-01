@@ -1,5 +1,5 @@
 use thiserror::Error;
-use wallet_crypto::error::HelperError;
+use wallet_crypto::error::WalletError;
 
 /// A Keylet client failure with a stable code for the SDK bindings.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -27,12 +27,12 @@ pub enum ClientError {
     AuthenticationTimeout,
     /// An error code from the helper protocol.
     #[error(transparent)]
-    Helper(#[from] HelperError),
+    Wallet(#[from] WalletError),
 }
 
 pub(super) fn reported_error(bytes: &[u8]) -> ClientError {
     std::str::from_utf8(bytes)
         .ok()
-        .and_then(|message| message.trim().parse::<HelperError>().ok())
+        .and_then(|message| message.trim().parse::<WalletError>().ok())
         .map_or(ClientError::HelperFailed, ClientError::from)
 }

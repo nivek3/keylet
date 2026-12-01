@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wallet_crypto::error::HelperError;
+use wallet_crypto::error::WalletError;
 use wallet_crypto::{Curve, encode_hex, valid_wallet_name};
 use zeroize::Zeroizing;
 
@@ -157,9 +157,9 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
     let mut session = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .map_err(|_| HelperError::Keychain)?;
+        .map_err(|_| WalletError::Keychain)?;
     if cancelled() {
-        return Err(ClientError::Helper(HelperError::Cancelled));
+        return Err(ClientError::Wallet(WalletError::Cancelled));
     }
     let reusable = match session.as_mut() {
         Some(helper)
@@ -168,7 +168,7 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
             helper
                 .child
                 .try_wait()
-                .map_err(|_| HelperError::Transport)?
+                .map_err(|_| WalletError::Transport)?
                 .is_none()
         }
         _ => false,
@@ -177,7 +177,7 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
         *session = None;
         *session = Some(AppSession::start(selection)?);
     }
-    let result = session.as_mut().ok_or(HelperError::Transport)?.read_key(
+    let result = session.as_mut().ok_or(WalletError::Transport)?.read_key(
         selection,
         Duration::from_secs(120),
         cancelled,
@@ -205,7 +205,7 @@ fn nonblocking(fd: RawFd) -> BridgeResult<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     // SAFETY: as above; only the status flags change.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(HelperError::Transport.into());
+        return Err(WalletError::Transport.into());
     }
     Ok(())
 }
@@ -219,7 +219,7 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> BridgeRe
             Ok(_) => return Err(InvalidHelperResponse),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(_) => return Err(HelperError::Transport.into()),
+            Err(_) => return Err(WalletError::Transport.into()),
         }
     }
 }
@@ -243,7 +243,7 @@ impl Drop for AppSession {
 
 impl AppSession {
     fn start(selection: &Selection) -> BridgeResult<Self> {
-        let (secret, child_secret) = UnixStream::pair().map_err(|_| HelperError::Transport)?;
+        let (secret, child_secret) = UnixStream::pair().map_err(|_| WalletError::Transport)?;
         let fd = child_secret.as_raw_fd();
         let mut command = helper_command(&selection.helper);
         command
@@ -267,9 +267,9 @@ impl AppSession {
             .map_err(|_| ClientError::HelperStartFailed)?;
         drop(child_secret);
         let streams = (|| {
-            let stdin = child.stdin.take().ok_or(HelperError::Transport)?;
-            let stdout = child.stdout.take().ok_or(HelperError::Transport)?;
-            let stderr = child.stderr.take().ok_or(HelperError::Transport)?;
+            let stdin = child.stdin.take().ok_or(WalletError::Transport)?;
+            let stdout = child.stdout.take().ok_or(WalletError::Transport)?;
+            let stderr = child.stderr.take().ok_or(WalletError::Transport)?;
             for fd in [secret.as_raw_fd(), stdout.as_raw_fd(), stderr.as_raw_fd()] {
                 nonblocking(fd)?;
             }
@@ -301,13 +301,13 @@ impl AppSession {
         cancelled: impl Fn() -> bool,
     ) -> BridgeResult<KeyPair> {
         let request = json!({"name": selection.name, "curve": selection.curve.name(), "path": selection.path});
-        writeln!(self.stdin, "{request}").map_err(|_| HelperError::Transport)?;
+        writeln!(self.stdin, "{request}").map_err(|_| WalletError::Transport)?;
         let mut key = Zeroizing::new(Vec::with_capacity(32));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let deadline = Instant::now() + timeout;
         loop {
             if cancelled() {
-                return Err(ClientError::Helper(HelperError::Cancelled));
+                return Err(ClientError::Wallet(WalletError::Cancelled));
             }
             let key_done = drain(&mut self.secret, &mut key, 32)?;
             let out_done = drain(&mut self.stdout, &mut out, 2048)?;
@@ -315,7 +315,7 @@ impl AppSession {
             if key.len() == 32 && out.last() == Some(&b'\n') {
                 return parse_response(selection, &key, &out, &err);
             }
-            if let Some(status) = self.child.try_wait().map_err(|_| HelperError::Transport)?
+            if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Transport)?
                 && key_done
                 && out_done
                 && err_done
@@ -500,11 +500,11 @@ mod tests {
         assert!(parse_response(&selection, &key, response.to_string().as_bytes(), b"").is_err());
         assert_eq!(
             reported_error(b"INTERNAL_ERROR\n"),
-            ClientError::Helper(HelperError::Internal)
+            ClientError::Wallet(WalletError::Internal)
         );
         assert_eq!(
             reported_error(b"NAME_LIST_CHANGED\n").to_string(),
-            HelperError::CatalogChanged.to_string()
+            WalletError::CatalogChanged.to_string()
         );
         assert_eq!(
             reported_error(b"untrusted exception and pretend secret"),
@@ -556,7 +556,7 @@ mod tests {
         };
         assert_eq!(
             unlock(&selection, || false).err(),
-            Some(HelperError::Cancelled.into())
+            Some(WalletError::Cancelled.into())
         );
         fs::write(
             &helper,
@@ -565,7 +565,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             unlock(&selection, || false).err(),
-            Some(HelperError::Missing.into())
+            Some(WalletError::Missing.into())
         );
         fs::remove_dir_all(root).unwrap();
     }

@@ -24,7 +24,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wallet_crypto::error::HelperError;
+use wallet_crypto::error::WalletError;
 use wallet_crypto::{
     Curve, MAX_SIGNER_PAYLOAD_BYTES, SECP256K1_DIGEST_BYTES, decode_hex, encode_hex,
     valid_wallet_name,
@@ -148,9 +148,9 @@ impl SessionPool {
     ) -> BridgeResult<SessionLease<'a>> {
         loop {
             if cancelled() {
-                return Err(ClientError::Helper(HelperError::Cancelled));
+                return Err(ClientError::Wallet(WalletError::Cancelled));
             }
-            let mut slots = self.slots.lock().map_err(|_| HelperError::Keychain)?;
+            let mut slots = self.slots.lock().map_err(|_| WalletError::Keychain)?;
             if let Some(retire) = idle_session_to_close(&mut slots, key) {
                 let session = slots.get_mut(&retire).and_then(Option::take);
                 drop(slots);
@@ -176,7 +176,7 @@ impl SessionPool {
                     drop(
                         self.available
                             .wait_timeout(slots, Duration::from_millis(50))
-                            .map_err(|_| HelperError::Keychain)?,
+                            .map_err(|_| WalletError::Keychain)?,
                     );
                     continue;
                 }
@@ -300,7 +300,7 @@ fn sign_with(
             .process
             .child
             .try_wait()
-            .map_err(|_| HelperError::Transport)?
+            .map_err(|_| WalletError::Transport)?
             .is_some()
     {
         cached = None;
@@ -489,8 +489,8 @@ impl HelperProcess {
             .spawn()
             .map_err(|_| ClientError::HelperStartFailed)?;
         let streams = (|| {
-            let stdout = child.stdout.take().ok_or(HelperError::Transport)?;
-            let stderr = child.stderr.take().ok_or(HelperError::Transport)?;
+            let stdout = child.stdout.take().ok_or(WalletError::Transport)?;
+            let stderr = child.stderr.take().ok_or(WalletError::Transport)?;
             for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
                 nonblocking(fd)?;
             }
@@ -512,10 +512,10 @@ impl HelperProcess {
     }
 
     fn write_line(&mut self, line: &str) -> BridgeResult<()> {
-        let stdin = self.stdin.as_mut().ok_or(HelperError::Transport)?;
+        let stdin = self.stdin.as_mut().ok_or(WalletError::Transport)?;
         writeln!(stdin, "{line}")
             .and_then(|()| stdin.flush())
-            .map_err(|_| HelperError::Transport.into())
+            .map_err(|_| WalletError::Transport.into())
     }
 
     /// Reads exactly one newline-terminated response and any stderr seen so far.
@@ -528,7 +528,7 @@ impl HelperProcess {
         let deadline = Instant::now() + timeout;
         loop {
             if cancelled() {
-                return Err(ClientError::Helper(HelperError::Cancelled));
+                return Err(ClientError::Wallet(WalletError::Cancelled));
             }
             let out_done = drain(&mut self.stdout, &mut out, MAX_STDOUT_BYTES)?;
             let err_done = drain(&mut self.stderr, &mut err, MAX_STDERR_BYTES)?;
@@ -540,7 +540,7 @@ impl HelperProcess {
                 out.truncate(end);
                 return Ok((out, err));
             }
-            if let Some(status) = self.child.try_wait().map_err(|_| HelperError::Transport)?
+            if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Transport)?
                 && out_done
                 && err_done
             {
@@ -763,7 +763,7 @@ mod tests {
             let polled = std::cell::Cell::new(false);
             assert_eq!(
                 pool.checkout(key, &|| polled.replace(true)).err(),
-                Some(ClientError::Helper(HelperError::Cancelled))
+                Some(ClientError::Wallet(WalletError::Cancelled))
             );
         }
         drop(leases.pop());
@@ -817,7 +817,7 @@ done"#
             stop.store(true, Ordering::Relaxed);
             assert_eq!(
                 waiting.join().unwrap().err(),
-                Some(ClientError::Helper(HelperError::Cancelled))
+                Some(ClientError::Wallet(WalletError::Cancelled))
             );
             signing.join().unwrap();
             assert_eq!(
@@ -897,7 +897,7 @@ done"#
         assert_eq!(starts().lines().last(), Some("signer session reuse"));
         assert_eq!(
             request(Some(60), &[0; 32]).err(),
-            Some(ClientError::Helper(HelperError::Cancelled))
+            Some(ClientError::Wallet(WalletError::Cancelled))
         );
         request(Some(60), &DIGEST).unwrap();
         assert_eq!(starts().lines().count(), 3);
@@ -925,7 +925,7 @@ done"#
         );
         assert_eq!(
             public_key_for_test(&json!({"name": "other"}), helper, || false).err(),
-            Some(ClientError::Helper(HelperError::Input))
+            Some(ClientError::Wallet(WalletError::Input))
         );
         assert_eq!(
             public_key_for_test(&json!({"name": "sol", "x": 1}), PathBuf::new(), || false).err(),
@@ -948,7 +948,7 @@ done"#
         );
         assert_eq!(
             process.read_line(Duration::from_secs(5), &|| true).err(),
-            Some(ClientError::Helper(HelperError::Cancelled))
+            Some(ClientError::Wallet(WalletError::Cancelled))
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(root).unwrap();

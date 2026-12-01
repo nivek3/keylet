@@ -5,7 +5,7 @@ use thiserror::Error;
 
 /// An error code written by the app to stderr and recognized by the SDK.
 #[derive(Clone, Copy, Debug, Display, EnumMessage, EnumString, Eq, Error, PartialEq)]
-pub enum HelperError {
+pub enum WalletError {
     /// The user cancelled the operation.
     #[strum(serialize = "CANCELLED")]
     Cancelled,
@@ -80,7 +80,7 @@ pub enum HelperError {
     Internal,
 }
 
-impl HelperError {
+impl WalletError {
     /// Returns the default wallet UI message for this error.
     pub fn user_message(&self) -> &'static str {
         self.get_message()
@@ -104,20 +104,20 @@ pub enum DeriveError {
 
 #[cfg(test)]
 mod tests {
-    use super::HelperError;
+    use super::WalletError;
 
     #[test]
     fn user_messages_preserve_helper_protocol_codes() {
-        let error = HelperError::Mnemonic;
+        let error = WalletError::Mnemonic;
         assert_eq!(
             error.user_message(),
             "Check the seed phrase words and their order."
         );
         assert_eq!(error.to_string(), "INVALID_MNEMONIC");
-        assert_eq!("INVALID_MNEMONIC".parse::<HelperError>(), Ok(error));
-        assert!(error.user_message().parse::<HelperError>().is_err());
+        assert_eq!("INVALID_MNEMONIC".parse::<WalletError>(), Ok(error));
+        assert!(error.user_message().parse::<WalletError>().is_err());
         assert_eq!(
-            HelperError::Input.user_message(),
+            WalletError::Input.user_message(),
             "Check the name, path, and passphrase. Nothing was saved."
         );
     }

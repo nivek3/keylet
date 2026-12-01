@@ -6,7 +6,6 @@ mod setup;
 mod wallets;
 
 use crate::catalog::Catalog;
-use crate::error::UserMessage;
 use crate::theme;
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
@@ -386,7 +385,7 @@ impl eframe::App for WalletApp {
         if let Err(error) = self.secure_input.set(focused && contains_secrets) {
             self.wipe_draft();
             self.cli_result.set(Some(Err(error)));
-            self.message = error.user_message();
+            self.message = error.user_message().into();
             self.stage = Stage::Fatal;
         }
         self.clipboard.tick(Instant::now());

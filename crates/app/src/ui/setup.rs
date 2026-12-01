@@ -5,7 +5,6 @@ use super::phrase::{
 use super::{Session, Stage, WalletApp};
 use crate::{
     catalog::Catalog,
-    error::UserMessage,
     macos,
     model::{
         Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, Failure, PendingWallet, Result, StoredWallet,
@@ -271,7 +270,7 @@ impl WalletApp {
                     self.message.clear();
                     self.stage = Stage::Secrets;
                 }
-                Err(error) => self.message = error.user_message(),
+                Err(error) => self.message = error.user_message().into(),
             }
         }
     }
@@ -313,7 +312,7 @@ impl WalletApp {
             && focused
             && let Err(error) = self.prepare()
         {
-            self.message = error.user_message();
+            self.message = error.user_message().into();
         }
         if cancel {
             if self.session == Session::Import {
@@ -435,7 +434,7 @@ impl WalletApp {
                 Err(Failure::Input) if !skip => {
                     self.message = "Check each word against its number. Nothing was saved.".into();
                 }
-                Err(error) => self.message = error.user_message(),
+                Err(error) => self.message = error.user_message().into(),
                 Ok(()) => {}
             }
         }

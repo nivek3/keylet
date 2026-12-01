@@ -210,6 +210,21 @@ impl PhraseReveal {
     }
 }
 
+fn reload_setting(field: &mut String, write: Option<Result<()>>, read: Result<u64>) -> String {
+    let status = match write {
+        Some(Ok(())) => "saved",
+        Some(Err(_)) => "save failed",
+        None => "save skipped",
+    };
+    if let Ok(seconds) = read {
+        *field = (seconds / 60).to_string();
+        format!("{status}. Current duration is {field} min")
+    } else {
+        field.clear();
+        format!("{status}. Current duration is unknown")
+    }
+}
+
 fn authentication_seconds(minutes: &str) -> Result<u64> {
     let minutes = minutes.trim();
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -714,7 +729,7 @@ impl WalletApp {
         self.prepare_authentication();
         let wallet = self.pending.as_ref().ok_or(Failure::Input)?.for_save()?;
         let summary = WalletSummary::from_wallet(&self.name, wallet, &[])?;
-        self.vault.insert(&self.name, wallet)?;
+        self.vault.insert(&summary, wallet)?;
         let indexed = Catalog::for_group(&self.vault.group)
             .and_then(|c| c.upsert(summary.clone()))
             .is_ok();
@@ -814,17 +829,28 @@ impl WalletApp {
                         authentication_seconds(&self.authentication_minutes),
                         authentication_seconds(&self.signer_authentication_minutes),
                     ) {
-                        (Ok(node), Ok(signer)) => match self
-                            .vault
-                            .set_authentication_ttl(node)
-                            .and_then(|()| self.vault.set_signer_authentication_ttl(signer))
-                        {
-                            Ok(()) => {
+                        (Ok(node), Ok(signer)) => {
+                            let node_result = self.vault.set_authentication_ttl(node);
+                            let signer_result = node_result
+                                .is_ok()
+                                .then(|| self.vault.set_signer_authentication_ttl(signer));
+                            if signer_result == Some(Ok(())) {
                                 self.message.clear();
                                 self.back();
+                            } else {
+                                let node = reload_setting(
+                                    &mut self.authentication_minutes,
+                                    Some(node_result),
+                                    self.vault.authentication_ttl(),
+                                );
+                                let signer = reload_setting(
+                                    &mut self.signer_authentication_minutes,
+                                    signer_result,
+                                    self.vault.signer_authentication_ttl(),
+                                );
+                                self.message = format!("Node auth {node}. Signer auth {signer}.");
                             }
-                            Err(_) => self.message = "Unable to save settings.".into(),
-                        },
+                        }
                         _ => self.message = "Enter whole minutes, 0 or more.".into(),
                     }
                 }
@@ -1652,6 +1678,27 @@ mod tests {
         }
         assert!(Stage::Wallets.previous().is_none());
         assert!(Stage::Fatal.previous().is_none());
+    }
+
+    #[test]
+    fn partial_settings_save_displays_readback_and_marks_unknown_values() {
+        use crate::model::Failure;
+        let mut field = String::from("90");
+        assert_eq!(
+            super::reload_setting(&mut field, Some(Err(Failure::Settings)), Ok(300)),
+            "save failed. Current duration is 5 min"
+        );
+        assert_eq!(field, "5");
+        assert_eq!(
+            super::reload_setting(&mut field, Some(Ok(())), Ok(0)),
+            "saved. Current duration is 0 min"
+        );
+        assert_eq!(field, "0");
+        assert_eq!(
+            super::reload_setting(&mut field, None, Err(Failure::Settings)),
+            "save skipped. Current duration is unknown"
+        );
+        assert_eq!(field, "");
     }
 
     #[test]

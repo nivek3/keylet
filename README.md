@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/3554d122-92ed-412b-bce7-057f6dcdcdff
 - Creates and imports English BIP-39 recovery phrases with an optional passphrase.
 - Stores wallets behind macOS system authentication and a private Keychain access group.
 - Lists wallet names and cached Ethereum / Solana addresses without unlocking secrets. Addresses for account indices 0–9 are cached when a wallet is created, imported, or synced.
-- Copies Ethereum / Solana addresses by index or full derivation path under **Derived accounts** in wallet details. Cached indices copy directly; other indices and custom paths require authentication once, after which the address is remembered.
+- Copies Ethereum / Solana addresses by index or full derivation path under **Derived accounts** in wallet details. Copy checks the cached addresses against a fingerprint on the wallet’s Keychain item. A missing or mismatched fingerprint or an uncached path requires authentication to derive the address and refresh the cache.
 - Reveals a recovery phrase or deletes a wallet after authentication and explicit user action.
 - Returns secp256k1 or SLIP-0010 Ed25519 key pairs through Node.js and Python APIs.
 - Keeps device-local Ed25519 and secp256k1 [signers](#local-signing) that return signatures instead of keys, with optional time-limited signing sessions.

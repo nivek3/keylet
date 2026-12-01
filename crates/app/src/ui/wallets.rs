@@ -1,6 +1,6 @@
 use super::{MIN_RECOVERY_CARD_HEIGHT, Stage, WalletApp, phrase_card};
 use crate::{
-    model::{DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, WalletSummary},
+    model::{Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, KeyRequest, WalletSummary},
     theme::{self, RowValue},
 };
 use eframe::egui::{self, Align, Frame, Id, Layout, Margin, RichText, ViewportCommand};
@@ -175,14 +175,27 @@ impl WalletApp {
         let mut copy = None;
         let mut show_phrase = false;
         theme::group(ui, |ui| {
-            for (label, address) in [
-                ("Ethereum", entry.ethereum_address.as_deref()),
-                ("Solana", entry.solana_address.as_deref()),
+            for (label, curve, path, address) in [
+                (
+                    "Ethereum",
+                    Curve::Secp256k1,
+                    DEFAULT_ETH_PATH,
+                    entry.ethereum_address.as_deref(),
+                ),
+                (
+                    "Solana",
+                    Curve::Ed25519,
+                    DEFAULT_SOL_PATH,
+                    entry.solana_address.as_deref(),
+                ),
             ] {
                 let row = match address {
                     // Abbreviated until clicked; the click copies and shows it in full
                     // for as long as the copy stays on the clipboard.
-                    Some(address) if copied == Some(label) => {
+                    Some(address)
+                        if copied == Some(label)
+                            && self.account_view.copied_address() == Some(address) =>
+                    {
                         theme::field_row(ui, label, RowValue::Mono(address), Some("Copied"))
                     }
                     Some(address) => theme::field_row(
@@ -193,8 +206,8 @@ impl WalletApp {
                     ),
                     None => theme::field_row(ui, label, RowValue::Muted("Not synced"), None),
                 };
-                if let Some(address) = address.filter(|_| row.clicked()) {
-                    copy = Some((label, address.to_owned()));
+                if address.is_some() && row.clicked() {
+                    copy = Some((label, curve, path));
                 }
                 theme::group_separator(ui);
             }
@@ -210,14 +223,13 @@ impl WalletApp {
             ui,
             &format!("Cached from {DEFAULT_ETH_PATH} and {DEFAULT_SOL_PATH}."),
         );
-        if let Some((label, address)) = copy {
-            match self.clipboard.copy(&address) {
-                Ok(()) => {
-                    self.copied = Some(label);
-                    self.message.clear();
-                }
-                Err(_) => self.message = "Unable to copy the address.".into(),
-            }
+        if let Some((label, curve, path)) = copy {
+            let request = KeyRequest {
+                name: entry.name.clone(),
+                curve,
+                path: path.into(),
+            };
+            self.message = self.copy_wallet_address(&request, label);
         }
         if show_phrase {
             self.wipe_draft();

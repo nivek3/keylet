@@ -199,6 +199,20 @@ pub struct WalletSummary {
 }
 
 impl WalletSummary {
+    /// Covers the wallet name, curves, paths and public addresses in their serialized order.
+    pub fn fingerprint(&self) -> Result<[u8; 32]> {
+        use sha3::{Digest, Sha3_256};
+        let bytes = serde_json::to_vec(self).map_err(|_| Failure::Catalog)?;
+        Ok(Sha3_256::digest(bytes).into())
+    }
+
+    pub fn verified_address(&self, request: &KeyRequest, fingerprint: &[u8]) -> Option<&str> {
+        if request.name != self.name || self.fingerprint().ok()? != fingerprint {
+            return None;
+        }
+        self.cached_account(request.curve, &request.path)
+    }
+
     #[cfg(test)]
     pub fn named(name: String) -> Self {
         Self {
@@ -585,6 +599,29 @@ mod tests {
             mnemonic: WORDS.into(),
             passphrase: passphrase.into(),
         }
+    }
+
+    #[test]
+    fn address_copy_requires_a_matching_wallet_fingerprint_and_path() {
+        let mut summary = WalletSummary::from_wallet("public-test", &wallet(""), &[]).unwrap();
+        let digest = summary.fingerprint().unwrap();
+        let mut selection = request(Curve::Secp256k1, DEFAULT_ETH_PATH);
+        selection.name = summary.name.clone();
+        assert_eq!(
+            summary.verified_address(&selection, &digest),
+            summary.ethereum_address.as_deref()
+        );
+        assert!(summary.verified_address(&selection, &[]).is_none());
+        selection.name = "another-wallet".into();
+        assert!(summary.verified_address(&selection, &digest).is_none());
+        selection.name.clone_from(&summary.name);
+        selection.path = account_path(Curve::Secp256k1, CACHED_ACCOUNTS);
+        assert!(summary.verified_address(&selection, &digest).is_none());
+        selection.path = DEFAULT_ETH_PATH.into();
+        summary.ethereum_accounts.swap(0, 1);
+        summary.ethereum_address = summary.ethereum_accounts.first().cloned();
+        summary.validate().unwrap();
+        assert!(summary.verified_address(&selection, &digest).is_none());
     }
 
     #[test]

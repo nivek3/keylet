@@ -1,4 +1,6 @@
-use crate::model::{Failure, Result, SignerKey, StoredWallet, WalletSummary};
+use crate::model::{
+    Failure, KeyRequest, Result, SignerKey, StoredWallet, WalletSeed, WalletSummary,
+};
 use core_foundation::{
     array::CFArray,
     base::{CFType, TCFType},
@@ -57,6 +59,7 @@ unsafe extern "C" {
     ) -> i32;
     static kSecCodeInfoEntitlementsDict: CFStringRef;
     static kSecCodeInfoFlags: CFStringRef;
+    static kSecAttrGeneric: CFStringRef;
     static kSecAttrAccessible: CFStringRef;
     static kSecMatchLimitOne: CFStringRef;
     static kSecValuePersistentRef: CFStringRef;
@@ -389,13 +392,20 @@ impl Vault {
         }
     }
 
-    pub fn insert(&self, name: &str, wallet: &StoredWallet) -> Result<()> {
+    pub fn insert(&self, summary: &WalletSummary, wallet: &StoredWallet) -> Result<()> {
+        let name = &summary.name;
         crate::model::validate_name(name)?;
         let data = Zeroizing::new(serde_json::to_vec(wallet).map_err(|_| Failure::Corrupt)?);
         if wallet.version != 1 || data.len() > 16384 {
             return Err(Failure::Corrupt);
         }
-        self.insert_protected(WALLET_SERVICE, name, &format!("Keylet: {name}"), &data)
+        self.insert_protected(
+            WALLET_SERVICE,
+            name,
+            &format!("Keylet: {name}"),
+            &data,
+            Some(summary.fingerprint()?),
+        )
     }
 
     pub fn insert_signer(&self, name: &str, key: &SignerKey) -> Result<()> {
@@ -406,10 +416,18 @@ impl Vault {
             name,
             &format!("Keylet signer: {name}"),
             &key.encode(),
+            None,
         )
     }
 
-    fn insert_protected(&self, service: &str, name: &str, label: &str, data: &[u8]) -> Result<()> {
+    fn insert_protected(
+        &self,
+        service: &str,
+        name: &str,
+        label: &str,
+        data: &[u8],
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<()> {
         // SAFETY: the query and access-control wrappers outlive SecItemAdd; created objects are wrapped under the create rule and released once.
         unsafe {
             let mut error = ptr::null_mut();
@@ -428,6 +446,12 @@ impl Vault {
             let acl = CFType::wrap_under_create_rule(acl.cast());
             let mut q = self.item_query(service, Some(name));
             q.push((symbol(kSecAttrAccessControl), acl));
+            if let Some(bytes) = fingerprint {
+                q.push((
+                    symbol(kSecAttrGeneric),
+                    CFData::from_buffer(&bytes).as_CFType(),
+                ));
+            }
             q.push((symbol(kSecAttrLabel), CFString::new(label).as_CFType()));
             q.push((symbol(kSecValueData), CFData::from_buffer(data).as_CFType()));
             // Never update duplicates or fall back to the file-based Keychain.
@@ -497,6 +521,66 @@ impl Vault {
     pub fn read(&self, name: &str, context: &AuthContext) -> Result<StoredWallet> {
         let q = self.wallet_data_query(name, context)?;
         Self::decode_wallet(&Self::copy_item(&q)?)
+    }
+
+    /// Match the public catalog to metadata on the current wallet item without unlocking its seed.
+    pub fn verified_address(&self, request: &KeyRequest, cached: &WalletSummary) -> Option<String> {
+        let context = AuthContext::new("verify a cached wallet address", true);
+        let mut query = self.query(Some(&request.name));
+        // SAFETY: Security exports these constants for the lifetime of the process.
+        unsafe {
+            query.push((
+                symbol(kSecReturnAttributes),
+                CFBoolean::true_value().as_CFType(),
+            ));
+            query.push((symbol(kSecUseAuthenticationContext), context.as_cf()));
+            let attributes = dictionary(&Self::copy_item(&query).ok()?).ok()?;
+            let stored = attributes
+                .find(symbol(kSecAttrGeneric))?
+                .downcast::<CFData>()?;
+            cached
+                .verified_address(request, stored.bytes())
+                .map(str::to_owned)
+        }
+    }
+
+    /// Derive from the authenticated seed and bind the rebuilt catalog to that exact Keychain item.
+    pub fn refresh_address(
+        &self,
+        request: &KeyRequest,
+        cached: &WalletSummary,
+        context: &AuthContext,
+    ) -> Result<(String, WalletSummary)> {
+        let mut query = self.wallet_data_query(&request.name, context)?;
+        // SAFETY: Security exports these constants for the lifetime of the process.
+        unsafe {
+            query.push((
+                symbol(kSecReturnPersistentRef),
+                CFBoolean::true_value().as_CFType(),
+            ));
+        }
+        let item = dictionary(&Self::copy_item(&query)?).map_err(|_| Failure::Corrupt)?;
+        // SAFETY: the item dictionary owns the returned value.
+        let data = item
+            .find(unsafe { symbol(kSecValueData) })
+            .ok_or(Failure::Corrupt)?;
+        let wallet = Self::decode_wallet(&data)?;
+        let seed = WalletSeed::new(&wallet)?;
+        let address = seed.derive(request, None)?.address;
+        let mut summary = WalletSummary::from_seed(&request.name, &seed, &cached.saved_accounts)?;
+        summary.remember(request.curve, &request.path, &address);
+        let target = Self::persistent_item_query(&item, context)?;
+        let digest = CFData::from_buffer(&summary.fingerprint()?);
+        // SAFETY: both dictionaries retain their values for the duration of SecItemUpdate.
+        unsafe {
+            let attributes =
+                Dict::from_CFType_pairs(&[(symbol(kSecAttrGeneric), digest.as_CFType())]);
+            status(SecItemUpdate(
+                target.as_concrete_TypeRef(),
+                attributes.as_concrete_TypeRef(),
+            ))
+        }?;
+        Ok((address, summary))
     }
 
     pub fn read_signer(&self, name: &str, context: &AuthContext) -> Result<SignerKey> {
@@ -575,7 +659,7 @@ impl Vault {
             .collect()
     }
 
-    fn delete_query(item: &Dict, context: &AuthContext) -> Result<Dict> {
+    fn persistent_item_query(item: &Dict, context: &AuthContext) -> Result<Dict> {
         // SAFETY: Security exports these CFString constants for the lifetime of the process.
         unsafe {
             let key = symbol(kSecValuePersistentRef);
@@ -632,7 +716,7 @@ impl Vault {
                 let item = dictionary(&Self::copy_item(&q)?).map_err(|_| Failure::Corrupt)?;
                 let data = item.find(symbol(kSecValueData)).ok_or(Failure::Corrupt)?;
                 validate(&data)?;
-                Self::delete_query(&item, context)?
+                Self::persistent_item_query(&item, context)?
             };
             status(SecItemDelete(deletion.as_concrete_TypeRef()))
         }
@@ -1025,12 +1109,12 @@ mod tests {
             let key = symbol(kSecValuePersistentRef);
             let without_reference = Dict::from_CFType_pairs(std::slice::from_ref(&account));
             assert!(matches!(
-                Vault::delete_query(&without_reference, &context),
+                Vault::persistent_item_query(&without_reference, &context),
                 Err(Failure::Corrupt)
             ));
             let reference = CFData::from_buffer(b"test-reference").as_CFType();
             let item = Dict::from_CFType_pairs(&[account, (key.clone(), reference.clone())]);
-            let query = Vault::delete_query(&item, &context).unwrap();
+            let query = Vault::persistent_item_query(&item, &context).unwrap();
             assert_eq!(*query.get(key), reference);
             assert!(!query.contains_key(&symbol(kSecAttrAccount)));
             assert_eq!(

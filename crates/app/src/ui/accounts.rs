@@ -244,7 +244,7 @@ impl WalletApp {
                     }
                     address
                 }
-                Err(error) => return format!("Address not copied ({}).", error.code()),
+                Err(error) => return format!("Address not copied ({error})."),
             }
         };
         if self.clipboard.copy(&address).is_err() {

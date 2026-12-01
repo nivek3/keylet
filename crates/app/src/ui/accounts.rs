@@ -2,7 +2,7 @@ use super::{WalletApp, curve_selector};
 use crate::catalog::Catalog;
 use crate::{
     macos,
-    model::{Curve, DEFAULT_ETH_PATH, Failure, KeyRequest, Result, WalletSeed, WalletSummary},
+    model::{Curve, DEFAULT_ETH_PATH, Failure, KeyRequest, Result, WalletSummary},
     theme,
 };
 use eframe::egui;
@@ -13,7 +13,6 @@ pub(super) struct AccountView {
     full_path: bool,
     index: String,
     path: String,
-    address: Option<String>,
     /// Public addresses cached for this wallet's first account indices.
     cached: WalletSummary,
     /// The address most recently copied from this row.
@@ -29,7 +28,6 @@ impl Default for AccountView {
             full_path: false,
             index: "0".into(),
             path: DEFAULT_ETH_PATH.into(),
-            address: None,
             cached: WalletSummary {
                 name: String::new(),
                 ethereum_address: None,
@@ -45,6 +43,10 @@ impl Default for AccountView {
 }
 
 impl AccountView {
+    pub(super) fn copied_address(&self) -> Option<&str> {
+        self.copied.as_deref()
+    }
+
     pub(super) fn select_wallet(&mut self, name: &str) {
         if self.wallet != name {
             *self = Self {
@@ -54,25 +56,17 @@ impl AccountView {
         }
     }
 
-    /// Adopts the wallet's current display cache. An address derived earlier belongs to
-    /// the previous cache, so it is dropped when the cache changes (e.g. after Sync from
-    /// Keychain); a fresh derivation is remembered in the new cache and still shows.
     pub(super) fn set_cached(&mut self, entry: &WalletSummary) {
         if self.cached != *entry {
             self.cached = entry.clone();
-            self.address = None;
         }
     }
 
-    /// The address for the current inputs without reading the key: the one derived
-    /// after authentication, or a cached address for the first account indices.
     fn known_address(&self) -> Option<String> {
-        self.address.clone().or_else(|| {
-            let request = self.request().ok()?;
-            self.cached
-                .cached_account(request.curve, &request.path)
-                .map(str::to_owned)
-        })
+        let request = self.request().ok()?;
+        self.cached
+            .cached_account(request.curve, &request.path)
+            .map(str::to_owned)
     }
 
     fn request(&self) -> Result<KeyRequest> {
@@ -153,7 +147,6 @@ impl AccountView {
                 self.path.clone(),
             )
         {
-            self.address = None;
             self.message.clear();
         }
         theme::group_separator(ui);
@@ -162,7 +155,7 @@ impl AccountView {
     /// The derived address row. Before authentication it offers to copy; a click
     /// authenticates, derives and copies in one step. Afterwards it shows the
     /// abbreviated address, or the full one while the copy is on the clipboard.
-    fn address_row(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<AddressAction> {
+    fn address_row(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<KeyRequest> {
         let focused = ui.ctx().input(|input| input.focused);
         let known = self.known_address();
         // Full while this exact address is on the clipboard, abbreviated otherwise.
@@ -198,11 +191,8 @@ impl AccountView {
             return None;
         }
         self.message.clear();
-        if let Some(address) = known {
-            return Some(AddressAction::Copy(address));
-        }
         if let Ok(request) = self.request() {
-            Some(AddressAction::Derive(request))
+            Some(request)
         } else {
             self.message = if self.full_path {
                 "Enter a valid derivation path. Solana requires every component to be hardened."
@@ -215,37 +205,54 @@ impl AccountView {
     }
 }
 
-enum AddressAction {
-    Copy(String),
-    Derive(KeyRequest),
-}
-
 impl WalletApp {
-    fn remember_summary(&mut self, summary: WalletSummary) {
+    fn remember_summary(&mut self, summary: WalletSummary) -> Result<()> {
         let stored = Catalog::for_group(&self.vault.group)
             .and_then(|catalog| catalog.upsert(summary.clone()));
-        if stored.is_err() {
-            // Appended so a copy failure reported earlier is never masked.
-            let message = &mut self.account_view.message;
-            if !message.is_empty() {
-                message.push(' ');
-            }
-            message.push_str("The address could not be saved for next time.");
-        }
         self.account_view.set_cached(&summary);
         if let Some(entry) = self.wallets.iter_mut().find(|e| e.name == summary.name) {
             *entry = summary;
         }
+        stored
     }
 
-    fn copy_derived_address(&mut self, address: &str) {
-        match self.clipboard.copy(address) {
-            Ok(()) => {
-                self.copied = Some("Address");
-                self.account_view.copied = Some(address.to_owned());
+    pub(super) fn copy_wallet_address(
+        &mut self,
+        request: &KeyRequest,
+        label: &'static str,
+    ) -> String {
+        let cached = &self.account_view.cached;
+        let mut warning = String::new();
+        let address = if let Some(address) = self.vault.verified_address(request, cached) {
+            address
+        } else {
+            self.prepare_authentication();
+            let reason = format!(
+                "copy an address for wallet \"{}\"\nCurve: {}\nPath: {}",
+                request.name,
+                request.curve.name(),
+                request.path
+            );
+            let context = macos::AuthContext::new(&reason, false);
+            match self
+                .vault
+                .refresh_address(request, &self.account_view.cached, &context)
+            {
+                Ok((address, summary)) => {
+                    if self.remember_summary(summary).is_err() {
+                        warning = "The verified address could not be cached for next time.".into();
+                    }
+                    address
+                }
+                Err(error) => return format!("Address not copied ({}).", error.code()),
             }
-            Err(_) => self.account_view.message = "Unable to copy the address.".into(),
+        };
+        if self.clipboard.copy(&address).is_err() {
+            return "Unable to copy the address.".into();
         }
+        self.copied = Some(label);
+        self.account_view.copied = Some(address);
+        warning
     }
 
     pub(super) fn derived_account(&mut self, ui: &mut egui::Ui) {
@@ -255,40 +262,8 @@ impl WalletApp {
             self.account_view.address_row(ui, copied)
         })
         .inner;
-        match action {
-            Some(AddressAction::Copy(address)) => self.copy_derived_address(&address),
-            Some(AddressAction::Derive(request)) => {
-                self.prepare_authentication();
-                let reason = format!(
-                    "copy a derived address for wallet \"{}\"\nCurve: {}\nPath: {}",
-                    request.name,
-                    request.curve.name(),
-                    request.path
-                );
-                let context = macos::AuthContext::new(&reason, false);
-                // Refresh the wallet's cached accounts from the same read, so wallets
-                // saved before caching fill indices 0–9, remembered paths are re-derived,
-                // and this address is remembered. One seed serves every derivation.
-                let previous = self.account_view.cached.saved_accounts.clone();
-                match self.vault.read(&request.name, &context).and_then(|wallet| {
-                    let seed = WalletSeed::new(&wallet)?;
-                    let address = seed.derive(&request, None)?.address;
-                    let mut summary = WalletSummary::from_seed(&request.name, &seed, &previous)?;
-                    summary.remember(request.curve, &request.path, &address);
-                    Ok((address, summary))
-                }) {
-                    Ok((address, summary)) => {
-                        self.account_view.address = Some(address.clone());
-                        self.copy_derived_address(&address);
-                        self.remember_summary(summary);
-                    }
-                    Err(error) => {
-                        self.account_view.message =
-                            format!("Address not copied ({}).", error.code());
-                    }
-                }
-            }
-            None => {}
+        if let Some(request) = action {
+            self.account_view.message = self.copy_wallet_address(&request, "Address");
         }
         if !self.account_view.message.is_empty() {
             theme::footnote(ui, &self.account_view.message);
@@ -393,7 +368,8 @@ mod tests {
             (Some("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), false),
             (Some("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), true),
         ] {
-            view.address = address.map(Into::into);
+            view.cached.ethereum_address = address.map(Into::into);
+            view.copied = address.filter(|_| copied).map(Into::into);
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -516,7 +492,7 @@ mod tests {
         let mut summary = WalletSummary::from_wallet("public-test", &old, &[]).unwrap();
         summary.remember(request.curve, &request.path, &old_address);
         view.set_cached(&summary);
-        view.address = Some(old_address.clone());
+        assert_eq!(view.known_address().as_ref(), Some(&old_address));
         // The wallet is replaced under the same name and Sync re-derives the cache.
         let synced =
             WalletSummary::from_wallet("public-test", &new, &summary.saved_accounts).unwrap();
@@ -531,12 +507,12 @@ mod tests {
         let mut view = AccountView::default();
         view.select_wallet("first");
         view.index = "2".into();
-        view.address = Some("previous address".into());
+        view.cached.ethereum_address = Some("previous address".into());
         view.message = "Address copied.".into();
         view.select_wallet("second");
         assert_eq!(view.request().unwrap().name, "second");
         assert_eq!(view.index, "0");
-        assert!(view.address.is_none());
+        assert!(view.known_address().is_none());
         assert_eq!(view.message, "");
     }
 

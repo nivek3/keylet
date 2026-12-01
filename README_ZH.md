@@ -81,7 +81,7 @@ npm 包不包含 macOS App。使用 SDK 前，需要分别构建 App 和 SDK。
 
 正式发布后，在业务项目中运行 `npm install keylet` 即可安装 SDK，使用者无需自行编译。安装并打开完整 App，让 macOS 登记 `com.nivek3.keylet`，自动查找支持 App 改名。详见 [API 与故障排查](node/README_ZH.md)。
 
-Python 用户可以安装 macOS wheel，也可以从源码安装 SDK。详见 [Python 安装与 API 文档](python/README.md)。
+在 macOS 上运行 `python -m pip install keylet-py` 安装 Python SDK。详见 [Python 安装与 API 文档](python/README.md)。
 
 ## 工作方式
 

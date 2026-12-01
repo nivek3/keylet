@@ -6,13 +6,15 @@ Use the Python SDK to request a derived key pair from the signed `Keylet.app`. T
 
 Use macOS 14 or later and a standard CPython 3.10 or later build. Install the signed `Keylet.app` separately and open it once to register its Bundle ID, `com.nivek3.keylet`. The app can stay closed during SDK calls. Use a trusted app installation. The SDK uses the registered Bundle ID for discovery. Publisher and child process verification are tracked in [issue #3](https://github.com/nivek3/keylet/issues/3).
 
-Download the wheel for Apple Silicon (`arm64`) or Intel (`x86_64`) from the Python job in [Checks](https://github.com/nivek3/keylet/actions/workflows/check.yml). Extract the artifact, then install the wheel in a virtual environment. This command uses the Apple Silicon wheel:
+Install the SDK in a virtual environment on Apple Silicon or Intel:
 
 ```sh
-python -m pip install ./keylet_macos-0.1.0-cp310-abi3-macosx_14_0_arm64.whl
+python -m pip install keylet-py
 ```
 
-The distribution is named `keylet-macos` and the import is `keylet`. Use a separate environment if you have the unrelated `keylet` distribution from PyPI installed.
+The distribution is named `keylet-py` and the import is `keylet`. Use a separate environment if you have the unrelated `keylet` distribution from PyPI installed.
+
+You can also download a wheel for your architecture from the Python job in [Checks](https://github.com/nivek3/keylet/actions/workflows/check.yml).
 
 To build from source, follow the [app signing instructions](../docs/signing.md). With Rust and the Apple command-line tools available, run this command from the repository root:
 
@@ -78,3 +80,9 @@ maturin build --release
 ```
 
 Install the resulting wheel in a separate virtual environment and run `tests/test_installed.py` with its Python interpreter. The fixture tests use a development wheel built with `maturin build --profile dev`. Install it in a separate environment and run `tests/test_fixture.py`. The fixture tests use public keys and a simulated helper, so they require no App or wallet. The release wheel omits the fixture entry point.
+
+## Publish a release
+
+Run **Release Python** from GitHub Actions with an existing tag such as `v0.2.0`. The tag must point to a commit with a successful **Checks** run on `main` and available wheel artifacts for both macOS architectures. The default draft run collects the tested wheels and checks their filenames against the tag. Clear **draft** to publish those wheels to PyPI.
+
+Before the first workflow upload, configure a GitHub Trusted Publisher in the PyPI settings for `keylet-py` with owner `nivek3`, repository `keylet`, workflow `release-python.yml`, and environment `pypi`.

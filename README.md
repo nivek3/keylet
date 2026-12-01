@@ -81,7 +81,7 @@ The npm package does not include the macOS app. Build both before using the SDK.
 
 After publication, install the SDK in your Node project with `npm install keylet`. The published package includes the compiled SDK; users do not need to build it. Install and open the complete app to register Bundle ID `com.nivek3.keylet` with macOS; discovery supports renamed apps. See the [API and troubleshooting guide](node/README.md).
 
-Python users can install a macOS wheel or build the SDK from source. See the [Python installation and API guide](python/README.md).
+On macOS, install the Python SDK with `python -m pip install keylet-py`. See the [Python installation and API guide](python/README.md).
 
 ## How it works
 

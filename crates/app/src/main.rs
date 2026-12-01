@@ -7,7 +7,7 @@ mod signer;
 mod theme;
 mod ui;
 
-use model::{Curve, Failure, KeyRequest, Result};
+use model::{Curve, KeyRequest, Result, WalletError};
 use std::{
     io::{Read, Write},
     os::fd::FromRawFd,
@@ -15,9 +15,11 @@ use std::{
 
 fn emit(value: &serde_json::Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, value).map_err(|_| Failure::Transport)?;
-    stdout.write_all(b"\n").map_err(|_| Failure::Transport)?;
-    stdout.flush().map_err(|_| Failure::Transport)
+    serde_json::to_writer(&mut stdout, value).map_err(|_| WalletError::Transport)?;
+    stdout
+        .write_all(b"\n")
+        .map_err(|_| WalletError::Transport)?;
+    stdout.flush().map_err(|_| WalletError::Transport)
 }
 
 fn pipe_descriptor(fd: i32) -> bool {
@@ -60,17 +62,17 @@ fn read_frame(
                 if ready < 0
                     && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
                 {
-                    return Err(Failure::Transport);
+                    return Err(WalletError::Transport);
                 }
             }
         }
         let mut byte = [0];
-        let count = input.read(&mut byte).map_err(|_| Failure::Transport)?;
+        let count = input.read(&mut byte).map_err(|_| WalletError::Transport)?;
         if count == 0 {
             return if data.is_empty() {
                 Ok(None)
             } else {
-                Err(Failure::Input)
+                Err(WalletError::Input)
             };
         }
         if byte[0] == b'\n' {
@@ -78,7 +80,7 @@ fn read_frame(
         }
         data.push(byte[0]);
         if data.len() > max_len {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
     }
     Ok(Some(data))
@@ -92,14 +94,14 @@ fn read_request(
     let Some(data) = read_frame(input, session, fd, 2048)? else {
         return Ok(None);
     };
-    let request: KeyRequest = serde_json::from_slice(&data).map_err(|_| Failure::Input)?;
+    let request: KeyRequest = serde_json::from_slice(&data).map_err(|_| WalletError::Input)?;
     request.validate()?;
     Ok(Some(request))
 }
 
 fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
     if !pipe_descriptor(0) || !pipe_descriptor(3) {
-        return Err(Failure::Transport);
+        return Err(WalletError::Transport);
     }
     macos::initialize_accessory()?;
     let mut session = macos::AuthenticationSession::default();
@@ -128,7 +130,7 @@ fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
             // Only the selected key crosses the inherited private pipe, never stdout.
             secret_pipe
                 .write_all(&*pair.key)
-                .map_err(|_| Failure::Transport)?;
+                .map_err(|_| WalletError::Transport)?;
             emit(
                 &serde_json::json!({"name":request.name,"path":request.path,"curve":request.curve.name(),"publicKey":pair.public_key}),
             )
@@ -145,13 +147,13 @@ fn main_impl() -> Result<()> {
             rlim_max: 0,
         };
         if libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) != 0 {
-            return Err(Failure::Configuration);
+            return Err(WalletError::Configuration);
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let args = std::env::args_os()
         .skip(1)
-        .map(|arg| arg.into_string().map_err(|_| Failure::Input))
+        .map(|arg| arg.into_string().map_err(|_| WalletError::Input))
         .collect::<Result<Vec<_>>>()?;
     let vault = macos::Vault::new()?;
     if args == ["check-signing"] {
@@ -163,7 +165,7 @@ fn main_impl() -> Result<()> {
         return ui::run(vault, None, None);
     }
     if args.len() == 2 && args[0] == "--bridge" {
-        return bridge(&vault, args[1].parse().map_err(|_| Failure::Input)?);
+        return bridge(&vault, args[1].parse().map_err(|_| WalletError::Input)?);
     }
     if let [command, operation, name, options @ ..] = args.as_slice()
         && command == "signer"
@@ -182,7 +184,7 @@ fn main_impl() -> Result<()> {
         return ui::run(vault, None, Some(args[1].clone()));
     }
     if args.len() != 4 || !matches!(args[0].as_str(), "import" | "address") {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     let request = KeyRequest {
         name: args[1].clone(),
@@ -208,7 +210,7 @@ fn main_impl() -> Result<()> {
 
 fn main() {
     // Suppress panic payloads and backtraces, which may contain secret-bearing inputs.
-    std::panic::set_hook(Box::new(|_| eprintln!("{}", Failure::Internal)));
+    std::panic::set_hook(Box::new(|_| eprintln!("{}", WalletError::Internal)));
     let outcome = objc2::rc::autoreleasepool(|_| main_impl());
     if let Err(error) = outcome {
         eprintln!("{error}");

@@ -1,7 +1,7 @@
 use crate::{
     emit,
     macos::{self, AuthContext, AuthenticationSession, Vault},
-    model::{self, Curve, Failure, Result, SignerKey},
+    model::{self, Curve, Result, SignerKey, WalletError},
 };
 use sha3::{Digest, Sha3_256};
 use solana_ed25519::ed_sigs::SigningKey;
@@ -19,20 +19,20 @@ fn parse_curve(text: &str) -> Result<Curve> {
     match text {
         "ed25519" => Ok(Curve::Ed25519),
         "secp256k1" => Ok(Curve::Secp256k1),
-        _ => Err(Failure::Input),
+        _ => Err(WalletError::Input),
     }
 }
 
 /// Parse `--key value` pairs, rejecting unknown and repeated keys.
 fn parse_options<'a>(args: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>> {
     if !args.len().is_multiple_of(2) {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     let mut options: Vec<(&str, &str)> = Vec::new();
     for pair in args.chunks(2) {
-        let key = pair[0].strip_prefix("--").ok_or(Failure::Input)?;
+        let key = pair[0].strip_prefix("--").ok_or(WalletError::Input)?;
         if !allowed.contains(&key) || options.iter().any(|(seen, _)| *seen == key) {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         options.push((key, &pair[1]));
     }
@@ -48,9 +48,9 @@ fn option<'a>(options: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
 
 fn parse_seconds(text: &str) -> Result<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
-    text.parse().map_err(|_| Failure::Input)
+    text.parse().map_err(|_| WalletError::Input)
 }
 
 fn read_payload(input: impl Read) -> Result<Vec<u8>> {
@@ -58,9 +58,9 @@ fn read_payload(input: impl Read) -> Result<Vec<u8>> {
     input
         .take((MAX_SIGNER_PAYLOAD_BYTES + 1) as u64)
         .read_to_end(&mut payload)
-        .map_err(|_| Failure::Transport)?;
+        .map_err(|_| WalletError::Transport)?;
     if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     Ok(payload)
 }
@@ -72,10 +72,10 @@ struct SessionRequest {
 }
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<u8>> {
-    let request: SessionRequest = serde_json::from_slice(frame).map_err(|_| Failure::Input)?;
-    let payload = decode_hex(&request.payload).ok_or(Failure::Input)?;
+    let request: SessionRequest = serde_json::from_slice(frame).map_err(|_| WalletError::Input)?;
+    let payload = decode_hex(&request.payload).ok_or(WalletError::Input)?;
     if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
-        return Err(Failure::Input);
+        return Err(WalletError::Input);
     }
     Ok(payload)
 }
@@ -95,7 +95,7 @@ fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
         }
         Curve::Secp256k1 => {
             let public_key =
-                wallet_crypto::secp256k1_public_key(&key.secret).ok_or(Failure::Corrupt)?;
+                wallet_crypto::secp256k1_public_key(&key.secret).ok_or(WalletError::Corrupt)?;
             serde_json::json!({
                 "name": name,
                 "curve": key.curve.name(),
@@ -110,16 +110,16 @@ fn signature_response(name: &str, key: &SignerKey, payload: &[u8]) -> Result<ser
     match key.curve {
         Curve::Ed25519 => {
             if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
-                return Err(Failure::Input);
+                return Err(WalletError::Input);
             }
             let signature = SigningKey::from_bytes(&key.secret).sign(payload);
             response["signature"] = encode_hex(&signature.to_bytes()).into();
         }
         Curve::Secp256k1 => {
             let digest: &[u8; SECP256K1_DIGEST_BYTES] =
-                payload.try_into().map_err(|_| Failure::Input)?;
+                payload.try_into().map_err(|_| WalletError::Input)?;
             let (signature, recovery) = wallet_crypto::secp256k1_sign_prehash(&key.secret, digest)
-                .ok_or(Failure::Corrupt)?;
+                .ok_or(WalletError::Corrupt)?;
             response["signature"] = encode_hex(&signature).into();
             response["recoveryId"] = recovery.into();
         }
@@ -202,12 +202,12 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
         }
         "derive" => {
             let options = parse_options(args, &["wallet", "curve", "path"])?;
-            let wallet = option(&options, "wallet").ok_or(Failure::Input)?;
-            let curve = parse_curve(option(&options, "curve").ok_or(Failure::Input)?)?;
-            let path = option(&options, "path").ok_or(Failure::Input)?;
+            let wallet = option(&options, "wallet").ok_or(WalletError::Input)?;
+            let curve = parse_curve(option(&options, "curve").ok_or(WalletError::Input)?)?;
+            let path = option(&options, "path").ok_or(WalletError::Input)?;
             model::validate_name(wallet)?;
             if !curve.valid_signer_path(path) {
-                return Err(Failure::Input);
+                return Err(WalletError::Input);
             }
             macos::initialize_accessory()?;
             let context = AuthContext::new(
@@ -253,7 +253,7 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
             vault.delete_signer(name)?;
             emit(&serde_json::json!({"name": name, "deleted": true}))
         }
-        _ => Err(Failure::Input),
+        _ => Err(WalletError::Input),
     }
 }
 
@@ -268,10 +268,10 @@ mod tests {
 
     #[test]
     fn signing_input_is_bounded_and_preserves_exact_bytes() {
-        assert_eq!(read_payload(&[][..]), Err(Failure::Input));
+        assert_eq!(read_payload(&[][..]), Err(WalletError::Input));
         assert_eq!(
             read_payload(&[0; MAX_SIGNER_PAYLOAD_BYTES + 1][..]),
-            Err(Failure::Input)
+            Err(WalletError::Input)
         );
         let mut payload = [0; MAX_SIGNER_PAYLOAD_BYTES];
         payload[1] = b'\n';
@@ -325,7 +325,7 @@ mod tests {
         for payload in [&[7; 31][..], &[7; 33][..]] {
             assert_eq!(
                 signature_response("evm", &key, payload),
-                Err(Failure::Input)
+                Err(WalletError::Input)
             );
         }
     }
@@ -379,13 +379,13 @@ mod tests {
             br#"{"payload":"0x00","extra":1}"#,
             br"{}",
         ] {
-            assert_eq!(parse_frame(invalid), Err(Failure::Input));
+            assert_eq!(parse_frame(invalid), Err(WalletError::Input));
         }
         let too_large = format!(
             r#"{{"payload":"0x{}"}}"#,
             "ab".repeat(MAX_SIGNER_PAYLOAD_BYTES + 1)
         );
-        assert_eq!(parse_frame(too_large.as_bytes()), Err(Failure::Input));
+        assert_eq!(parse_frame(too_large.as_bytes()), Err(WalletError::Input));
     }
 
     #[test]

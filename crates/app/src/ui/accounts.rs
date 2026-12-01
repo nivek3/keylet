@@ -2,7 +2,7 @@ use super::{WalletApp, curve_selector};
 use crate::catalog::Catalog;
 use crate::{
     macos,
-    model::{Curve, DEFAULT_ETH_PATH, Failure, KeyRequest, Result, WalletSummary},
+    model::{Curve, DEFAULT_ETH_PATH, KeyRequest, Result, WalletError, WalletSummary},
     theme,
 };
 use eframe::egui;
@@ -74,11 +74,11 @@ impl AccountView {
             self.path.clone()
         } else {
             if self.index.is_empty() || !self.index.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(Failure::Input);
+                return Err(WalletError::Input);
             }
-            let index = self.index.parse::<u32>().map_err(|_| Failure::Input)?;
+            let index = self.index.parse::<u32>().map_err(|_| WalletError::Input)?;
             if index >= 0x8000_0000 {
-                return Err(Failure::Input);
+                return Err(WalletError::Input);
             }
             crate::model::account_path(self.curve, index)
         };

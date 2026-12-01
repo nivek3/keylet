@@ -1,5 +1,5 @@
 use crate::model::{
-    Failure, KeyRequest, Result, SignerKey, StoredWallet, WalletSeed, WalletSummary,
+    KeyRequest, Result, SignerKey, StoredWallet, WalletError, WalletSeed, WalletSummary,
 };
 use core_foundation::{
     array::CFArray,
@@ -74,12 +74,12 @@ unsafe extern "C" {
 fn status(code: i32) -> Result<()> {
     match code {
         0 => Ok(()),
-        -128 => Err(Failure::Cancelled),
-        -25293 | -25308 => Err(Failure::Authentication),
-        ITEM_NOT_FOUND => Err(Failure::Missing),
-        DUPLICATE_ITEM => Err(Failure::Duplicate),
-        -34018 => Err(Failure::Configuration),
-        _ => Err(Failure::Keychain),
+        -128 => Err(WalletError::Cancelled),
+        -25293 | -25308 => Err(WalletError::Authentication),
+        ITEM_NOT_FOUND => Err(WalletError::Missing),
+        DUPLICATE_ITEM => Err(WalletError::Duplicate),
+        -34018 => Err(WalletError::Configuration),
+        _ => Err(WalletError::Keychain),
     }
 }
 
@@ -100,7 +100,7 @@ fn value(dict: &Dict, key: &str) -> Option<CFType> {
 fn dictionary(value: &CFType) -> Result<Dict> {
     let untyped = value
         .downcast::<CFDictionary>()
-        .ok_or(Failure::Configuration)?;
+        .ok_or(WalletError::Configuration)?;
     // SAFETY: `untyped` is a live CFDictionary; the get rule retains it for the typed wrapper.
     Ok(unsafe { Dict::wrap_under_get_rule(untyped.as_concrete_TypeRef()) })
 }
@@ -111,20 +111,20 @@ fn string(value: Option<CFType>) -> Option<String> {
 
 fn validate_signing(info: &Dict, bundle: &str, group: &str) -> Result<()> {
     if !group.ends_with(&format!(".{bundle}")) || group.contains('*') {
-        return Err(Failure::Configuration);
+        return Err(WalletError::Configuration);
     }
     // SAFETY: Security exports these keys as process-lifetime CFString constants.
     let ent_key = unsafe { symbol(kSecCodeInfoEntitlementsDict) }.to_string();
     // SAFETY: Security exports these keys as process-lifetime CFString constants.
     let flags_key = unsafe { symbol(kSecCodeInfoFlags) }.to_string();
-    let ent = dictionary(&value(info, &ent_key).ok_or(Failure::Configuration)?)?;
+    let ent = dictionary(&value(info, &ent_key).ok_or(WalletError::Configuration)?)?;
     let flags = value(info, &flags_key)
         .and_then(|v| v.downcast::<CFNumber>())
         .and_then(|n| n.to_i64())
-        .ok_or(Failure::Configuration)?;
+        .ok_or(WalletError::Configuration)?;
     let groups = value(&ent, "keychain-access-groups")
         .and_then(|v| v.downcast::<CFArray>())
-        .ok_or(Failure::Configuration)?;
+        .ok_or(WalletError::Configuration)?;
     let groups: Vec<_> = groups
         .get_all_values()
         .into_iter()
@@ -136,7 +136,7 @@ fn validate_signing(info: &Dict, bundle: &str, group: &str) -> Result<()> {
         || flags & 0x10000 == 0
         || flags & 0x2 != 0
     {
-        return Err(Failure::Configuration);
+        return Err(WalletError::Configuration);
     }
     for key in [
         "com.apple.security.get-task-allow",
@@ -146,7 +146,7 @@ fn validate_signing(info: &Dict, bundle: &str, group: &str) -> Result<()> {
         "com.apple.security.cs.allow-unsigned-executable-memory",
     ] {
         if value(&ent, key).is_some_and(|v| v == CFBoolean::true_value().as_CFType()) {
-            return Err(Failure::Configuration);
+            return Err(WalletError::Configuration);
         }
     }
     Ok(())
@@ -244,39 +244,39 @@ impl Vault {
         let bundle = NSBundle::mainBundle();
         let id = bundle
             .bundleIdentifier()
-            .ok_or(Failure::Configuration)?
+            .ok_or(WalletError::Configuration)?
             .to_string();
         let group = bundle
             .objectForInfoDictionaryKey(&NSString::from_str("WalletAccessGroup"))
             .and_then(|v| v.downcast::<NSString>().ok())
-            .ok_or(Failure::Configuration)?
+            .ok_or(WalletError::Configuration)?
             .to_string();
         if !std::path::Path::new(&bundle.bundlePath().to_string())
             .join("Contents/embedded.provisionprofile")
             .is_file()
         {
-            return Err(Failure::Configuration);
+            return Err(WalletError::Configuration);
         }
         // SAFETY: each Copy call writes an owned (+1) reference only on success; null is checked, and each result is wrapped under the create rule so it is released exactly once.
         unsafe {
             let mut code = ptr::null_mut();
             if SecCodeCopySelf(0, &raw mut code) != 0 || code.is_null() {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             let _code = CFType::wrap_under_create_rule(code.cast());
             if SecCodeCheckValidity(code, 0, ptr::null_mut()) != 0 {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             let mut static_code = ptr::null_mut();
             if SecCodeCopyStaticCode(code, 0, &raw mut static_code) != 0 || static_code.is_null() {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             let _static = CFType::wrap_under_create_rule(static_code.cast());
             let mut info = ptr::null();
             if SecCodeCopySigningInformation(static_code, 1 << 1, &raw mut info) != 0
                 || info.is_null()
             {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             let info = Dict::wrap_under_create_rule(info);
             validate_signing(&info, &id, &group)?;
@@ -350,11 +350,11 @@ impl Vault {
                 0 if !result.is_null() => {
                     let data = CFType::wrap_under_create_rule(result)
                         .downcast::<CFData>()
-                        .ok_or(Failure::Settings)?;
-                    let bytes = data.bytes().try_into().map_err(|_| Failure::Settings)?;
+                        .ok_or(WalletError::Settings)?;
+                    let bytes = data.bytes().try_into().map_err(|_| WalletError::Settings)?;
                     Ok(u64::from_be_bytes(bytes))
                 }
-                _ => Err(Failure::Settings),
+                _ => Err(WalletError::Settings),
             }
         }
     }
@@ -388,16 +388,16 @@ impl Vault {
                 }
                 status => status,
             };
-            status(result).map_err(|_| Failure::Settings)
+            status(result).map_err(|_| WalletError::Settings)
         }
     }
 
     pub fn insert(&self, summary: &WalletSummary, wallet: &StoredWallet) -> Result<()> {
         let name = &summary.name;
         crate::model::validate_name(name)?;
-        let data = Zeroizing::new(serde_json::to_vec(wallet).map_err(|_| Failure::Corrupt)?);
+        let data = Zeroizing::new(serde_json::to_vec(wallet).map_err(|_| WalletError::Corrupt)?);
         if wallet.version != 1 || data.len() > 16384 {
-            return Err(Failure::Corrupt);
+            return Err(WalletError::Corrupt);
         }
         self.insert_protected(
             WALLET_SERVICE,
@@ -441,7 +441,7 @@ impl Vault {
                 let _ = CFType::wrap_under_create_rule(error.cast());
             }
             if acl.is_null() {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             let acl = CFType::wrap_under_create_rule(acl.cast());
             let mut q = self.item_query(service, Some(name));
@@ -499,21 +499,22 @@ impl Vault {
                 &raw mut result,
             ))?;
             if result.is_null() {
-                return Err(Failure::Corrupt);
+                return Err(WalletError::Corrupt);
             }
             Ok(CFType::wrap_under_create_rule(result))
         }
     }
 
     fn decode_wallet(data: &CFType) -> Result<StoredWallet> {
-        let data = data.downcast::<CFData>().ok_or(Failure::Corrupt)?;
+        let data = data.downcast::<CFData>().ok_or(WalletError::Corrupt)?;
         if data.len() > 16384 {
-            return Err(Failure::Corrupt);
+            return Err(WalletError::Corrupt);
         }
         let owned = Zeroizing::new(data.bytes().to_vec());
-        let wallet: StoredWallet = serde_json::from_slice(&owned).map_err(|_| Failure::Corrupt)?;
+        let wallet: StoredWallet =
+            serde_json::from_slice(&owned).map_err(|_| WalletError::Corrupt)?;
         if wallet.version != 1 {
-            return Err(Failure::Corrupt);
+            return Err(WalletError::Corrupt);
         }
         Ok(wallet)
     }
@@ -559,11 +560,11 @@ impl Vault {
                 CFBoolean::true_value().as_CFType(),
             ));
         }
-        let item = dictionary(&Self::copy_item(&query)?).map_err(|_| Failure::Corrupt)?;
+        let item = dictionary(&Self::copy_item(&query)?).map_err(|_| WalletError::Corrupt)?;
         // SAFETY: the item dictionary owns the returned value.
         let data = item
             .find(unsafe { symbol(kSecValueData) })
-            .ok_or(Failure::Corrupt)?;
+            .ok_or(WalletError::Corrupt)?;
         let wallet = Self::decode_wallet(&data)?;
         let seed = WalletSeed::new(&wallet)?;
         let address = seed.derive(request, None)?.address;
@@ -589,7 +590,7 @@ impl Vault {
     }
 
     fn decode_signer(data: &CFType) -> Result<SignerKey> {
-        let data = data.downcast::<CFData>().ok_or(Failure::Corrupt)?;
+        let data = data.downcast::<CFData>().ok_or(WalletError::Corrupt)?;
         SignerKey::decode(data.bytes())
     }
 
@@ -621,15 +622,15 @@ impl Vault {
             }
             status(code)?;
             if output.is_null() {
-                return Err(Failure::Corrupt);
+                return Err(WalletError::Corrupt);
             }
             let rows = CFType::wrap_under_create_rule(output)
                 .downcast::<CFArray>()
-                .ok_or(Failure::Corrupt)?;
+                .ok_or(WalletError::Corrupt)?;
             let mut names = Vec::new();
             for row in rows.get_all_values() {
-                let row =
-                    dictionary(&CFType::wrap_under_get_rule(row)).map_err(|_| Failure::Corrupt)?;
+                let row = dictionary(&CFType::wrap_under_get_rule(row))
+                    .map_err(|_| WalletError::Corrupt)?;
                 if let Some(name) = string(value(&row, &symbol(kSecAttrAccount).to_string())) {
                     names.push(name);
                 }
@@ -667,7 +668,7 @@ impl Vault {
                 .find(&key)
                 .and_then(|v| v.downcast::<CFData>())
                 .filter(|data| !data.is_empty())
-                .ok_or(Failure::Corrupt)?;
+                .ok_or(WalletError::Corrupt)?;
             // The data protection Keychain selects the item directly by persistent reference.
             Ok(Dict::from_CFType_pairs(&[
                 (key, persistent_ref.as_CFType()),
@@ -713,8 +714,10 @@ impl Vault {
             ));
             let deletion = {
                 // Fetch protected data and identity in the same authenticated lookup.
-                let item = dictionary(&Self::copy_item(&q)?).map_err(|_| Failure::Corrupt)?;
-                let data = item.find(symbol(kSecValueData)).ok_or(Failure::Corrupt)?;
+                let item = dictionary(&Self::copy_item(&q)?).map_err(|_| WalletError::Corrupt)?;
+                let data = item
+                    .find(symbol(kSecValueData))
+                    .ok_or(WalletError::Corrupt)?;
                 validate(&data)?;
                 Self::persistent_item_query(&item, context)?
             };
@@ -724,11 +727,11 @@ impl Vault {
 }
 
 pub fn configure_window_background([red, green, blue]: [u8; 3]) -> Result<()> {
-    let mtm = MainThreadMarker::new().ok_or(Failure::Configuration)?;
+    let mtm = MainThreadMarker::new().ok_or(WalletError::Configuration)?;
     let window = NSApplication::sharedApplication(mtm)
         .windows()
         .firstObject()
-        .ok_or(Failure::Configuration)?;
+        .ok_or(WalletError::Configuration)?;
     let background = NSColor::colorWithSRGBRed_green_blue_alpha(
         f64::from(red) / 255.0,
         f64::from(green) / 255.0,
@@ -743,7 +746,7 @@ pub fn configure_window_background([red, green, blue]: [u8; 3]) -> Result<()> {
 }
 
 pub fn initialize_accessory() -> Result<()> {
-    let mtm = MainThreadMarker::new().ok_or(Failure::Configuration)?;
+    let mtm = MainThreadMarker::new().ok_or(WalletError::Configuration)?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
@@ -751,15 +754,15 @@ pub fn initialize_accessory() -> Result<()> {
 }
 
 pub fn generate_mnemonic() -> Result<Zeroizing<String>> {
-    let entropy = random_secret::<16>().map_err(|_| Failure::Derivation)?;
-    wallet_crypto::mnemonic_from_entropy(&entropy).map_err(|_| Failure::Derivation)
+    let entropy = random_secret::<16>().map_err(|_| WalletError::Derivation)?;
+    wallet_crypto::mnemonic_from_entropy(&entropy).map_err(|_| WalletError::Derivation)
 }
 
 pub fn random_secret<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     let mut entropy = Zeroizing::new([0u8; N]);
     // SAFETY: `entropy` is a writable buffer of exactly N bytes.
     if unsafe { SecRandomCopyBytes(kSecRandomDefault, N, entropy.as_mut_ptr().cast()) } != 0 {
-        return Err(Failure::Keychain);
+        return Err(WalletError::Keychain);
     }
     Ok(entropy)
 }
@@ -781,7 +784,7 @@ impl SecureInput {
                 }
             } != 0
             {
-                return Err(Failure::Configuration);
+                return Err(WalletError::Configuration);
             }
             self.0 = enabled;
         }
@@ -814,7 +817,7 @@ impl Clipboard {
             &NSString::from_str(words),
             &NSString::from_str("public.utf8-plain-text"),
         ) {
-            return Err(Failure::Transport);
+            return Err(WalletError::Transport);
         }
         self.expiry = Some((
             Instant::now() + Duration::from_secs(60),
@@ -828,13 +831,13 @@ impl Clipboard {
         let value = self
             .board
             .stringForType(&NSString::from_str("public.utf8-plain-text"))
-            .ok_or(Failure::Input)?;
+            .ok_or(WalletError::Input)?;
         if value.length() > 4096 {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         let value = Zeroizing::new(value.to_string());
         if value.len() > 4096 {
-            return Err(Failure::Input);
+            return Err(WalletError::Input);
         }
         Ok(value)
     }
@@ -889,7 +892,7 @@ impl ClipboardGate {
         let monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
         }
-        .ok_or(Failure::Configuration)?;
+        .ok_or(WalletError::Configuration)?;
         Ok(Self { monitor, blocked })
     }
 
@@ -1110,7 +1113,7 @@ mod tests {
             let without_reference = Dict::from_CFType_pairs(std::slice::from_ref(&account));
             assert!(matches!(
                 Vault::persistent_item_query(&without_reference, &context),
-                Err(Failure::Corrupt)
+                Err(WalletError::Corrupt)
             ));
             let reference = CFData::from_buffer(b"test-reference").as_CFType();
             let item = Dict::from_CFType_pairs(&[account, (key.clone(), reference.clone())]);
@@ -1126,11 +1129,11 @@ mod tests {
 
     #[test]
     fn status_errors_do_not_expose_framework_messages() {
-        assert_eq!(status(-34018), Err(Failure::Configuration));
-        assert_eq!(status(-25293), Err(Failure::Authentication));
-        assert_eq!(status(-25308), Err(Failure::Authentication));
-        assert_eq!(status(-25299), Err(Failure::Duplicate));
-        assert_eq!(status(-1), Err(Failure::Keychain));
+        assert_eq!(status(-34018), Err(WalletError::Configuration));
+        assert_eq!(status(-25293), Err(WalletError::Authentication));
+        assert_eq!(status(-25308), Err(WalletError::Authentication));
+        assert_eq!(status(-25299), Err(WalletError::Duplicate));
+        assert_eq!(status(-1), Err(WalletError::Keychain));
     }
 
     #[test]
@@ -1174,7 +1177,7 @@ mod tests {
         ] {
             assert_eq!(
                 validate_signing(&info, "com.example.Wallet", group),
-                Err(Failure::Configuration)
+                Err(WalletError::Configuration)
             );
         }
     }

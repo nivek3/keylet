@@ -1,43 +1,61 @@
 //! Errors for wallet derivation and the app's helper protocol.
 
-use strum::{Display, EnumString};
+use strum::{Display, EnumMessage, EnumString};
 use thiserror::Error;
 
 /// An error code written by the app to stderr and recognized by the SDK.
-#[derive(Clone, Copy, Debug, Display, EnumString, Eq, Error, PartialEq)]
-pub enum HelperError {
+#[derive(Clone, Copy, Debug, Display, EnumMessage, EnumString, Eq, Error, PartialEq)]
+pub enum WalletError {
     /// The user cancelled the operation.
     #[strum(serialize = "CANCELLED")]
     Cancelled,
     /// macOS did not authenticate the user.
-    #[strum(serialize = "AUTHENTICATION_FAILED")]
+    #[strum(
+        serialize = "AUTHENTICATION_FAILED",
+        message = "macOS authentication was not completed. Nothing was unlocked."
+    )]
     Authentication,
     /// The requested entry does not exist.
     #[strum(serialize = "NOT_FOUND")]
     Missing,
     /// An entry with this name already exists.
-    #[strum(serialize = "ALREADY_EXISTS")]
+    #[strum(
+        serialize = "ALREADY_EXISTS",
+        message = "That name already exists. The existing wallet was not changed."
+    )]
     Duplicate,
     /// The Keychain operation failed.
     #[strum(serialize = "KEYCHAIN_ERROR")]
     Keychain,
     /// The signing or secure-input configuration is invalid.
-    #[strum(serialize = "SIGNING_CONFIGURATION")]
+    #[strum(
+        serialize = "SIGNING_CONFIGURATION",
+        message = "The app's signing or secure-input configuration is invalid. Rebuild with your Personal Team."
+    )]
     Configuration,
     /// The app rejected the request.
     #[strum(serialize = "INVALID_INPUT")]
     Input,
     /// The app rejected the recovery phrase.
-    #[strum(serialize = "INVALID_MNEMONIC")]
+    #[strum(
+        serialize = "INVALID_MNEMONIC",
+        message = "Check the seed phrase words and their order."
+    )]
     Mnemonic,
     /// The app could not derive a key.
     #[strum(serialize = "DERIVATION_FAILED")]
     Derivation,
     /// The public key differs from the expected key.
-    #[strum(serialize = "PUBLIC_KEY_MISMATCH")]
+    #[strum(
+        serialize = "PUBLIC_KEY_MISMATCH",
+        message = "The seed phrase, passphrase, or path doesn't match this Ed25519 public key."
+    )]
     PublicKey,
     /// The address differs from the expected address.
-    #[strum(serialize = "ADDRESS_MISMATCH")]
+    #[strum(
+        serialize = "ADDRESS_MISMATCH",
+        message = "The seed phrase, passphrase, or path doesn't match this Ethereum address."
+    )]
     Address,
     /// Communication with the app failed.
     #[strum(serialize = "TRANSPORT_ERROR")]
@@ -52,11 +70,22 @@ pub enum HelperError {
     #[strum(serialize = "NAME_LIST_CHANGED")]
     CatalogChanged,
     /// The app could not load or save its settings.
-    #[strum(serialize = "SETTINGS_ERROR")]
+    #[strum(
+        serialize = "SETTINGS_ERROR",
+        message = "Unable to read authentication settings. Open Settings and save an option."
+    )]
     Settings,
     /// The app encountered an internal failure.
     #[strum(serialize = "INTERNAL_ERROR")]
     Internal,
+}
+
+impl WalletError {
+    /// Returns the default wallet UI message for this error.
+    pub fn user_message(&self) -> &'static str {
+        self.get_message()
+            .unwrap_or("Check the name, path, and passphrase. Nothing was saved.")
+    }
 }
 
 /// A derivation failure without secret-bearing context.
@@ -71,4 +100,25 @@ pub enum DeriveError {
     /// The backend rejected a derivation step.
     #[error("key derivation failed")]
     DerivationFailed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WalletError;
+
+    #[test]
+    fn user_messages_preserve_helper_protocol_codes() {
+        let error = WalletError::Mnemonic;
+        assert_eq!(
+            error.user_message(),
+            "Check the seed phrase words and their order."
+        );
+        assert_eq!(error.to_string(), "INVALID_MNEMONIC");
+        assert_eq!("INVALID_MNEMONIC".parse::<WalletError>(), Ok(error));
+        assert!(error.user_message().parse::<WalletError>().is_err());
+        assert_eq!(
+            WalletError::Input.user_message(),
+            "Check the name, path, and passphrase. Nothing was saved."
+        );
+    }
 }

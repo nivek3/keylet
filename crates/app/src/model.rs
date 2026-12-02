@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 pub use wallet_crypto::Curve;
-use wallet_crypto::{DeriveError, PublicKey, Seed, encode_hex};
+use wallet_crypto::{DeriveError, PublicKey, Seed, encode_hex, parse_derivation_path};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crate::error::{Result, WalletError};
@@ -224,8 +224,10 @@ impl WalletSummary {
         }
     }
 
-    /// The cached address for a standard account path, if that index is cached.
+    /// Look up a cached address by its child indices, including remembered paths.
     pub fn cached_account(&self, curve: Curve, path: &str) -> Option<&str> {
+        let parsed = parse_derivation_path(path)?;
+        let path = parsed.to_string();
         let accounts = match curve {
             Curve::Secp256k1 => &self.ethereum_accounts,
             Curve::Ed25519 => &self.solana_accounts,
@@ -242,7 +244,10 @@ impl WalletSummary {
             .or_else(|| {
                 self.saved_accounts
                     .iter()
-                    .find(|saved| saved.curve == curve && saved.path == path)
+                    .find(|saved| {
+                        saved.curve == curve
+                            && parse_derivation_path(&saved.path).as_ref() == Some(&parsed)
+                    })
                     .map(|saved| saved.address.as_str())
             })
     }
@@ -712,6 +717,14 @@ mod tests {
             ]
         );
         assert!(summary.validate().is_ok());
+        assert_eq!(
+            summary.cached_account(Curve::Secp256k1, "m/44h/60h/0h/0/0"),
+            summary.ethereum_address.as_deref()
+        );
+        assert_eq!(
+            summary.cached_account(Curve::Ed25519, "m/44h/501h/12h/0h"),
+            Some(summary.saved_accounts[1].address.as_str())
+        );
     }
 
     #[test]

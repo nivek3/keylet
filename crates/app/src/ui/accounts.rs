@@ -195,7 +195,7 @@ impl AccountView {
             Some(request)
         } else {
             self.message = if self.full_path {
-                "Enter a valid derivation path. Solana requires every component to be hardened."
+                "Enter a valid derivation path. End each hardened index with ' or h. Solana requires all indices to be hardened."
             } else {
                 "Enter a whole-number index from 0 to 2147483647."
             }

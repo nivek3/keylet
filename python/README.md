@@ -37,7 +37,7 @@ solana_keys = get_key_pair(
 ```
 
 - For `secp256k1`, pass an `index` from 0 to 2³¹ − 1 to select `m/44'/60'/0'/0/{index}`, or pass a full `path`. The default index is 0.
-- For SLIP-0010 `ed25519`, pass a full hardened `path`. Both SDKs derive the same keys for the same wallet and path.
+- For SLIP-0010 `ed25519`, pass a full hardened `path`. A hardened index accepts either an apostrophe or a lowercase `h`. For example, `m/44h/501h/2h/0h` and `m/44'/501'/2'/0'` select the same key.
 - Read the result from `keys.public_key` and `keys.private_key`. Both are lowercase `0x` hex. The secp256k1 public key is compressed and the Ed25519 private key is a 32-byte seed.
 - The optional `auth_ttl` sets a shorter reuse window in whole seconds, from 0 to 2⁵³ − 1. By default the SDK follows the app's **Settings → Reuse Node auth** value, which also applies to Python. The default app setting and an explicit `auth_ttl=0` both require authentication on each call.
 

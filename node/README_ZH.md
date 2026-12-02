@@ -32,7 +32,7 @@ const { publicKey, privateKey } = await getKeyPair({
 });
 ```
 
-`curve` 必传。secp256k1 可传可选 `index`（默认 0）或完整 EVM `path`，两者不能同时使用。Ed25519 必须传各级 hardened 的完整路径，如 `{ name: 'trading', curve: 'ed25519', path: "m/44'/501'/0'/0'" }`，不接受 `index`。恢复现有钱包必须使用原钱包的确切派生规则。
+`curve` 必传。secp256k1 可传可选 `index`（默认 0）或完整 EVM `path`，两者不能同时使用。Ed25519 必须传各级 hardened 的完整路径，如 `{ name: 'trading', curve: 'ed25519', path: "m/44'/501'/0'/0'" }`，不接受 `index`。硬化索引可以用单引号或小写 `h` 表示。例如，`m/44h/501h/2h/0h` 和 `m/44'/501'/2'/0'` 派生出同一把密钥。
 
 结果均为 `0x` hex。secp256k1 返回 32 字节私钥标量和 33 字节压缩公钥；Ed25519 返回 32 字节子 seed 和 32 字节公钥。不要记录或持久化私钥，业务自行管理签名库。
 

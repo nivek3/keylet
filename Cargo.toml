@@ -35,7 +35,6 @@ bip39 = { version = "=3.0.0", features = ["zeroize"] }
 block2 = "0.6"
 bs58 = "=0.5.1"
 core-foundation = "=0.10.1"
-derivation-path = "=0.2.0"
 eframe = { version = "=0.33.3", default-features = false, features = [
 	"default_fonts",
 	"glow",

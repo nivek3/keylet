@@ -110,6 +110,8 @@ const keys = await getKeyPair({
 });
 ```
 
+硬化索引可以用单引号或小写 `h` 表示。例如，`m/44h/501h/2h/0h` 和 `m/44'/501'/2'/0'` 派生出同一把密钥。
+
 结果均为带 `0x` 前缀的十六进制字符串。Ed25519 返回 32 字节子 seed 和 32 字节公钥，不是 64 字节 Solana keypair；应使用 Ed25519 工具，不能传给 ethers `Wallet` 来获得对应 Solana 账户。
 
 恢复现有账户必须使用原派生路径和 BIP-39 附加口令。密钥格式、参数和示例详见 [Node.js API 文档](node/README_ZH.md)。

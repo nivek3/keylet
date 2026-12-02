@@ -32,7 +32,7 @@ const { publicKey, privateKey } = await getKeyPair({
 });
 ```
 
-`curve` is required. secp256k1 accepts an optional `index` (default 0) or an explicit EVM `path`, but not both. Ed25519 requires an explicit hardened-only path, such as `{ name: 'trading', curve: 'ed25519', path: "m/44'/501'/0'/0'" }`, and does not accept `index`. Use the original wallet's exact derivation path.
+`curve` is required. secp256k1 accepts an optional `index` (default 0) or an explicit EVM `path`, but not both. Ed25519 requires an explicit hardened-only path, such as `{ name: 'trading', curve: 'ed25519', path: "m/44'/501'/0'/0'" }`, and does not accept `index`. A hardened index accepts either an apostrophe or a lowercase `h`. For example, `m/44h/501h/2h/0h` and `m/44'/501'/2'/0'` select the same key.
 
 Both result fields are `0x` hex strings. secp256k1 returns a 32-byte private scalar and 33-byte compressed public key; Ed25519 returns a 32-byte child seed and 32-byte public key. Never log or persist private keys. Your application manages its own signing library.
 

@@ -10,7 +10,7 @@ export type WalletSelection = {
   name: string;
 } & (
   | ({ curve: 'secp256k1' } & ({ index?: number; path?: never } | { path: string; index?: never }))
-  /** SLIP-0010: callers choose the full hardened derivation path. */
+  /** Every Ed25519 path component must be hardened. Both 0h and 0' denote hardened index zero. */
   | { curve: 'ed25519'; path: string; index?: never }
 );
 

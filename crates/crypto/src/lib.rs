@@ -4,7 +4,6 @@ use bip32::{
     secp256k1::ecdsa::{SigningKey, VerifyingKey},
 };
 use bip39::{Language, Mnemonic};
-use derivation_path::{ChildIndex, DerivationPathType};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use solana_ed25519::ed_sigs::ExtendedSigningKey;
@@ -33,11 +32,9 @@ pub const MAX_DERIVATION_PATH_LENGTH: usize = 128;
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Curve {
-    #[strum(serialize = "secp256k1")]
     /// BIP-32 secp256k1, used by Ethereum and Bitcoin.
     Secp256k1,
     /// SLIP-0010 Ed25519 with hardened paths only, used by Solana.
-    #[strum(serialize = "ed25519")]
     Ed25519,
 }
 
@@ -76,14 +73,17 @@ impl Curve {
 
 /// Check if a derivation path is a valid Ethereum BIP-44 path.
 fn is_ethereum_bip44_path(path: &DerivationPath) -> bool {
-    let children: Vec<_> = path
-        .iter()
-        .map(|child| ChildIndex::from_bits(child.into()))
-        .collect();
-    let path = derivation_path::DerivationPath::new(children);
-    path.path_type() == DerivationPathType::BIP44
-        && path.path()[1].to_u32() == 60
-        && matches!(path.path()[3].to_u32(), 0 | 1)
+    let [purpose, coin, account, change, index] = path.as_ref() else {
+        return false;
+    };
+    purpose.is_hardened()
+        && purpose.index() == 44
+        && coin.is_hardened()
+        && coin.index() == 60
+        && account.is_hardened()
+        && !change.is_hardened()
+        && matches!(change.index(), 0 | 1)
+        && !index.is_hardened()
 }
 
 /// Keylet accepts non-root Ed25519 paths with only hardened children.
@@ -92,11 +92,16 @@ fn is_ed25519_slip10_path(path: &DerivationPath) -> bool {
 }
 
 /// Parse a BIP-32 path within Keylet's 128-byte input limit.
-pub fn parse_derivation_path(path: &str) -> Option<DerivationPath> {
+fn parse_derivation_path(path: &str) -> Option<DerivationPath> {
     if path.len() > MAX_DERIVATION_PATH_LENGTH {
         return None;
     }
     path.parse().ok()
+}
+
+/// Format a BIP-32 path with decimal indices and apostrophes for hardened children.
+pub fn canonical_derivation_path(path: &str) -> Option<String> {
+    parse_derivation_path(path).map(|parsed| parsed.to_string())
 }
 
 /// Encode bytes as lowercase hex with a `0x` prefix, as every Keylet protocol does.
@@ -471,6 +476,39 @@ mod tests {
     }
 
     #[test]
+    fn hardened_spellings_derive_the_same_public_keys() {
+        let seed = Seed::new(WORDS, "").unwrap();
+        for (curve, path, public_hex) in [
+            (
+                Curve::Secp256k1,
+                PATH,
+                "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75",
+            ),
+            (
+                Curve::Ed25519,
+                "m/44'/501'/0'/0'",
+                "0bf32b9f0db09672038fea36139b18f98a5f0149ef4ce0332e44b9a77e83c22d",
+            ),
+        ] {
+            for spelling in [
+                path.to_owned(),
+                path.replace('\'', "h"),
+                path.replacen('\'', "h", 1),
+            ] {
+                assert!(curve.valid_wallet_path(&spelling));
+                assert!(curve.valid_signer_path(&spelling));
+                assert_eq!(canonical_derivation_path(&spelling).as_deref(), Some(path));
+                let (_, key) = seed.derive(curve, &spelling).unwrap();
+                let public = match key {
+                    PublicKey::Secp256k1(key) => key.compressed_bytes().to_vec(),
+                    PublicKey::Ed25519(key) => key.to_vec(),
+                };
+                assert_eq!(public, bytes(public_hex));
+            }
+        }
+    }
+
+    #[test]
     fn wallet_paths_follow_ethereum_bip44_or_hardened_ed25519() {
         for path in [
             "m/44'/60'/0'/0/0",
@@ -485,6 +523,12 @@ mod tests {
             "m/44'/0'/0'/0/0",
             "m/44'/60'/0'/2/0",
             "m/44'/60'/0/0/0",
+            "m/44/60'/0'/0/0",
+            "m/44'/60/0'/0/0",
+            "m/44'/60'/0'/0h/0",
+            "m/44'/60'/0'/0/0h",
+            "m/44'/60'/0'/0",
+            "m/44'/60'/0'/0/0/0",
             "m/84'/0'/0'/0/0",
             "m/44'/60'/2147483648'/0/0",
         ] {

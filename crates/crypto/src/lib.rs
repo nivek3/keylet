@@ -9,31 +9,36 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use solana_ed25519::ed_sigs::ExtendedSigningKey;
 use std::fmt;
+use strum::{AsRefStr, Display, EnumString};
 use zeroize::Zeroizing;
 
 pub mod error;
 pub use error::DeriveError;
 
+/// Largest payload a local signer accepts: a full Solana transaction message.
+pub const MAX_SIGNER_PAYLOAD_BYTES: usize = 1232;
+
+/// Size of the prehashed digest a secp256k1 signer signs.
+pub const SECP256K1_DIGEST_BYTES: usize = 32;
+
 /// The two curves supported by the app and the Node bridge.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+///
+/// Their protocol names are the variant names in lowercase: `secp256k1` and `ed25519`.
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, AsRefStr, Display, EnumString,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Curve {
+    #[strum(serialize = "secp256k1")]
     /// BIP-32 secp256k1, used by Ethereum and Bitcoin.
-    #[serde(rename = "secp256k1")]
     Secp256k1,
     /// SLIP-0010 Ed25519 with hardened paths only, used by Solana.
-    #[serde(rename = "ed25519")]
+    #[strum(serialize = "ed25519")]
     Ed25519,
 }
 
 impl Curve {
-    /// The curve identifier used by the bridge protocol.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Secp256k1 => "secp256k1",
-            Self::Ed25519 => "ed25519",
-        }
-    }
-
     /// Check a wallet path against the rules for this curve.
     pub fn valid_wallet_path(self, path: &str) -> bool {
         if path.len() > 128 {
@@ -88,12 +93,6 @@ impl Curve {
             }
     }
 }
-
-/// Largest payload a local signer accepts: a full Solana transaction message.
-pub const MAX_SIGNER_PAYLOAD_BYTES: usize = 1232;
-
-/// Size of the prehashed digest a secp256k1 signer signs.
-pub const SECP256K1_DIGEST_BYTES: usize = 32;
 
 /// Encode bytes as lowercase hex with a `0x` prefix, as every Keylet protocol does.
 #[must_use]
@@ -451,6 +450,20 @@ mod tests {
             Seed::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon", "").err(),
             Some(DeriveError::InvalidMnemonic)
         );
+    }
+
+    #[test]
+    fn curve_names_match_protocol_strings() {
+        for (curve, name) in [(Curve::Secp256k1, "secp256k1"), (Curve::Ed25519, "ed25519")] {
+            assert_eq!(curve.as_ref(), name);
+            assert_eq!(curve.to_string(), name);
+            assert_eq!(name.parse::<Curve>(), Ok(curve));
+            let wire_value = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(curve).unwrap(), wire_value);
+            assert_eq!(serde_json::from_value::<Curve>(wire_value).unwrap(), curve);
+        }
+        assert!("bitcoin".parse::<Curve>().is_err());
+        assert!("Ed25519".parse::<Curve>().is_err());
     }
 
     #[test]

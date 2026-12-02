@@ -3504,6 +3504,7 @@ dependencies = [
  "bip39",
  "derivation-path",
  "serde",
+ "serde_json",
  "sha3",
  "solana-ed25519",
  "strum",

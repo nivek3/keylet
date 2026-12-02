@@ -1,6 +1,6 @@
 use super::{MIN_RECOVERY_CARD_HEIGHT, Stage, WalletApp, phrase_card};
 use crate::{
-    model::{Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, KeyRequest, WalletSummary},
+    model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
     theme::{self, RowValue},
 };
 use eframe::egui::{self, Align, Frame, Id, Layout, Margin, RichText, ViewportCommand};
@@ -179,13 +179,13 @@ impl WalletApp {
                 (
                     "Ethereum",
                     Curve::Secp256k1,
-                    DEFAULT_ETH_PATH,
+                    ETH_DERIVATION_PATH,
                     entry.ethereum_address.as_deref(),
                 ),
                 (
                     "Solana",
                     Curve::Ed25519,
-                    DEFAULT_SOL_PATH,
+                    SOL_DERIVATION_PATH,
                     entry.solana_address.as_deref(),
                 ),
             ] {
@@ -221,7 +221,7 @@ impl WalletApp {
         });
         theme::footnote(
             ui,
-            &format!("Cached from {DEFAULT_ETH_PATH} and {DEFAULT_SOL_PATH}."),
+            &format!("Cached from {ETH_DERIVATION_PATH} and {SOL_DERIVATION_PATH}."),
         );
         if let Some((label, curve, path)) = copy {
             let request = KeyRequest {

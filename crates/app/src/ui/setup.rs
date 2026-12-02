@@ -7,7 +7,7 @@ use crate::{
     catalog::Catalog,
     macos,
     model::{
-        Curve, DEFAULT_ETH_PATH, DEFAULT_SOL_PATH, PendingWallet, Result, StoredWallet,
+        Curve, ETH_DERIVATION_PATH, PendingWallet, Result, SOL_DERIVATION_PATH, StoredWallet,
         WalletError, WalletSetup, WalletSummary, check_passphrase, derive, normalize,
     },
     theme::{self, WalletChoice},
@@ -183,9 +183,9 @@ impl WalletApp {
         self.wallets.sort_by(|a, b| a.name.cmp(&b.name));
         self.wipe_draft();
         let metadata = if self.curve == Curve::Secp256k1 {
-            serde_json::json!({"name":self.name,"curve":self.curve.name(),"path":self.path,"publicKey":self.public_key,"address":self.identifier})
+            serde_json::json!({"name":self.name,"curve":self.curve,"path":self.path,"publicKey":self.public_key,"address":self.identifier})
         } else {
-            serde_json::json!({"name":self.name,"curve":self.curve.name(),"path":self.path,"publicKey":self.public_key})
+            serde_json::json!({"name":self.name,"curve":self.curve,"path":self.path,"publicKey":self.public_key})
         };
         let output = if self.session == Session::Import {
             crate::emit(&metadata)
@@ -220,7 +220,7 @@ impl WalletApp {
             self.name.clear();
             self.expected.clear();
             self.curve = Curve::Secp256k1;
-            self.path = DEFAULT_ETH_PATH.into();
+            self.path = ETH_DERIVATION_PATH.into();
             self.message.clear();
             self.stage = Stage::Details;
         }
@@ -233,9 +233,9 @@ impl WalletApp {
         if self.curve != previous {
             self.expected.clear();
             self.path = if self.curve == Curve::Secp256k1 {
-                DEFAULT_ETH_PATH.into()
+                ETH_DERIVATION_PATH.into()
             } else {
-                DEFAULT_SOL_PATH.into()
+                SOL_DERIVATION_PATH.into()
             };
         }
         theme::public_field(ui, "Wallet name", &mut self.name, 64);
@@ -281,7 +281,7 @@ impl WalletApp {
 
     pub(super) fn show_secrets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         if self.session == Session::Import {
-            theme::hint(ui, &format!("{} · {}", self.curve.name(), self.path));
+            theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         }
         if focused {
             if self.setup == WalletSetup::Import {
@@ -448,7 +448,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_success(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        theme::hint(ui, &format!("{} · {}", self.curve.name(), self.path));
+        theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         theme::label(ui, "Public key");
         ui.label(egui::RichText::new(&self.public_key).monospace());
         if self.curve == Curve::Secp256k1 {

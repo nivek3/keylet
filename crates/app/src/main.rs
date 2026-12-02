@@ -114,10 +114,11 @@ fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
             // Reuse requires a saved policy in the app's private Keychain group.
             let ttl = requested_ttl.min(vault.authentication_ttl()?);
             let reason = format!(
-                "provide a private key from wallet \"{}\" to your script\nCurve: {}\nPath: {}",
-                request.name,
-                request.curve.name(),
-                request.path
+                r#"provide a private key from wallet "{name}" to your script{newline}Curve: {curve}{newline}Path: {path}"#,
+                name = request.name,
+                curve = request.curve,
+                path = request.path,
+                newline = '\n'
             );
             let context = session.context(
                 &reason,
@@ -132,7 +133,7 @@ fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
                 .write_all(&*pair.key)
                 .map_err(|_| WalletError::Transport)?;
             emit(
-                &serde_json::json!({"name":request.name,"path":request.path,"curve":request.curve.name(),"publicKey":pair.public_key}),
+                &serde_json::json!({"name":request.name,"path":request.path,"curve":request.curve,"publicKey":pair.public_key}),
             )
         })?;
     }

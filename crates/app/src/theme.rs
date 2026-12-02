@@ -14,6 +14,9 @@ pub const PAGE_MARGIN: Margin = Margin::symmetric(24, 16);
 /// Width kept clear for the window's traffic-light buttons.
 pub const TRAFFIC_LIGHTS: f32 = 78.0;
 pub const TOOLBAR_HEIGHT: f32 = 32.0;
+pub const WALLET_ROW_HEIGHT: f32 = 44.0;
+/// Line weight shared by the toolbar glyphs so they read as one set.
+const TOOLBAR_STROKE: f32 = 1.5;
 pub const INK: Color32 = Color32::from_rgb(29, 29, 31);
 pub const MUTED: Color32 = Color32::from_rgb(92, 92, 97);
 pub const SIDEBAR_INK: Color32 = Color32::from_rgb(72, 72, 77);
@@ -44,6 +47,7 @@ const HOVER: Color32 = Color32::from_black_alpha(10);
 const SHADOW: Color32 = Color32::from_black_alpha(28);
 const CARD_RADIUS: u8 = 10;
 const ROW_PADDING: egui::Vec2 = egui::vec2(14.0, 10.0);
+const MEDIUM: &str = "medium";
 /// A tile's vertical gradient, lighter at the top like the generated icons in
 /// Passwords. A solid color has equal ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,8 +115,6 @@ fn paint_tile(painter: &egui::Painter, rect: egui::Rect, radius: f32, tile: Tile
     }
     painter.add(egui::Shape::mesh(mesh));
 }
-
-const MEDIUM: &str = "medium";
 
 pub fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Light);
@@ -887,8 +889,6 @@ fn labeled(ui: &Ui, response: egui::Response, label: &str) -> egui::Response {
     response.on_hover_text(label)
 }
 
-/// Line weight shared by the toolbar glyphs so they read as one set.
-const TOOLBAR_STROKE: f32 = 1.5;
 pub fn add_button(ui: &mut Ui) -> egui::Response {
     let response = toolbar_button(ui, "");
     let center = response.rect.center();
@@ -1006,7 +1006,6 @@ fn paint_monogram(ui: &Ui, rect: egui::Rect, name: &str) {
     );
 }
 
-pub const WALLET_ROW_HEIGHT: f32 = 44.0;
 pub fn wallet_row(ui: &mut Ui, name: &str, subtitle: &str, selected: bool) -> egui::Response {
     let width = ui.available_width();
     let (rect, row) = ui.allocate_exact_size(egui::vec2(width, WALLET_ROW_HEIGHT), Sense::click());

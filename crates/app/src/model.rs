@@ -5,6 +5,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crate::error::{Result, WalletError};
 
+pub const ETH_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
+pub const SOL_DERIVATION_PATH: &str = "m/44'/501'/0'/0'";
+/// Account indices whose public addresses are cached for display without a key read.
+pub const CACHED_ACCOUNTS: u32 = 10;
+/// Other derived addresses remembered after an authenticated read, newest last.
+pub const MAX_SAVED_ACCOUNTS: usize = 32;
+
 #[derive(Serialize, Deserialize)]
 pub struct KeyRequest {
     pub name: String,
@@ -93,13 +100,6 @@ pub struct StoredWallet {
     pub passphrase: String,
 }
 
-pub const DEFAULT_ETH_PATH: &str = "m/44'/60'/0'/0/0";
-pub const DEFAULT_SOL_PATH: &str = "m/44'/501'/0'/0'";
-/// Account indices whose public addresses are cached for display without a key read.
-pub const CACHED_ACCOUNTS: u32 = 10;
-/// Other derived addresses remembered after an authenticated read, newest last.
-pub const MAX_SAVED_ACCOUNTS: usize = 32;
-
 /// A public address derived for a path outside the cached account indices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -185,8 +185,8 @@ impl WalletSummary {
                 None,
             )
         };
-        let eth = derive(Curve::Secp256k1, DEFAULT_ETH_PATH.into())?;
-        let sol = derive(Curve::Ed25519, DEFAULT_SOL_PATH.into())?;
+        let eth = derive(Curve::Secp256k1, ETH_DERIVATION_PATH.into())?;
+        let sol = derive(Curve::Ed25519, SOL_DERIVATION_PATH.into())?;
         let accounts = |curve| {
             (0..CACHED_ACCOUNTS)
                 .map(|index| derive(curve, account_path(curve, index)).map(|pair| pair.address))
@@ -235,8 +235,8 @@ impl WalletSummary {
             .map(|index| accounts[index].as_str())
             // The default addresses predate the index cache and cover index 0.
             .or_else(|| match curve {
-                Curve::Secp256k1 if path == DEFAULT_ETH_PATH => self.ethereum_address.as_deref(),
-                Curve::Ed25519 if path == DEFAULT_SOL_PATH => self.solana_address.as_deref(),
+                Curve::Secp256k1 if path == ETH_DERIVATION_PATH => self.ethereum_address.as_deref(),
+                Curve::Ed25519 if path == SOL_DERIVATION_PATH => self.solana_address.as_deref(),
                 _ => None,
             })
             .or_else(|| {
@@ -549,7 +549,7 @@ mod tests {
     fn address_copy_requires_a_matching_wallet_fingerprint_and_path() {
         let mut summary = WalletSummary::from_wallet("public-test", &wallet(""), &[]).unwrap();
         let digest = summary.fingerprint().unwrap();
-        let mut selection = request(Curve::Secp256k1, DEFAULT_ETH_PATH);
+        let mut selection = request(Curve::Secp256k1, ETH_DERIVATION_PATH);
         selection.name = summary.name.clone();
         assert_eq!(
             summary.verified_address(&selection, &digest),
@@ -561,7 +561,7 @@ mod tests {
         selection.name.clone_from(&summary.name);
         selection.path = account_path(Curve::Secp256k1, CACHED_ACCOUNTS);
         assert!(summary.verified_address(&selection, &digest).is_none());
-        selection.path = DEFAULT_ETH_PATH.into();
+        selection.path = ETH_DERIVATION_PATH.into();
         summary.ethereum_accounts.swap(0, 1);
         summary.ethereum_address = summary.ethereum_accounts.first().cloned();
         summary.validate().unwrap();

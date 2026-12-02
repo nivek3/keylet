@@ -17,3 +17,6 @@ solana-ed25519.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

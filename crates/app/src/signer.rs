@@ -210,8 +210,7 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
             macos::initialize_accessory()?;
             let context = AuthContext::new(
                 &format!(
-                    r#"copy a key from wallet "{wallet}" into local signer "{name}"{newline}Curve: {curve}{newline}Path: {path}"#,
-                    newline = '\n'
+                    "copy a key from wallet \"{wallet}\" into local signer \"{name}\"\nCurve: {curve}\nPath: {path}"
                 ),
                 false,
             );

@@ -44,6 +44,7 @@ impl Curve {
     /// secp256k1 accepts an Ethereum BIP-44 path: `m/44'/60'/account'/change/index`,
     /// with `change` of 0 or 1. Ed25519 accepts any non-empty SLIP-0010 path, so
     /// every index is hardened.
+    #[must_use]
     pub fn valid_wallet_path(self, path: &str) -> bool {
         let Some(parsed) = parse_derivation_path(path) else {
             return false;
@@ -59,6 +60,7 @@ impl Curve {
     /// Signers are chain-agnostic, so secp256k1 accepts any BIP-32 path of one
     /// to ten levels (for example Ethereum `m/44'/60'/0'/0/0` or Bitcoin
     /// `m/84'/0'/0'/0/0`). Ed25519 keeps the hardened-only SLIP-0010 rule.
+    #[must_use]
     pub fn valid_signer_path(self, path: &str) -> bool {
         let Some(parsed) = parse_derivation_path(path) else {
             return false;
@@ -100,6 +102,7 @@ fn parse_derivation_path(path: &str) -> Option<DerivationPath> {
 }
 
 /// Format a BIP-32 path with decimal indices and apostrophes for hardened children.
+#[must_use]
 pub fn canonical_derivation_path(path: &str) -> Option<String> {
     parse_derivation_path(path).map(|parsed| parsed.to_string())
 }

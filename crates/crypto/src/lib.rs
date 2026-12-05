@@ -4,61 +4,54 @@ use bip32::{
     secp256k1::ecdsa::{SigningKey, VerifyingKey},
 };
 use bip39::{Language, Mnemonic};
-use derivation_path::DerivationPath as EdPath;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use solana_ed25519::ed_sigs::ExtendedSigningKey;
 use std::fmt;
+use strum::{AsRefStr, Display, EnumString};
 use zeroize::Zeroizing;
 
 pub mod error;
 pub use error::DeriveError;
 
+/// Largest payload a local signer accepts: a full Solana transaction message.
+pub const MAX_SIGNER_PAYLOAD_BYTES: usize = 1232;
+
+/// Size of the prehashed digest a secp256k1 signer signs.
+pub const SECP256K1_DIGEST_BYTES: usize = 32;
+
+/// Maximum length of a derivation path.
+pub const MAX_DERIVATION_PATH_LENGTH: usize = 128;
+
 /// The two curves supported by the app and the Node bridge.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+///
+/// Their protocol names are the variant names in lowercase: `secp256k1` and `ed25519`.
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, AsRefStr, Display, EnumString,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Curve {
     /// BIP-32 secp256k1, used by Ethereum and Bitcoin.
-    #[serde(rename = "secp256k1")]
     Secp256k1,
     /// SLIP-0010 Ed25519 with hardened paths only, used by Solana.
-    #[serde(rename = "ed25519")]
     Ed25519,
 }
 
 impl Curve {
-    /// The curve identifier used by the bridge protocol.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Secp256k1 => "secp256k1",
-            Self::Ed25519 => "ed25519",
-        }
-    }
-
     /// Check a wallet path against the rules for this curve.
+    ///
+    /// secp256k1 accepts an Ethereum BIP-44 path: `m/44'/60'/account'/change/index`,
+    /// with `change` of 0 or 1. Ed25519 accepts any non-empty SLIP-0010 path, so
+    /// every index is hardened.
+    #[must_use]
     pub fn valid_wallet_path(self, path: &str) -> bool {
-        if path.len() > 128 {
-            return false;
-        }
-        let Some(path) = path.strip_prefix("m/") else {
+        let Some(parsed) = parse_derivation_path(path) else {
             return false;
         };
-        let mut parts = path.split('/');
-        let number = |text: &str| {
-            !text.is_empty()
-                && text.bytes().all(|byte| byte.is_ascii_digit())
-                && text.parse::<u32>().is_ok_and(|index| index < 0x8000_0000)
-        };
-        let hardened = |text: &str| text.strip_suffix('\'').is_some_and(number);
         match self {
-            Self::Secp256k1 => {
-                parts.next() == Some("44'")
-                    && parts.next() == Some("60'")
-                    && parts.next().is_some_and(hardened)
-                    && matches!(parts.next(), Some("0" | "1"))
-                    && parts.next().is_some_and(number)
-                    && parts.next().is_none()
-            }
-            Self::Ed25519 => parts.all(hardened),
+            Self::Secp256k1 => is_ethereum_bip44_path(&parsed),
+            Self::Ed25519 => is_ed25519_slip10_path(&parsed),
         }
     }
 
@@ -67,33 +60,52 @@ impl Curve {
     /// Signers are chain-agnostic, so secp256k1 accepts any BIP-32 path of one
     /// to ten levels (for example Ethereum `m/44'/60'/0'/0/0` or Bitcoin
     /// `m/84'/0'/0'/0/0`). Ed25519 keeps the hardened-only SLIP-0010 rule.
+    #[must_use]
     pub fn valid_signer_path(self, path: &str) -> bool {
-        if path.len() > 128 {
-            return false;
-        }
-        let Some(path) = path.strip_prefix("m/") else {
+        let Some(parsed) = parse_derivation_path(path) else {
             return false;
         };
-        let index = |text: &str| {
-            !text.is_empty()
-                && text.bytes().all(|byte| byte.is_ascii_digit())
-                && text.parse::<u32>().is_ok_and(|index| index < 0x8000_0000)
-        };
-        let parts: Vec<_> = path.split('/').collect();
-        let hardened = |part: &&str| part.strip_suffix('\'').is_some_and(index);
-        (1..=10).contains(&parts.len())
+        (1..=10).contains(&parsed.len())
             && match self {
-                Self::Secp256k1 => parts.iter().all(|part| hardened(part) || index(part)),
-                Self::Ed25519 => parts.iter().all(hardened),
+                Self::Secp256k1 => true,
+                Self::Ed25519 => is_ed25519_slip10_path(&parsed),
             }
     }
 }
 
-/// Largest payload a local signer accepts: a full Solana transaction message.
-pub const MAX_SIGNER_PAYLOAD_BYTES: usize = 1232;
+/// Check if a derivation path is a valid Ethereum BIP-44 path.
+fn is_ethereum_bip44_path(path: &DerivationPath) -> bool {
+    let [purpose, coin, account, change, index] = path.as_ref() else {
+        return false;
+    };
+    purpose.is_hardened()
+        && purpose.index() == 44
+        && coin.is_hardened()
+        && coin.index() == 60
+        && account.is_hardened()
+        && !change.is_hardened()
+        && matches!(change.index(), 0 | 1)
+        && !index.is_hardened()
+}
 
-/// Size of the prehashed digest a secp256k1 signer signs.
-pub const SECP256K1_DIGEST_BYTES: usize = 32;
+/// Keylet accepts non-root Ed25519 paths with only hardened children.
+fn is_ed25519_slip10_path(path: &DerivationPath) -> bool {
+    !path.is_empty() && path.iter().all(|child| child.is_hardened())
+}
+
+/// Parse a BIP-32 path within Keylet's 128-byte input limit.
+fn parse_derivation_path(path: &str) -> Option<DerivationPath> {
+    if path.len() > MAX_DERIVATION_PATH_LENGTH {
+        return None;
+    }
+    path.parse().ok()
+}
+
+/// Format a BIP-32 path with decimal indices and apostrophes for hardened children.
+#[must_use]
+pub fn canonical_derivation_path(path: &str) -> Option<String> {
+    parse_derivation_path(path).map(|parsed| parsed.to_string())
+}
 
 /// Encode bytes as lowercase hex with a `0x` prefix, as every Keylet protocol does.
 #[must_use]
@@ -162,9 +174,9 @@ fn derive_seed(
     curve: Curve,
     path: &str,
 ) -> Result<(Zeroizing<[u8; 32]>, PublicKey), DeriveError> {
+    let path = parse_derivation_path(path).ok_or(DeriveError::InvalidPath)?;
     match curve {
         Curve::Secp256k1 => {
-            let path: DerivationPath = path.parse().map_err(|_| DeriveError::InvalidPath)?;
             let child =
                 XPrv::derive_from_path(seed, &path).map_err(|_| DeriveError::DerivationFailed)?;
             Ok((
@@ -173,10 +185,9 @@ fn derive_seed(
             ))
         }
         Curve::Ed25519 => {
-            let path: EdPath = path.parse().map_err(|_| DeriveError::InvalidPath)?;
             // SLIP-0010 rejects non-hardened children.
             let child = ExtendedSigningKey::from_seed(seed)
-                .derive_path(path.into_iter().map(|index| index.to_bits()))
+                .derive_path(path.into_iter().map(u32::from))
                 .map_err(|_| DeriveError::DerivationFailed)?;
             Ok((
                 Zeroizing::new(child.signing_key().to_secret_key_bytes()),
@@ -454,11 +465,90 @@ mod tests {
     }
 
     #[test]
+    fn curve_names_match_protocol_strings() {
+        for (curve, name) in [(Curve::Secp256k1, "secp256k1"), (Curve::Ed25519, "ed25519")] {
+            assert_eq!(curve.as_ref(), name);
+            assert_eq!(curve.to_string(), name);
+            assert_eq!(name.parse::<Curve>(), Ok(curve));
+            let wire_value = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(curve).unwrap(), wire_value);
+            assert_eq!(serde_json::from_value::<Curve>(wire_value).unwrap(), curve);
+        }
+        assert!("bitcoin".parse::<Curve>().is_err());
+        assert!("Ed25519".parse::<Curve>().is_err());
+    }
+
+    #[test]
+    fn hardened_spellings_derive_the_same_public_keys() {
+        let seed = Seed::new(WORDS, "").unwrap();
+        for (curve, path, public_hex) in [
+            (
+                Curve::Secp256k1,
+                PATH,
+                "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75",
+            ),
+            (
+                Curve::Ed25519,
+                "m/44'/501'/0'/0'",
+                "0bf32b9f0db09672038fea36139b18f98a5f0149ef4ce0332e44b9a77e83c22d",
+            ),
+        ] {
+            for spelling in [
+                path.to_owned(),
+                path.replace('\'', "h"),
+                path.replacen('\'', "h", 1),
+            ] {
+                assert!(curve.valid_wallet_path(&spelling));
+                assert!(curve.valid_signer_path(&spelling));
+                assert_eq!(canonical_derivation_path(&spelling).as_deref(), Some(path));
+                let (_, key) = seed.derive(curve, &spelling).unwrap();
+                let public = match key {
+                    PublicKey::Secp256k1(key) => key.compressed_bytes().to_vec(),
+                    PublicKey::Ed25519(key) => key.to_vec(),
+                };
+                assert_eq!(public, bytes(public_hex));
+            }
+        }
+    }
+
+    #[test]
+    fn wallet_paths_follow_ethereum_bip44_or_hardened_ed25519() {
+        for path in [
+            "m/44'/60'/0'/0/0",
+            "m/44'/60'/1'/1/5",
+            "m/44h/60h/1h/1/5",
+            "m/44'/60'/2147483647'/0/0",
+        ] {
+            assert!(Curve::Secp256k1.valid_wallet_path(path), "{path}");
+        }
+        for path in [
+            "m",
+            "m/44'/0'/0'/0/0",
+            "m/44'/60'/0'/2/0",
+            "m/44'/60'/0/0/0",
+            "m/44/60'/0'/0/0",
+            "m/44'/60/0'/0/0",
+            "m/44'/60'/0'/0h/0",
+            "m/44'/60'/0'/0/0h",
+            "m/44'/60'/0'/0",
+            "m/44'/60'/0'/0/0/0",
+            "m/84'/0'/0'/0/0",
+            "m/44'/60'/2147483648'/0/0",
+        ] {
+            assert!(!Curve::Secp256k1.valid_wallet_path(path), "{path}");
+        }
+        assert!(Curve::Ed25519.valid_wallet_path("m/44'/501'/0'/0'"));
+        assert!(!Curve::Ed25519.valid_wallet_path("m"));
+        assert!(!Curve::Ed25519.valid_wallet_path("m/44'/501'/0'/0"));
+    }
+
+    #[test]
     fn signer_paths_accept_any_chain_but_keep_ed25519_hardened() {
         for path in [
             "m/44'/60'/0'/0/0",
             "m/84'/0'/0'/0/7",
             "m/0",
+            "m/0h",
             "m/1/2/3/4/5/6/7/8/9/10",
         ] {
             assert!(Curve::Secp256k1.valid_signer_path(path), "{path}");
@@ -470,7 +560,6 @@ mod tests {
             "m/2147483648",
             "m/1//2",
             "m/1/2/3/4/5/6/7/8/9/10/11",
-            "m/0h",
         ] {
             assert!(!Curve::Secp256k1.valid_signer_path(path), "{path}");
         }

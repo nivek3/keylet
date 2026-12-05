@@ -110,6 +110,8 @@ const keys = await getKeyPair({
 });
 ```
 
+A hardened index accepts either an apostrophe or a lowercase `h`. For example, `m/44h/501h/2h/0h` and `m/44'/501'/2'/0'` select the same key.
+
 Both result fields are `0x` hex strings. Ed25519 returns a 32-byte child seed and a 32-byte public key, not a 64-byte Solana keypair; use Ed25519 tooling rather than ethers `Wallet`.
 
 Recovering an existing account requires the original derivation path and BIP-39 passphrase. See the [Node.js API guide](node/README.md) for key formats, options, and examples.

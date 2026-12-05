@@ -1,9 +1,16 @@
 use serde::{Deserialize, Serialize};
 pub use wallet_crypto::Curve;
-use wallet_crypto::{DeriveError, PublicKey, Seed, encode_hex};
+use wallet_crypto::{DeriveError, PublicKey, Seed, canonical_derivation_path, encode_hex};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crate::error::{Result, WalletError};
+
+pub const ETH_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
+pub const SOL_DERIVATION_PATH: &str = "m/44'/501'/0'/0'";
+/// Account indices whose public addresses are cached for display without a key read.
+pub const CACHED_ACCOUNTS: u32 = 10;
+/// Other derived addresses remembered after an authenticated read, newest last.
+pub const MAX_SAVED_ACCOUNTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub struct KeyRequest {
@@ -93,13 +100,6 @@ pub struct StoredWallet {
     pub passphrase: String,
 }
 
-pub const DEFAULT_ETH_PATH: &str = "m/44'/60'/0'/0/0";
-pub const DEFAULT_SOL_PATH: &str = "m/44'/501'/0'/0'";
-/// Account indices whose public addresses are cached for display without a key read.
-pub const CACHED_ACCOUNTS: u32 = 10;
-/// Other derived addresses remembered after an authenticated read, newest last.
-pub const MAX_SAVED_ACCOUNTS: usize = 32;
-
 /// A public address derived for a path outside the cached account indices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -185,8 +185,8 @@ impl WalletSummary {
                 None,
             )
         };
-        let eth = derive(Curve::Secp256k1, DEFAULT_ETH_PATH.into())?;
-        let sol = derive(Curve::Ed25519, DEFAULT_SOL_PATH.into())?;
+        let eth = derive(Curve::Secp256k1, ETH_DERIVATION_PATH.into())?;
+        let sol = derive(Curve::Ed25519, SOL_DERIVATION_PATH.into())?;
         let accounts = |curve| {
             (0..CACHED_ACCOUNTS)
                 .map(|index| derive(curve, account_path(curve, index)).map(|pair| pair.address))
@@ -211,12 +211,15 @@ impl WalletSummary {
     /// Remembers an authenticated derivation so its address shows without a key read
     /// next time. The oldest entry is dropped beyond `MAX_SAVED_ACCOUNTS`.
     pub fn remember(&mut self, curve: Curve, path: &str, address: &str) {
-        if self.cached_account(curve, path).is_some() {
+        let Some(path) = canonical_derivation_path(path) else {
+            return;
+        };
+        if self.cached_canonical_account(curve, &path).is_some() {
             return;
         }
         self.saved_accounts.push(SavedAccount {
             curve,
-            path: path.into(),
+            path,
             address: address.into(),
         });
         if self.saved_accounts.len() > MAX_SAVED_ACCOUNTS {
@@ -224,8 +227,12 @@ impl WalletSummary {
         }
     }
 
-    /// The cached address for a standard account path, if that index is cached.
+    /// Look up a cached address by its child indices, including remembered paths.
     pub fn cached_account(&self, curve: Curve, path: &str) -> Option<&str> {
+        self.cached_canonical_account(curve, &canonical_derivation_path(path)?)
+    }
+
+    fn cached_canonical_account(&self, curve: Curve, path: &str) -> Option<&str> {
         let accounts = match curve {
             Curve::Secp256k1 => &self.ethereum_accounts,
             Curve::Ed25519 => &self.solana_accounts,
@@ -235,19 +242,23 @@ impl WalletSummary {
             .map(|index| accounts[index].as_str())
             // The default addresses predate the index cache and cover index 0.
             .or_else(|| match curve {
-                Curve::Secp256k1 if path == DEFAULT_ETH_PATH => self.ethereum_address.as_deref(),
-                Curve::Ed25519 if path == DEFAULT_SOL_PATH => self.solana_address.as_deref(),
+                Curve::Secp256k1 if path == ETH_DERIVATION_PATH => self.ethereum_address.as_deref(),
+                Curve::Ed25519 if path == SOL_DERIVATION_PATH => self.solana_address.as_deref(),
                 _ => None,
             })
             .or_else(|| {
                 self.saved_accounts
                     .iter()
-                    .find(|saved| saved.curve == curve && saved.path == path)
+                    .find(|saved| {
+                        saved.curve == curve
+                            && (saved.path == path
+                                || canonical_derivation_path(&saved.path).as_deref() == Some(path))
+                    })
                     .map(|saved| saved.address.as_str())
             })
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate_and_deduplicate(&mut self) -> Result<()> {
         validate_name(&self.name).map_err(|_| WalletError::Catalog)?;
         let ethereum = |eth: &String| {
             eth.len() == 42
@@ -262,13 +273,7 @@ impl WalletSummary {
         };
         let limit = CACHED_ACCOUNTS as usize;
         let saved = |saved: &SavedAccount| {
-            KeyRequest {
-                name: self.name.clone(),
-                curve: saved.curve,
-                path: saved.path.clone(),
-            }
-            .validate()
-            .is_ok()
+            saved.curve.valid_wallet_path(&saved.path)
                 && match saved.curve {
                     Curve::Secp256k1 => ethereum(&saved.address),
                     Curve::Ed25519 => solana(&saved.address),
@@ -280,16 +285,9 @@ impl WalletSummary {
                 .first()
                 .is_none_or(|first| Some(first) == default.as_ref())
         };
-        let unique_paths = self.saved_accounts.iter().enumerate().all(|(i, a)| {
-            self.saved_accounts[..i]
-                .iter()
-                .all(|b| (b.curve, &b.path) != (a.curve, &a.path))
-        });
-        // Index 0 must agree with the default address shown above it, saved paths are
-        // unique, and derived caches only exist alongside the defaults.
+        // Index 0 must agree with the default address, and derived caches require defaults.
         if !index_zero_matches(&self.ethereum_accounts, &self.ethereum_address)
             || !index_zero_matches(&self.solana_accounts, &self.solana_address)
-            || !unique_paths
             || (!has_defaults
                 && (!self.ethereum_accounts.is_empty()
                     || !self.solana_accounts.is_empty()
@@ -310,7 +308,33 @@ impl WalletSummary {
             (None, None) => Ok(()),
             (Some(eth), Some(sol)) if ethereum(eth) && solana(sol) => Ok(()),
             _ => Err(WalletError::Catalog),
+        }?;
+
+        // Older catalogs can contain different spellings of the same path. Keep the
+        // first spelling and its position when the addresses agree.
+        let mut spellings = std::collections::HashSet::new();
+        let mut addresses = std::collections::HashMap::new();
+        let mut redundant = Vec::new();
+        for (index, saved) in self.saved_accounts.iter().enumerate() {
+            if !spellings.insert((saved.curve, &saved.path)) {
+                return Err(WalletError::Catalog);
+            }
+            let path = canonical_derivation_path(&saved.path).ok_or(WalletError::Catalog)?;
+            if let Some(previous) = addresses.insert((saved.curve, path), &saved.address) {
+                let same_address = match saved.curve {
+                    Curve::Secp256k1 => previous.eq_ignore_ascii_case(&saved.address),
+                    Curve::Ed25519 => previous == &saved.address,
+                };
+                if !same_address {
+                    return Err(WalletError::Catalog);
+                }
+                redundant.push(index);
+            }
         }
+        for index in redundant.into_iter().rev() {
+            self.saved_accounts.remove(index);
+        }
+        Ok(())
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -549,7 +573,7 @@ mod tests {
     fn address_copy_requires_a_matching_wallet_fingerprint_and_path() {
         let mut summary = WalletSummary::from_wallet("public-test", &wallet(""), &[]).unwrap();
         let digest = summary.fingerprint().unwrap();
-        let mut selection = request(Curve::Secp256k1, DEFAULT_ETH_PATH);
+        let mut selection = request(Curve::Secp256k1, ETH_DERIVATION_PATH);
         selection.name = summary.name.clone();
         assert_eq!(
             summary.verified_address(&selection, &digest),
@@ -561,10 +585,10 @@ mod tests {
         selection.name.clone_from(&summary.name);
         selection.path = account_path(Curve::Secp256k1, CACHED_ACCOUNTS);
         assert!(summary.verified_address(&selection, &digest).is_none());
-        selection.path = DEFAULT_ETH_PATH.into();
+        selection.path = ETH_DERIVATION_PATH.into();
         summary.ethereum_accounts.swap(0, 1);
         summary.ethereum_address = summary.ethereum_accounts.first().cloned();
-        summary.validate().unwrap();
+        summary.validate_and_deduplicate().unwrap();
         assert!(summary.verified_address(&selection, &digest).is_none());
     }
 
@@ -699,7 +723,7 @@ mod tests {
             ),
             saved(Curve::Ed25519, sol_path, &address(Curve::Ed25519, sol_path)),
         ];
-        let summary = WalletSummary::from_wallet("public-test", &stored, &remembered).unwrap();
+        let mut summary = WalletSummary::from_wallet("public-test", &stored, &remembered).unwrap();
         assert_eq!(
             summary.saved_accounts,
             [
@@ -711,7 +735,15 @@ mod tests {
                 saved(Curve::Ed25519, sol_path, &address(Curve::Ed25519, sol_path)),
             ]
         );
-        assert!(summary.validate().is_ok());
+        assert!(summary.validate_and_deduplicate().is_ok());
+        assert_eq!(
+            summary.cached_account(Curve::Secp256k1, "m/44h/60h/0h/0/0"),
+            summary.ethereum_address.as_deref()
+        );
+        assert_eq!(
+            summary.cached_account(Curve::Ed25519, "m/44h/501h/12h/0h"),
+            Some(summary.saved_accounts[1].address.as_str())
+        );
     }
 
     #[test]
@@ -729,7 +761,7 @@ mod tests {
         assert_eq!(pair.key.len(), 32);
         assert_eq!(pair.public_key.len(), 68);
         assert!(pair.public_key.starts_with("0x02") || pair.public_key.starts_with("0x03"));
-        let summary = WalletSummary::from_wallet("public-test", &stored, &[]).unwrap();
+        let mut summary = WalletSummary::from_wallet("public-test", &stored, &[]).unwrap();
         assert_eq!(
             summary.ethereum_address.as_deref(),
             Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
@@ -748,7 +780,7 @@ mod tests {
                 0x7e, 0x83, 0xc2, 0x2d,
             ]
         );
-        assert!(summary.validate().is_ok());
+        assert!(summary.validate_and_deduplicate().is_ok());
         assert_eq!(summary.ethereum_accounts.len(), CACHED_ACCOUNTS as usize);
         assert_eq!(summary.solana_accounts.len(), CACHED_ACCOUNTS as usize);
         assert_eq!(
@@ -769,7 +801,7 @@ mod tests {
         );
         let mut tampered = summary.clone();
         tampered.solana_accounts[3] = "not-an-address".into();
-        assert!(tampered.validate().is_err());
+        assert!(tampered.validate_and_deduplicate().is_err());
         let mut remembered = summary.clone();
         remembered.remember(
             Curve::Secp256k1,
@@ -789,7 +821,7 @@ mod tests {
             remembered.cached_account(Curve::Ed25519, "m/44'/501'/0'/1'"),
             Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96")
         );
-        assert!(remembered.validate().is_ok());
+        assert!(remembered.validate_and_deduplicate().is_ok());
         for index in 100..100 + MAX_SAVED_ACCOUNTS as u32 {
             remembered.remember(
                 Curve::Secp256k1,
@@ -803,13 +835,13 @@ mod tests {
                 .cached_account(Curve::Ed25519, "m/44'/501'/0'/1'")
                 .is_none()
         );
-        assert!(remembered.validate().is_ok());
+        assert!(remembered.validate_and_deduplicate().is_ok());
         remembered.saved_accounts[0].path = "m/44'/501'/0'/1".into();
-        assert!(remembered.validate().is_err());
+        assert!(remembered.validate_and_deduplicate().is_err());
         let mut mismatched = summary.clone();
         mismatched.ethereum_accounts[0] = mismatched.ethereum_accounts[1].clone();
         assert!(
-            mismatched.validate().is_err(),
+            mismatched.validate_and_deduplicate().is_err(),
             "index 0 must match the default"
         );
         let mut duplicated = summary.clone();
@@ -818,23 +850,26 @@ mod tests {
             "m/44'/501'/0'/1'",
             "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96",
         );
-        assert!(duplicated.validate().is_ok());
+        assert!(duplicated.validate_and_deduplicate().is_ok());
         duplicated
             .saved_accounts
             .push(duplicated.saved_accounts[0].clone());
-        assert!(duplicated.validate().is_err(), "saved paths must be unique");
+        assert!(
+            duplicated.validate_and_deduplicate().is_err(),
+            "saved paths must be unique"
+        );
         let mut orphaned = summary.clone();
         orphaned.ethereum_address = None;
         orphaned.solana_address = None;
         assert!(
-            orphaned.validate().is_err(),
+            orphaned.validate_and_deduplicate().is_err(),
             "caches need default addresses"
         );
         let mut oversized = summary.clone();
         oversized
             .ethereum_accounts
             .push(oversized.ethereum_accounts[0].clone());
-        assert!(oversized.validate().is_err());
+        assert!(oversized.validate_and_deduplicate().is_err());
         assert!(summary.matches(" PUBLIC-TEST "));
         assert!(summary.matches("f39fd6e5"));
         assert!(summary.matches("oeYf6KAJ"));

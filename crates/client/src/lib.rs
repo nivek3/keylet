@@ -300,7 +300,8 @@ impl AppSession {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> BridgeResult<KeyPair> {
-        let request = json!({"name": selection.name, "curve": selection.curve.name(), "path": selection.path});
+        let request =
+            json!({"name": selection.name, "curve": selection.curve, "path": selection.path});
         writeln!(self.stdin, "{request}").map_err(|_| WalletError::Transport)?;
         let mut key = Zeroizing::new(Vec::with_capacity(32));
         let (mut out, mut err) = (Vec::new(), Vec::new());

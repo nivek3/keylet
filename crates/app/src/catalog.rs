@@ -46,8 +46,8 @@ impl Catalog {
         if names.len() > 10000 {
             return Err(WalletError::Catalog);
         }
-        for entry in &names {
-            entry.validate()?;
+        for entry in &mut names {
+            entry.validate_and_deduplicate()?;
         }
         names.sort_by(|a, b| a.name.cmp(&b.name));
         names.dedup_by(|a, b| a.name == b.name);
@@ -134,7 +134,6 @@ impl Catalog {
     }
 
     pub fn upsert(&self, entry: WalletSummary) -> Result<()> {
-        entry.validate()?;
         let _lock = self.lock()?;
         let mut names = self.load()?;
         names.retain(|old| old.name != entry.name);
@@ -292,6 +291,45 @@ mod tests {
         assert_eq!(Catalog { path: link }.load(), Err(WalletError::Catalog));
         assert!(Catalog::for_group("../bad").is_err());
         fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_path_aliases_merge_only_when_the_addresses_agree() {
+        use crate::model::{Curve, SavedAccount};
+
+        let catalog = fixture();
+        let mut summary = WalletSummary::named("legacy".into());
+        let address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+        summary.ethereum_address = Some(address.into());
+        summary.solana_address = Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into());
+        let first = SavedAccount {
+            curve: Curve::Secp256k1,
+            path: "m/44'/60'/00'/0/12".into(),
+            address: address.into(),
+        };
+        summary.saved_accounts.push(first.clone());
+        catalog.upsert(summary.clone()).unwrap();
+        assert_eq!(catalog.load().unwrap(), [summary.clone()]);
+
+        let alias = "m/44h/60h/0h/0/12";
+        summary.saved_accounts.push(SavedAccount {
+            curve: first.curve,
+            path: alias.into(),
+            address: format!("0x{}", address[2..].to_ascii_uppercase()),
+        });
+        let write_legacy = |entry: &WalletSummary| {
+            fs::write(&catalog.path, serde_json::to_vec(&[entry]).unwrap()).unwrap();
+        };
+        write_legacy(&summary);
+        let mut loaded = catalog.load().unwrap().remove(0);
+        loaded.remember(first.curve, alias, address);
+        assert_eq!(loaded.saved_accounts, std::slice::from_ref(&first));
+        assert_eq!(loaded.cached_account(first.curve, alias), Some(address));
+
+        summary.saved_accounts[1].address = "0x0000000000000000000000000000000000000000".into();
+        write_legacy(&summary);
+        assert_eq!(catalog.load(), Err(WalletError::Catalog));
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -36,6 +36,8 @@ const MAX_STDOUT_BYTES: usize = 4_096;
 const MAX_STDERR_BYTES: usize = 1_024;
 // Check for output, exit, or cancellation between nonblocking reads.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Most signer sessions kept per process. The least recently used one closes first.
+const MAX_SESSIONS: usize = 8;
 
 /// A signature returned by a local signer and verified by this client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,9 +75,6 @@ struct SessionKey {
     name: String,
     ttl: Option<u64>,
 }
-
-/// Most signer sessions kept per process. The least recently used one closes first.
-const MAX_SESSIONS: usize = 8;
 
 struct Session {
     process: HelperProcess,

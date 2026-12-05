@@ -41,7 +41,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-type Dict = CFDictionary<CFString, CFType>;
 const SETTINGS_SERVICE: &str = "local.keylet.settings.v1";
 const WALLET_SERVICE: &str = "local.keylet.mnemonic.v1";
 const SIGNER_SERVICE: &str = "local.keylet.signer.v1";
@@ -49,6 +48,9 @@ const NODE_TTL_ACCOUNT: &str = "node-authentication-ttl";
 const SIGNER_TTL_ACCOUNT: &str = "signer-authentication-ttl";
 const ITEM_NOT_FOUND: i32 = -25300;
 const DUPLICATE_ITEM: i32 = -25299;
+
+type Dict = CFDictionary<CFString, CFType>;
+
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     fn SecCodeCopyStaticCode(code: SecCodeRef, flags: u32, output: *mut SecStaticCodeRef) -> i32;

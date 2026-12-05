@@ -15,14 +15,6 @@ use wallet_crypto::{MAX_SIGNER_PAYLOAD_BYTES, SECP256K1_DIGEST_BYTES, decode_hex
 /// A session frame `{"payload":"0x…"}` holding the largest payload.
 const MAX_FRAME_BYTES: usize = 2 * MAX_SIGNER_PAYLOAD_BYTES + 64;
 
-fn parse_curve(text: &str) -> Result<Curve> {
-    match text {
-        "ed25519" => Ok(Curve::Ed25519),
-        "secp256k1" => Ok(Curve::Secp256k1),
-        _ => Err(WalletError::Input),
-    }
-}
-
 /// Parse `--key value` pairs, rejecting unknown and repeated keys.
 fn parse_options<'a>(args: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>> {
     if !args.len().is_multiple_of(2) {
@@ -88,7 +80,7 @@ fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
                 .into();
             serde_json::json!({
                 "name": name,
-                "curve": key.curve.name(),
+                "curve": key.curve,
                 "publicKey": encode_hex(&public_key),
                 "address": bs58::encode(public_key).into_string(),
             })
@@ -98,7 +90,7 @@ fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
                 wallet_crypto::secp256k1_public_key(&key.secret).ok_or(WalletError::Corrupt)?;
             serde_json::json!({
                 "name": name,
-                "curve": key.curve.name(),
+                "curve": key.curve,
                 "publicKey": encode_hex(&public_key),
             })
         }
@@ -192,7 +184,10 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
     match operation {
         "create" => {
             let options = parse_options(args, &["curve"])?;
-            let curve = option(&options, "curve").map_or(Ok(Curve::Ed25519), parse_curve)?;
+            let curve = match option(&options, "curve") {
+                Some(name) => name.parse().map_err(|_| WalletError::Input)?,
+                None => Curve::Ed25519,
+            };
             let key = SignerKey {
                 curve,
                 secret: macos::random_secret::<32>()?,
@@ -203,7 +198,10 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
         "derive" => {
             let options = parse_options(args, &["wallet", "curve", "path"])?;
             let wallet = option(&options, "wallet").ok_or(WalletError::Input)?;
-            let curve = parse_curve(option(&options, "curve").ok_or(WalletError::Input)?)?;
+            let curve: Curve = option(&options, "curve")
+                .ok_or(WalletError::Input)?
+                .parse()
+                .map_err(|_| WalletError::Input)?;
             let path = option(&options, "path").ok_or(WalletError::Input)?;
             model::validate_name(wallet)?;
             if !curve.valid_signer_path(path) {
@@ -212,8 +210,7 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
             macos::initialize_accessory()?;
             let context = AuthContext::new(
                 &format!(
-                    "copy a key from wallet \"{wallet}\" into local signer \"{name}\"\nCurve: {}\nPath: {path}",
-                    curve.name()
+                    "copy a key from wallet \"{wallet}\" into local signer \"{name}\"\nCurve: {curve}\nPath: {path}"
                 ),
                 false,
             );
@@ -407,8 +404,6 @@ mod tests {
         ] {
             assert!(parse_options(&invalid, &["curve"]).is_err());
         }
-        assert_eq!(parse_curve("secp256k1"), Ok(Curve::Secp256k1));
-        assert!(parse_curve("bitcoin").is_err());
         assert_eq!(parse_seconds("300"), Ok(300));
         for invalid in ["", "-1", "1.5", "+3", "99999999999999999999"] {
             assert!(parse_seconds(invalid).is_err());

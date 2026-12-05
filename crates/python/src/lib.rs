@@ -214,7 +214,7 @@ fn sign_input(name: &str, payload: &[u8], auth_ttl: Option<&Bound<'_, PyAny>>) -
 fn signature(value: wallet_client::signer::Signature) -> Signature {
     Signature {
         name: value.name,
-        curve: value.curve.name().to_owned(),
+        curve: value.curve.to_string(),
         public_key: value.public_key,
         signature: value.signature,
         recovery_id: value.recovery_id,
@@ -225,7 +225,7 @@ fn signature(value: wallet_client::signer::Signature) -> Signature {
 fn signer_public_key(value: wallet_client::signer::SignerPublicKey) -> SignerPublicKey {
     SignerPublicKey {
         name: value.name,
-        curve: value.curve.name().to_owned(),
+        curve: value.curve.to_string(),
         public_key: value.public_key,
         address: value.address,
     }

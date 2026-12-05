@@ -2,7 +2,7 @@ use super::{WalletApp, curve_selector};
 use crate::catalog::Catalog;
 use crate::{
     macos,
-    model::{Curve, DEFAULT_ETH_PATH, KeyRequest, Result, WalletError, WalletSummary},
+    model::{Curve, ETH_DERIVATION_PATH, KeyRequest, Result, WalletError, WalletSummary},
     theme,
 };
 use eframe::egui;
@@ -27,7 +27,7 @@ impl Default for AccountView {
             curve: Curve::Secp256k1,
             full_path: false,
             index: "0".into(),
-            path: DEFAULT_ETH_PATH.into(),
+            path: ETH_DERIVATION_PATH.into(),
             cached: WalletSummary {
                 name: String::new(),
                 ethereum_address: None,
@@ -102,8 +102,8 @@ impl AccountView {
         theme::form_row(ui, "Network", |ui| curve_selector(ui, &mut self.curve));
         if self.curve != previous.0 {
             self.path = match self.curve {
-                Curve::Secp256k1 => DEFAULT_ETH_PATH,
-                Curve::Ed25519 => crate::model::DEFAULT_SOL_PATH,
+                Curve::Secp256k1 => ETH_DERIVATION_PATH,
+                Curve::Ed25519 => crate::model::SOL_DERIVATION_PATH,
             }
             .into();
         }
@@ -195,7 +195,7 @@ impl AccountView {
             Some(request)
         } else {
             self.message = if self.full_path {
-                "Enter a valid derivation path. Solana requires every component to be hardened."
+                "Enter a valid derivation path. End each hardened index with ' or h. Solana requires all indices to be hardened."
             } else {
                 "Enter a whole-number index from 0 to 2147483647."
             }
@@ -229,9 +229,7 @@ impl WalletApp {
             self.prepare_authentication();
             let reason = format!(
                 "copy an address for wallet \"{}\"\nCurve: {}\nPath: {}",
-                request.name,
-                request.curve.name(),
-                request.path
+                request.name, request.curve, request.path
             );
             let context = macos::AuthContext::new(&reason, false);
             match self

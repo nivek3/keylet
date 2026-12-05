@@ -99,7 +99,7 @@ async fn blocking<T: Send + 'static>(
 fn signature(value: wallet_client::signer::Signature) -> JsSignature {
     JsSignature {
         name: value.name,
-        curve: value.curve.name().to_owned(),
+        curve: value.curve.to_string(),
         public_key: value.public_key,
         signature: value.signature,
         recovery_id: value.recovery_id.map(u32::from),
@@ -110,7 +110,7 @@ fn signature(value: wallet_client::signer::Signature) -> JsSignature {
 fn signer_public_key(value: wallet_client::signer::SignerPublicKey) -> JsSignerPublicKey {
     JsSignerPublicKey {
         name: value.name,
-        curve: value.curve.name().to_owned(),
+        curve: value.curve.to_string(),
         public_key: value.public_key,
         address: value.address,
     }

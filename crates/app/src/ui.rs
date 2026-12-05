@@ -10,7 +10,7 @@ use crate::theme;
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
     model::{
-        Curve, DEFAULT_ETH_PATH, DeletePlan, KeyRequest, PendingWallet, Result, WalletError,
+        Curve, DeletePlan, ETH_DERIVATION_PATH, KeyRequest, PendingWallet, Result, WalletError,
         WalletSetup, WalletSummary,
     },
 };
@@ -446,7 +446,7 @@ pub fn run(
         stage: Stage::Welcome,
         setup: WalletSetup::Import,
         name: String::new(),
-        path: DEFAULT_ETH_PATH.into(),
+        path: ETH_DERIVATION_PATH.into(),
         curve: Curve::Secp256k1,
         expected: String::new(),
         mnemonic: Zeroizing::new(String::new()),

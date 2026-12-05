@@ -26,7 +26,9 @@ const wallet = new Wallet(privateKey);
 console.log(wallet.address); // Never log the private key or wallet object.
 ```
 
-![Watch the demo: create a wallet and use the Node.js and Python SDKs (1 min 3 sec)](docs/demo.mp4)
+Watch the demo: create a wallet and use the Node.js and Python SDKs (1 min 3 sec).
+
+https://github.com/user-attachments/assets/d39ebe3f-f02b-4129-9d93-ef6b408db76c
 
 ## What it does
 

@@ -180,30 +180,19 @@ pub(super) fn recovery_words(
     });
 }
 
-/// The backup steps' button row: an optional extra action on the leading edge;
-/// Cancel and the primary action on the trailing edge. Returns `(primary, cancel)`.
+/// Returns clicks for the primary action, Cancel, and the optional copy button.
 pub(super) fn backup_buttons(
     ui: &mut egui::Ui,
-    secondary: Option<(&str, bool, &mut bool)>,
+    copy: Option<theme::Action<'_>>,
     primary: &str,
-) -> (bool, bool) {
-    let leading: Vec<theme::Action<'_>> = secondary
-        .as_ref()
-        .map(|(label, enabled, _)| theme::Action::secondary(label).enabled(*enabled))
-        .into_iter()
-        .collect();
+) -> (bool, bool, bool) {
+    use theme::Action;
     let (lead, trail) = theme::button_bar(
         ui,
-        &leading,
-        &[
-            theme::Action::secondary("Cancel"),
-            theme::Action::primary(primary),
-        ],
+        copy.as_slice(),
+        &[Action::secondary("Cancel"), Action::primary(primary)],
     );
-    if let Some((_, _, clicked)) = secondary {
-        *clicked = lead[0];
-    }
-    (trail[1], trail[0])
+    (trail[1], trail[0], lead.first() == Some(&true))
 }
 
 /// The seed phrase card body: the words once revealed, otherwise numbered
@@ -257,34 +246,26 @@ pub(super) enum PhraseAction {
 /// Hide and Copy while shown, or Show while masked, on the trailing edge.
 pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Option<PhraseAction> {
     use theme::Action;
-    fn buttons<'a>(list: &[(theme::Action<'a>, PhraseAction)]) -> Vec<theme::Action<'a>> {
-        list.iter().map(|(action, _)| *action).collect()
-    }
-    let leading: Vec<(Action<'_>, PhraseAction)> = if copied {
-        vec![(
-            Action::secondary("Clear clipboard"),
-            PhraseAction::ClearClipboard,
-        )]
-    } else {
-        Vec::new()
-    };
-    let trailing = if shown {
-        vec![
-            (Action::secondary("Hide"), PhraseAction::Hide),
-            (
-                Action::primary(if copied { "Copied" } else { "Copy" }),
-                PhraseAction::Copy,
-            ),
+    let clear = copied.then(|| Action::secondary("Clear clipboard"));
+    let trailing: &[Action<'_>] = if shown {
+        &[
+            Action::secondary("Hide"),
+            Action::primary(if copied { "Copied" } else { "Copy" }),
         ]
     } else {
-        vec![(Action::primary("Show"), PhraseAction::Show)]
+        &[Action::primary("Show")]
     };
-    let (lead, trail) = theme::button_bar(ui, &buttons(&leading), &buttons(&trailing));
-    leading
-        .iter()
-        .zip(lead)
-        .chain(trailing.iter().zip(trail))
-        .find_map(|((_, action), clicked)| clicked.then_some(*action))
+    let (leading, clicks) = theme::button_bar(ui, clear.as_slice(), trailing);
+    if leading.first() == Some(&true) {
+        Some(PhraseAction::ClearClipboard)
+    } else {
+        match clicks.as_slice() {
+            [true] => Some(PhraseAction::Show),
+            [true, _] => Some(PhraseAction::Hide),
+            [false, true] => Some(PhraseAction::Copy),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn secret_field(

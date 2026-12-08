@@ -546,6 +546,7 @@ mod tests {
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
+    use crate::test_ui;
     use eframe::egui::{Id, TextEdit};
 
     #[test]
@@ -557,8 +558,7 @@ mod tests {
 
     #[test]
     fn opening_settings_does_not_inherit_seed_phrase_scroll() {
-        let ctx = egui::Context::default();
-        theme::configure(&ctx);
+        let ctx = test_ui::context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(304.0, 344.0));
         let render_page = |stage, scroll| {
             let mut input = egui::RawInput {
@@ -576,15 +576,13 @@ mod tests {
                 ]);
             }
             let mut top = 0.0;
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    page_scroll(stage).show(ui, |ui| {
-                        top = ui.label("Page heading").rect.top();
-                        if stage == Stage::ViewPhrase {
-                            ui.allocate_space(egui::vec2(1.0, 600.0));
-                        }
-                    });
-                });
+            test_ui::panel(&ctx, input, |ui| {
+                page_scroll(stage).show(ui, |ui| {
+                    top = ui.label("Page heading").rect.top();
+                    if stage == Stage::ViewPhrase {
+                        ui.allocate_space(egui::vec2(1.0, 600.0));
+                    }
+            });
             });
             top
         };
@@ -604,18 +602,11 @@ mod tests {
     #[test]
     fn curve_segments_fit_the_form_and_switch_both_ways() {
         for width in [280.0, 420.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut curve = Curve::Secp256k1;
             let mut bounds = egui::Rect::NOTHING;
             for target in [None, Some(Curve::Ed25519), Some(Curve::Secp256k1)] {
-                let mut input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 32.0, 100.0),
-                    )),
-                    ..Default::default()
-                };
+                let mut input = test_ui::screen(width + 32.0, 100.0);
                 if let Some(target) = target {
                     let pos = egui::pos2(
                         bounds.left()
@@ -632,13 +623,9 @@ mod tests {
                         });
                     }
                 }
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().inner_margin(16))
-                        .show(ctx, |ui| {
-                            bounds = curve_selector(ui, &mut curve).rect;
-                            assert!(ui.max_rect().contains_rect(bounds));
-                        });
+                test_ui::padded_panel(&ctx, input, 16, |ui| {
+                    bounds = curve_selector(ui, &mut curve).rect;
+                    assert!(ui.max_rect().contains_rect(bounds));
                 });
                 if let Some(target) = target {
                     assert_eq!(curve, target);
@@ -690,42 +677,28 @@ mod tests {
     #[test]
     fn twelve_backup_fields_and_actions_fit_compact_page() {
         for width in [272.0, 360.0, 420.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut confirmation = BackupConfirmation::default();
             confirmation.shuffle();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 48.0, 360.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().inner_margin(24))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            theme::page_header(ui, "Verify backup", None);
-                            ui.label("Match each word to its number.");
-                            ui.add_space(8.0);
-                            let grid = ui.scope(|ui| backup_fields(ui, &mut confirmation));
-                            assert!(
-                                bounds.contains_rect(grid.response.rect),
-                                "width={width}, grid={:?}, bounds={bounds:?}",
-                                grid.response.rect
-                            );
-                            ui.add_space(16.0);
-                            let actions = ui.scope(theme::backup_actions);
-                            assert!(
-                                bounds.contains_rect(actions.response.rect),
-                                "width={width}, actions={:?}, bounds={bounds:?}",
-                                actions.response.rect
-                            );
-                        });
-                },
-            );
+            test_ui::padded_panel(&ctx, test_ui::screen(width + 48.0, 360.0), 24, |ui| {
+                let bounds = ui.max_rect();
+                theme::page_header(ui, "Verify backup", None);
+                ui.label("Match each word to its number.");
+                ui.add_space(8.0);
+                let grid = ui.scope(|ui| backup_fields(ui, &mut confirmation));
+                assert!(
+                    bounds.contains_rect(grid.response.rect),
+                    "width={width}, grid={:?}, bounds={bounds:?}",
+                    grid.response.rect
+                );
+                ui.add_space(16.0);
+                let actions = ui.scope(theme::backup_actions);
+                assert!(
+                    bounds.contains_rect(actions.response.rect),
+                    "width={width}, actions={:?}, bounds={bounds:?}",
+                    actions.response.rect
+                );
+            });
         }
     }
 
@@ -799,8 +772,7 @@ mod tests {
             (WalletSetup::Import, "Discard import?"),
             (WalletSetup::Create, "Discard wallet setup?"),
         ] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             ctx.style_mut(|style| style.animation_time = 0.0);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
             let render = || {
@@ -855,8 +827,7 @@ mod tests {
     #[test]
     fn escape_from_discard_confirmation_keeps_the_wallet_draft() {
         for setup in [WalletSetup::Import, WalletSetup::Create] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             for escape in [false, true] {
                 let mut input = egui::RawInput::default();
                 if escape {
@@ -894,57 +865,43 @@ mod tests {
     fn hiding_phrase_keeps_card_and_actions_in_place() {
         for width in [260.0, 356.0, 400.0, 560.0, 760.0] {
             for count in [12, 24] {
-                let ctx = egui::Context::default();
-                theme::configure(&ctx);
+                let ctx = test_ui::context();
                 let mut height = MIN_RECOVERY_CARD_HEIGHT;
                 let mut actions_top: Option<f32> = None;
                 for revealed in [true, false, true] {
                     let phrase = "abstract ".repeat(count);
-                    let _ = ctx.run(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(width + 32.0, 900.0),
-                            )),
-                            ..Default::default()
-                        },
-                        |ctx| {
-                            egui::CentralPanel::default()
-                                .frame(egui::Frame::new().inner_margin(16))
-                                .show(ctx, |ui| {
-                                    let bounds = ui.max_rect();
-                                    let card = theme::group(ui, |ui| {
-                                        phrase_card(ui, revealed.then_some(phrase.as_str()), height)
-                                    })
-                                    .inner;
-                                    assert!(
-                                        bounds.contains_rect(card.rect),
-                                        "width={width} count={count} card={:?}",
-                                        card.rect
-                                    );
-                                    if !revealed {
-                                        assert!(
-                                            (card.rect.height() - height).abs() < 0.5,
-                                            "hidden card should keep the revealed height"
-                                        );
-                                    }
-                                    if revealed {
-                                        height = card.rect.height();
-                                    }
-                                    ui.add_space(14.0);
-                                    let actions =
-                                        ui.scope(|ui| phrase_actions(ui, revealed, false));
-                                    let top = actions.response.rect.top();
-                                    if let Some(previous) = actions_top {
-                                        assert!(
-                                            (top - previous).abs() < 0.5,
-                                            "width={width} count={count} revealed={revealed}"
-                                        );
-                                    }
-                                    actions_top = Some(top);
-                                });
-                        },
-                    );
+                    test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 900.0), 16, |ui| {
+                        let bounds = ui.max_rect();
+                        let card = theme::group(ui, |ui| {
+                            phrase_card(ui, revealed.then_some(phrase.as_str()), height)
+                        })
+                        .inner;
+                        assert!(
+                            bounds.contains_rect(card.rect),
+                            "width={width} count={count} card={:?}",
+                            card.rect
+                        );
+                        if !revealed {
+                            assert!(
+                                (card.rect.height() - height).abs() < 0.5,
+                                "hidden card should keep the revealed height"
+                            );
+                        }
+                        if revealed {
+                            height = card.rect.height();
+                        }
+                        ui.add_space(14.0);
+                        let actions =
+                            ui.scope(|ui| phrase_actions(ui, revealed, false));
+                        let top = actions.response.rect.top();
+                        if let Some(previous) = actions_top {
+                            assert!(
+                                (top - previous).abs() < 0.5,
+                                "width={width} count={count} revealed={revealed}"
+                            );
+                        }
+                        actions_top = Some(top);
+                    });
                 }
             }
         }
@@ -953,27 +910,17 @@ mod tests {
     #[test]
     fn backup_buttons_stay_on_one_row() {
         for width in [392.0, 420.0, 560.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 32.0, 200.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().inner_margin(16))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            let mut copy = false;
-                            let row = ui.scope(|ui| {
-                                backup_buttons(ui, Some(("Copy", true, &mut copy)), "Continue")
-                            });
-                            assert!(bounds.contains_rect(row.response.rect), "{width}");
-                        });
+            let ctx = test_ui::context();
+            let output = test_ui::padded_panel(
+                &ctx,
+                test_ui::screen(width + 32.0, 200.0),
+                16,
+                |ui| {
+                    let bounds = ui.max_rect();
+                    let row = ui.scope(|ui| {
+                        backup_buttons(ui, Some(theme::Action::secondary("Copy")), "Continue")
+                    });
+                    assert!(bounds.contains_rect(row.response.rect), "{width}");
                 },
             );
             let center_y = |label: &str| {
@@ -1003,48 +950,39 @@ mod tests {
             (760.0, 560.0, 12, false),
             (560.0, 420.0, 24, true),
         ] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut visible = false;
             for frame in 0..if scroll { 24 } else { 1 } {
-                let _ = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(width + 48.0, height),
-                        )),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::new().inner_margin(theme::PAGE_MARGIN))
-                            .show(ctx, |ui| {
-                                let page = page_scroll(Stage::ViewPhrase).show(ui, |ui| {
-                                    theme::detail_header(
-                                        ui,
-                                        &"wallet-name-".repeat(5),
-                                        "Seed phrase",
-                                    );
-                                    ui.add_space(14.0);
-                                    theme::group(ui, |ui| {
-                                        phrase_card(
-                                            ui,
-                                            Some(&"abstract ".repeat(words)),
-                                            MIN_RECOVERY_CARD_HEIGHT,
-                                        )
-                                    });
-                                    theme::footnote(ui, "Keep your screen private.");
-                                    ui.add_space(14.0);
-                                    phrase_actions(ui, true, true);
-                                    let notice = theme::footnote(ui, SEED_CLIPBOARD_NOTICE);
-                                    if scroll && frame == 0 {
-                                        notice.scroll_to_me(None);
-                                    }
-                                    notice.rect
-                                });
-                                assert!(page.content_size.x <= width + 0.5);
-                                visible = page.inner_rect.contains_rect(page.inner);
+                test_ui::padded_panel(
+                    &ctx,
+                    test_ui::screen(width + 48.0, height),
+                    theme::PAGE_MARGIN,
+                    |ui| {
+                        let page = page_scroll(Stage::ViewPhrase).show(ui, |ui| {
+                            theme::detail_header(
+                                ui,
+                                &"wallet-name-".repeat(5),
+                                "Seed phrase",
+                            );
+                            ui.add_space(14.0);
+                            theme::group(ui, |ui| {
+                                phrase_card(
+                                    ui,
+                                    Some(&"abstract ".repeat(words)),
+                                    MIN_RECOVERY_CARD_HEIGHT,
+                                )
                             });
+                            theme::footnote(ui, "Keep your screen private.");
+                            ui.add_space(14.0);
+                            phrase_actions(ui, true, true);
+                            let notice = theme::footnote(ui, SEED_CLIPBOARD_NOTICE);
+                            if scroll && frame == 0 {
+                                notice.scroll_to_me(None);
+                            }
+                            notice.rect
+                        });
+                        assert!(page.content_size.x <= width + 0.5);
+                        visible = page.inner_rect.contains_rect(page.inner);
                     },
                 );
                 if visible {
@@ -1091,29 +1029,18 @@ mod tests {
     fn recovery_grid_fits_twelve_and_twenty_four_words() {
         for width in [360.0, 400.0, 452.0] {
             for count in [12, 24] {
-                let ctx = egui::Context::default();
-                theme::configure(&ctx);
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 32.0, 600.0),
-                    )),
-                    ..Default::default()
-                };
-                let _ = ctx.run(raw, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().inner_margin(16))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            let grid = ui.scope(|ui| {
-                                recovery_words(ui, &"abstract ".repeat(count), 0.0, theme::INK);
-                            });
-                            assert!(
-                                bounds.contains_rect(grid.response.rect),
-                                "width={width}, count={count}, bounds={bounds:?}, grid={:?}",
-                                grid.response.rect
-                            );
-                        });
+                let ctx = test_ui::context();
+                let raw = test_ui::screen(width + 32.0, 600.0);
+                test_ui::padded_panel(&ctx, raw, 16, |ui| {
+                    let bounds = ui.max_rect();
+                    let grid = ui.scope(|ui| {
+                        recovery_words(ui, &"abstract ".repeat(count), 0.0, theme::INK);
+                    });
+                    assert!(
+                        bounds.contains_rect(grid.response.rect),
+                        "width={width}, count={count}, bounds={bounds:?}, grid={:?}",
+                        grid.response.rect
+                    );
                 });
             }
         }
@@ -1162,24 +1089,20 @@ mod tests {
 
             let ctx = egui::Context::default();
             let mut text = String::new();
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut text)
-                            .id(Id::new("clipboard-field"))
-                            .password(blocked),
-                    )
-                    .request_focus();
-                });
+            test_ui::panel(&ctx, egui::RawInput::default(), |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut text)
+                        .id(Id::new("clipboard-field"))
+                        .password(blocked),
+                )
+                .request_focus();
             });
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut text)
-                            .id(Id::new("clipboard-field"))
-                            .password(blocked),
-                    );
-                });
+            test_ui::panel(&ctx, raw, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut text)
+                        .id(Id::new("clipboard-field"))
+                        .password(blocked),
+                );
             });
             assert_eq!(text, if blocked { "t" } else { "public sentinelt" });
         }

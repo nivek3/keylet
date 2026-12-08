@@ -362,20 +362,16 @@ fn parse_response(
         Zeroizing::new(key.try_into().map_err(|_| InvalidHelperResponse)?);
     let public = match selection.curve {
         Curve::Secp256k1 => {
-            let signing = k256::ecdsa::SigningKey::from_slice(&*private)
-                .map_err(|_| InvalidHelperResponse)?;
-            signing
-                .verifying_key()
-                .to_sec1_point(true)
-                .as_bytes()
-                .to_vec()
+            let public =
+                wallet_crypto::secp256k1_public_key(&private).ok_or(InvalidHelperResponse)?;
+            encode_hex(&public)
         }
-        Curve::Ed25519 => solana_ed25519::ed_sigs::SigningKey::from_bytes(&private)
-            .verification_key()
-            .as_ref()
-            .to_vec(),
+        Curve::Ed25519 => encode_hex(
+            solana_ed25519::ed_sigs::SigningKey::from_bytes(&private)
+                .verification_key()
+                .as_ref(),
+        ),
     };
-    let public = encode_hex(&public);
     if response.public_key != public {
         return Err(InvalidHelperResponse);
     }

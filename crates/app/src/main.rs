@@ -4,6 +4,8 @@ mod error;
 mod macos;
 mod model;
 mod signer;
+#[cfg(test)]
+mod test_ui;
 mod theme;
 mod ui;
 

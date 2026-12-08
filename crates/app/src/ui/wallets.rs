@@ -437,28 +437,17 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ui;
 
     #[test]
     fn search_keeps_its_position_and_the_whole_field_clickable() {
         for width in [144.0, 320.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut search = String::new();
             let mut field_rect = egui::Rect::NOTHING;
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 160.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        field_rect = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
-                    });
-                },
-            );
+            let output = test_ui::panel(&ctx, test_ui::screen(width, 160.0), |ui| {
+                field_rect = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
+            });
             let pos = egui::pos2(field_rect.left() + 4.0, field_rect.center().y);
             let mut raw = egui::RawInput::default();
             raw.events.push(egui::Event::PointerMoved(pos));
@@ -470,15 +459,11 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    assert!(wallet_search(ui, &mut search).has_focus());
-                });
+            test_ui::panel(&ctx, raw, |ui| {
+                assert!(wallet_search(ui, &mut search).has_focus());
             });
-            let focused = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    assert!(wallet_search(ui, &mut search).has_focus());
-                });
+            let focused = test_ui::panel(&ctx, egui::RawInput::default(), |ui| {
+                assert!(wallet_search(ui, &mut search).has_focus());
             });
             let icon_x = |output: &egui::FullOutput| {
                 output
@@ -514,34 +499,25 @@ mod tests {
     #[test]
     fn sidebar_rows_stack_below_search_within_the_sidebar() {
         for width in [180.0, 300.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut search = String::new();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().inner_margin(Margin::symmetric(10, 12)))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            let field = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
-                            assert!(bounds.contains_rect(field));
-                            assert!(field.height() <= 32.0, "{field:?}");
-                            let mut previous = field.bottom();
-                            for name in ["First wallet", "Second wallet", "Third wallet"] {
-                                let row = theme::wallet_row(ui, name, "0xf39F…2266", false).rect;
-                                ui.add_space(2.0);
-                                assert!(bounds.contains_rect(row));
-                                assert!(row.top() >= previous);
-                                previous = row.bottom();
-                            }
-                        });
+            test_ui::padded_panel(
+                &ctx,
+                test_ui::screen(width, 400.0),
+                Margin::symmetric(10, 12),
+                |ui| {
+                    let bounds = ui.max_rect();
+                    let field = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
+                    assert!(bounds.contains_rect(field));
+                    assert!(field.height() <= 32.0, "{field:?}");
+                    let mut previous = field.bottom();
+                    for name in ["First wallet", "Second wallet", "Third wallet"] {
+                        let row = theme::wallet_row(ui, name, "0xf39F…2266", false).rect;
+                        ui.add_space(2.0);
+                        assert!(bounds.contains_rect(row));
+                        assert!(row.top() >= previous);
+                        previous = row.bottom();
+                    }
                 },
             );
         }

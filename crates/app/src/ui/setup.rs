@@ -91,7 +91,11 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
             theme::alert(
                 ui,
                 |ui| {
-                    let glyph = if setup == WalletSetup::Create { "+" } else { "↓" };
+                    let glyph = if setup == WalletSetup::Create {
+                        "+"
+                    } else {
+                        "↓"
+                    };
                     theme::alert_icon(ui, theme::choice_tile(setup), glyph, None);
                 },
                 match setup {

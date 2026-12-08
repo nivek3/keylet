@@ -582,7 +582,7 @@ mod tests {
                     if stage == Stage::ViewPhrase {
                         ui.allocate_space(egui::vec2(1.0, 600.0));
                     }
-            });
+                });
             });
             top
         };
@@ -891,8 +891,7 @@ mod tests {
                             height = card.rect.height();
                         }
                         ui.add_space(14.0);
-                        let actions =
-                            ui.scope(|ui| phrase_actions(ui, revealed, false));
+                        let actions = ui.scope(|ui| phrase_actions(ui, revealed, false));
                         let top = actions.response.rect.top();
                         if let Some(previous) = actions_top {
                             assert!(
@@ -911,18 +910,14 @@ mod tests {
     fn backup_buttons_stay_on_one_row() {
         for width in [392.0, 420.0, 560.0] {
             let ctx = test_ui::context();
-            let output = test_ui::padded_panel(
-                &ctx,
-                test_ui::screen(width + 32.0, 200.0),
-                16,
-                |ui| {
+            let output =
+                test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 200.0), 16, |ui| {
                     let bounds = ui.max_rect();
                     let row = ui.scope(|ui| {
                         backup_buttons(ui, Some(theme::Action::secondary("Copy")), "Continue")
                     });
                     assert!(bounds.contains_rect(row.response.rect), "{width}");
-                },
-            );
+                });
             let center_y = |label: &str| {
                 output
                     .shapes
@@ -959,11 +954,7 @@ mod tests {
                     theme::PAGE_MARGIN,
                     |ui| {
                         let page = page_scroll(Stage::ViewPhrase).show(ui, |ui| {
-                            theme::detail_header(
-                                ui,
-                                &"wallet-name-".repeat(5),
-                                "Seed phrase",
-                            );
+                            theme::detail_header(ui, &"wallet-name-".repeat(5), "Seed phrase");
                             ui.add_space(14.0);
                             theme::group(ui, |ui| {
                                 phrase_card(

@@ -1042,17 +1042,15 @@ mod tests {
         let ctx = test_ui::context();
         test_ui::padded_panel(&ctx, test_ui::screen(292.0, 200.0), 16, |ui| {
             let bounds = ui.max_rect();
-            let width =
-                ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
+            let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
             ui.horizontal(|ui| {
                 for choice in [WalletSetup::Create, WalletSetup::Import] {
                     let card = wallet_choice(ui, width, choice);
                     assert!(bounds.contains_rect(card.rect));
                     assert!((card.rect.width() - width).abs() < 0.5);
                 }
+            });
         });
-            },
-        );
     }
 
     #[test]

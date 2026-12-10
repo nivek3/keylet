@@ -1,4 +1,4 @@
-use super::{WalletApp, curve_selector};
+use super::{WalletApp, curve_selector, setup::path_label};
 use crate::catalog::Catalog;
 use crate::{
     macos,
@@ -55,11 +55,9 @@ impl AccountView {
         }
     }
 
-    fn known_address(&self) -> Option<String> {
+    fn known_address(&self) -> Option<&str> {
         let request = self.request().ok()?;
-        self.cached
-            .cached_account(request.curve, &request.path)
-            .map(str::to_owned)
+        self.cached.cached_account(request.curve, &request.path)
     }
 
     fn request(&self) -> Result<KeyRequest> {
@@ -86,22 +84,11 @@ impl AccountView {
 
     /// Draws the network, path mode and index/path rows.
     fn inputs(&mut self, ui: &mut egui::Ui) {
-        let previous = (
-            self.curve,
-            self.full_path,
-            self.index.clone(),
-            self.path.clone(),
-        );
-        theme::form_row(ui, "Network", |ui| curve_selector(ui, &mut self.curve));
-        if self.curve != previous.0 {
-            self.path = match self.curve {
-                Curve::Secp256k1 => ETH_DERIVATION_PATH,
-                Curve::Ed25519 => crate::model::SOL_DERIVATION_PATH,
-            }
-            .into();
-        }
+        let network = theme::form_row(ui, "Network", |ui| {
+            curve_selector(ui, &mut self.curve, &mut self.path)
+        });
         theme::group_separator(ui);
-        theme::form_row(ui, "Custom path", |ui| {
+        let mode = theme::form_row(ui, "Custom path", |ui| {
             ui.checkbox(&mut self.full_path, "")
                 .on_hover_text("Enter a full derivation path instead of an account index")
         });
@@ -109,16 +96,11 @@ impl AccountView {
         let full_path = self.full_path;
         let resolved = self.request().ok().map(|request| request.path);
         let (label, value, limit, width) = if full_path {
-            let label = if self.curve == Curve::Ed25519 {
-                "Hardened path"
-            } else {
-                "Path"
-            };
-            (label, &mut self.path, 128, f32::INFINITY)
+            (path_label(self.curve), &mut self.path, 128, f32::INFINITY)
         } else {
             ("Account index", &mut self.index, 10, 96.0)
         };
-        theme::form_row(ui, label, |ui| {
+        let field = theme::form_row(ui, label, |ui| {
             let field = theme::text_field(ui, value, limit, width);
             if !full_path {
                 ui.add_space(4.0);
@@ -132,14 +114,7 @@ impl AccountView {
             }
             field
         });
-        if previous
-            != (
-                self.curve,
-                self.full_path,
-                self.index.clone(),
-                self.path.clone(),
-            )
-        {
+        if network.changed() || mode.changed() || field.changed() {
             self.message.clear();
         }
         theme::group_separator(ui);
@@ -152,21 +127,9 @@ impl AccountView {
         let focused = ui.ctx().input(|input| input.focused);
         let known = self.known_address();
         // Full while this exact address is on the clipboard, abbreviated otherwise.
-        let copied = copied && known.is_some() && self.copied == known;
-        let row = match &known {
-            Some(address) => {
-                let shown = if copied {
-                    address.clone()
-                } else {
-                    theme::abbreviate_address(address)
-                };
-                theme::field_row(
-                    ui,
-                    "Address",
-                    theme::RowValue::Mono(&shown),
-                    Some(if copied { "Copied" } else { "Copy" }),
-                )
-            }
+        let copied = copied && self.copied.as_deref() == known;
+        let row = match known {
+            Some(address) => theme::address_row(ui, "Address", address, copied),
             None => {
                 ui.add_enabled_ui(focused, |ui| {
                     theme::field_row(
@@ -268,11 +231,16 @@ mod tests {
     use crate::model::{StoredWallet, derive};
     use crate::test_ui;
 
+    fn account_view() -> AccountView {
+        let mut view = AccountView::default();
+        view.select_wallet("public-test");
+        view
+    }
+
     #[test]
     fn editing_account_index_keeps_the_address_row_in_place() {
         let ctx = test_ui::context();
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         let mut positions = Vec::new();
         for index in ["0", "", "2147483648", "2147483647", "2"] {
             view.index = index.into();
@@ -280,11 +248,7 @@ mod tests {
                 view.inputs(ui);
                 assert!(view.address_row(ui, false).is_none());
             });
-            let row_y = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Address" => Some(text.pos.y),
-                _ => None,
-            });
-            positions.push(row_y.expect("address row should be visible"));
+            positions.push(test_ui::text_rect(&output, "Address").top());
         }
         assert!(
             positions.iter().all(|y| (y - positions[0]).abs() < 0.5),
@@ -296,8 +260,7 @@ mod tests {
     fn form_captions_share_one_column_at_every_width() {
         for width in [400.0, 560.0] {
             let ctx = test_ui::context();
-            let mut view = AccountView::default();
-            view.select_wallet("public-test");
+            let mut view = account_view();
             let mut bounds = egui::Rect::NOTHING;
             let output = test_ui::panel(&ctx, test_ui::screen(width, 400.0), |ui| {
                 bounds = ui.max_rect();
@@ -307,15 +270,9 @@ mod tests {
                 });
                 assert!(bounds.contains_rect(card.response.rect), "{width}");
             });
-            let left = |label: &str| {
-                output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.x),
-                    _ => None,
-                })
-            };
-            let network = left("Network").expect("caption");
+            let network = test_ui::text_rect(&output, "Network").left();
             for label in ["Custom path", "Account index", "Address"] {
-                let x = left(label).unwrap_or_else(|| panic!("{label} missing"));
+                let x = test_ui::text_rect(&output, label).left();
                 assert!(
                     (x - network).abs() < 1.0,
                     "{label} at {x}, Network at {network}"
@@ -327,8 +284,7 @@ mod tests {
     #[test]
     fn address_row_keeps_its_height_once_derived() {
         let ctx = test_ui::context();
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         let mut heights = Vec::new();
         for (address, copied) in [
             (None, false),
@@ -359,18 +315,17 @@ mod tests {
             passphrase: String::new(),
         };
         let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         view.set_cached(&summary);
         view.index = "2".into();
         assert_eq!(
-            view.known_address().as_deref(),
+            view.known_address(),
             Some("0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc")
         );
         view.curve = Curve::Ed25519;
         view.index = "0".into();
         assert_eq!(
-            view.known_address().as_deref(),
+            view.known_address(),
             Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96")
         );
         // Beyond the cached range or off the standard path, the key must be read.
@@ -390,23 +345,16 @@ mod tests {
         legacy.solana_accounts.clear();
         view.set_cached(&legacy);
         view.curve = Curve::Secp256k1;
-        assert_eq!(
-            view.known_address().as_deref(),
-            legacy.ethereum_address.as_deref()
-        );
+        assert_eq!(view.known_address(), legacy.ethereum_address.as_deref());
         view.curve = Curve::Ed25519;
-        assert_eq!(
-            view.known_address().as_deref(),
-            legacy.solana_address.as_deref()
-        );
+        assert_eq!(view.known_address(), legacy.solana_address.as_deref());
         view.index = "1".into();
         assert!(view.known_address().is_none());
     }
 
     #[test]
     fn account_indices_and_custom_paths_use_the_selected_curve() {
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         for (curve, path) in [
             (Curve::Secp256k1, "m/44'/60'/0'/0/2"),
             (Curve::Ed25519, "m/44'/501'/2'/0'"),
@@ -440,22 +388,21 @@ mod tests {
         let new = stored(
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         );
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         view.index = "12".into();
         let request = view.request().unwrap();
         let old_address = derive(&old, &request, None).unwrap().address;
         let mut summary = WalletSummary::from_wallet("public-test", &old, &[]).unwrap();
         summary.remember(request.curve, &request.path, &old_address);
         view.set_cached(&summary);
-        assert_eq!(view.known_address().as_ref(), Some(&old_address));
+        assert_eq!(view.known_address(), Some(old_address.as_str()));
         // The wallet is replaced under the same name and Sync re-derives the cache.
         let synced =
             WalletSummary::from_wallet("public-test", &new, &summary.saved_accounts).unwrap();
         view.set_cached(&synced);
         let new_address = derive(&new, &request, None).unwrap().address;
         assert_ne!(new_address, old_address);
-        assert_eq!(view.known_address(), Some(new_address));
+        assert_eq!(view.known_address(), Some(new_address.as_str()));
     }
 
     #[test]
@@ -479,8 +426,7 @@ mod tests {
             mnemonic: "test test test test test test test test test test test junk".into(),
             passphrase: String::new(),
         };
-        let mut view = AccountView::default();
-        view.select_wallet("public-test");
+        let mut view = account_view();
         assert_eq!(
             derive(&wallet, &view.request().unwrap(), None)
                 .unwrap()

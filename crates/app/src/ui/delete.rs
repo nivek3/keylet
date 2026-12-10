@@ -7,60 +7,58 @@ const DELETE_INDEX_WARNING: &str = "A wallet was deleted from Keychain, but the 
 
 impl WalletApp {
     pub(super) fn show_delete(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let mut cancel = false;
-        let mut delete = false;
-        if let Some(plan) = &mut self.deletion {
-            let single = plan.remaining.len() == 1;
-            let title = match plan.remaining.as_slice() {
-                [name] => format!("Delete \u{201c}{name}\u{201d}?"),
-                names => format!("Delete {} wallets?", names.len()),
-            };
-            let body = if single {
-                "Its seed phrase will be removed from Keychain on this Mac. \
-                 Only your offline backup can restore it."
-            } else {
-                "Their seed phrases will be removed from Keychain on this Mac. \
-                 Each wallet asks for authentication; if you stop, earlier deletions still apply."
-            };
-            let first = plan.remaining.first().cloned().unwrap_or_default();
-            theme::alert(
-                ui,
-                |ui| {
-                    if single {
-                        theme::wallet_alert_icon(ui, &first, Some(theme::DANGER));
-                    } else {
-                        let count = plan.remaining.len().to_string();
-                        theme::alert_icon(ui, theme::MUTED, &count, Some(theme::DANGER));
-                    }
-                },
-                &title,
-                body,
-                |ui| {
-                    if plan.deleted > 0 {
-                        theme::hint(
-                            ui,
-                            &format!(
-                                "{} deleted · {} remaining",
-                                plan.deleted,
-                                plan.remaining.len()
-                            ),
-                        );
-                    }
-                    if !single {
-                        for name in &plan.remaining {
-                            ui.label(egui::RichText::new(name).color(theme::MUTED));
-                        }
-                    }
-                    ui.checkbox(
-                        &mut plan.confirmed,
-                        "I have an offline backup and understand deletion is permanent.",
+        let Some(plan) = &mut self.deletion else {
+            return;
+        };
+        let single = plan.remaining.len() == 1;
+        let title = match plan.remaining.as_slice() {
+            [name] => format!("Delete \u{201c}{name}\u{201d}?"),
+            names => format!("Delete {} wallets?", names.len()),
+        };
+        let body = if single {
+            "Its seed phrase will be removed from Keychain on this Mac. \
+             Only your offline backup can restore it."
+        } else {
+            "Their seed phrases will be removed from Keychain on this Mac. \
+             Each wallet asks for authentication; if you stop, earlier deletions still apply."
+        };
+        let clicks = theme::alert(
+            ui,
+            |ui| {
+                if let [name] = plan.remaining.as_slice() {
+                    theme::wallet_alert_icon(ui, name, Some(theme::DANGER));
+                } else {
+                    let count = plan.remaining.len().to_string();
+                    theme::alert_icon(ui, theme::MUTED, &count, Some(theme::DANGER));
+                }
+            },
+            &title,
+            body,
+            |ui| {
+                if plan.deleted > 0 {
+                    theme::hint(
+                        ui,
+                        &format!(
+                            "{} deleted · {} remaining",
+                            plan.deleted,
+                            plan.remaining.len()
+                        ),
                     );
-                    let ready = focused && plan.confirmed;
-                    (delete, cancel) = theme::alert_buttons(ui, "Cancel", "Delete", true, ready);
-                },
-            );
-        }
-        if cancel {
+                }
+                if !single {
+                    for name in &plan.remaining {
+                        ui.label(egui::RichText::new(name).color(theme::MUTED));
+                    }
+                }
+                ui.checkbox(
+                    &mut plan.confirmed,
+                    "I have an offline backup and understand deletion is permanent.",
+                );
+                let ready = focused && plan.confirmed;
+                theme::destructive_buttons(ui, "Cancel", "Delete", ready)
+            },
+        );
+        if clicks.secondary {
             if self.session == Session::Delete {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -68,7 +66,7 @@ impl WalletApp {
                 self.return_to_wallets();
             }
         }
-        if delete && focused {
+        if clicks.default && focused {
             self.finish_delete(ctx);
         }
     }

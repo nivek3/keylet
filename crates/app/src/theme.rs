@@ -331,7 +331,7 @@ pub enum Tone {
     Danger,
 }
 
-/// A button in a `button_bar`.
+/// A button in a form or alert action row.
 #[derive(Clone, Copy)]
 pub struct Action<'a> {
     label: &'a str,
@@ -367,45 +367,39 @@ impl<'a> Action<'a> {
     }
 }
 
-/// The one button layout used everywhere, following macOS: a single row; extra
-/// actions on the leading edge; Cancel and the default action on the trailing edge,
-/// with the default last. Returns the clicks in the order the actions were given.
+pub struct ButtonClicks {
+    pub default: bool,
+    pub secondary: bool,
+    pub leading: bool,
+}
+
+/// Draw the optional leading action first, then the default and secondary buttons
+/// from right to left. Each click is retained even if two occur in one frame.
 pub fn button_bar(
     ui: &mut Ui,
-    leading: &[Action<'_>],
-    trailing: &[Action<'_>],
-) -> (Vec<bool>, Vec<bool>) {
-    let draw = |ui: &mut Ui, action: &Action<'_>| {
+    leading: Option<Action<'_>>,
+    secondary: Option<&str>,
+    default: Action<'_>,
+) -> ButtonClicks {
+    let draw = |ui: &mut Ui, action: Action<'_>| {
         ui.add_enabled_ui(action.enabled, |ui| button(ui, action.label, action.tone))
             .inner
             .clicked()
     };
     ui.horizontal(|ui| {
-        let lead = leading.iter().map(|action| draw(ui, action)).collect();
-        let mut trail = vec![false; trailing.len()];
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            for (index, action) in trailing.iter().enumerate().rev() {
-                trail[index] = draw(ui, action);
-            }
-        });
-        (lead, trail)
+        let leading = leading.is_some_and(|action| draw(ui, action));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ButtonClicks {
+            default: draw(ui, default),
+            secondary: secondary.is_some_and(|label| draw(ui, Action::secondary(label))),
+            leading,
+        })
+        .inner
     })
     .inner
 }
 
-pub fn actions(ui: &mut Ui, back: &str, next: &str) -> (bool, bool) {
-    ui.add_space(20.0);
-    let (_, clicks) = button_bar(ui, &[], &[Action::secondary(back), Action::primary(next)]);
-    (clicks[1], clicks[0])
-}
-
-pub fn backup_actions(ui: &mut Ui) -> (bool, bool, bool) {
-    let (lead, trail) = button_bar(
-        ui,
-        &[Action::secondary("Skip & save")],
-        &[Action::secondary("Cancel"), Action::primary("Save")],
-    );
-    (trail[1], lead[0], trail[0])
+pub fn backup_buttons(ui: &mut Ui, leading: Option<Action<'_>>, primary: &str) -> ButtonClicks {
+    button_bar(ui, leading, Some("Cancel"), Action::primary(primary))
 }
 
 pub fn hint(ui: &mut Ui, text: &str) {
@@ -543,13 +537,7 @@ pub fn alert_icon(ui: &mut Ui, tile: impl Into<Tile>, glyph: &str, badge: Option
 
 /// Icon for a wallet: its monogram tile and letter.
 pub fn wallet_alert_icon(ui: &mut Ui, name: &str, badge: Option<Color32>) {
-    let letter = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .unwrap_or('K')
-        .to_uppercase()
-        .to_string();
-    alert_icon(ui, tile_color(name), &letter, badge);
+    alert_icon(ui, tile_color(name), &initial(name), badge);
 }
 
 /// macOS alert layout: the icon on the left; a bold title, body text and the
@@ -577,30 +565,19 @@ pub fn alert<R>(
     .inner
 }
 
-/// Right-aligned alert buttons: the secondary choice, then the default one at the
-/// trailing edge. Returns `(primary, secondary)` clicks.
-pub fn alert_buttons(
+pub fn destructive_buttons(
     ui: &mut Ui,
-    secondary_label: &str,
-    primary_label: &str,
-    destructive: bool,
-    primary_enabled: bool,
-) -> (bool, bool) {
+    secondary: &str,
+    default: &str,
+    enabled: bool,
+) -> ButtonClicks {
     ui.add_space(8.0);
-    let default = if destructive {
-        Action::danger(primary_label)
-    } else {
-        Action::primary(primary_label)
-    };
-    let (_, clicks) = button_bar(
+    button_bar(
         ui,
-        &[],
-        &[
-            Action::secondary(secondary_label),
-            default.enabled(primary_enabled),
-        ],
-    );
-    (clicks[1], clicks[0])
+        None,
+        Some(secondary),
+        Action::danger(default).enabled(enabled),
+    )
 }
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
@@ -738,8 +715,22 @@ pub fn field_row(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A cached address stays abbreviated until that exact address has been copied.
+pub fn address_row(ui: &mut Ui, label: &str, address: &str, copied: bool) -> egui::Response {
+    if copied {
+        field_row(ui, label, RowValue::Mono(address), Some("Copied"))
+    } else {
+        field_row(
+            ui,
+            label,
+            RowValue::Mono(&abbreviate_address(address)),
+            Some("Copy"),
+        )
+    }
+}
+
 /// A full-width text action row, like "Delete Password" in Passwords.
-pub fn action_row(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
     let width = ui.available_width();
     let sense = if ui.is_enabled() {
         Sense::click()
@@ -757,9 +748,9 @@ pub fn action_row(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
         label,
         FontId::proportional(13.0),
         if ui.is_enabled() {
-            color
+            DANGER_INK
         } else {
-            color.gamma_multiply(0.45)
+            DANGER_INK.gamma_multiply(0.45)
         },
     );
     focus_ring(ui, rect.shrink(1.0), response.has_focus());
@@ -767,10 +758,6 @@ pub fn action_row(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
-    action_row(ui, label, DANGER_INK)
 }
 
 /// Caption column on the left and a control on the right, aligned with `field_row`.
@@ -807,7 +794,7 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
         .inner
 }
 
-pub fn toolbar_button(ui: &mut Ui, label: &str) -> egui::Response {
+fn toolbar_button(ui: &mut Ui) -> egui::Response {
     let response = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
@@ -817,7 +804,7 @@ pub fn toolbar_button(ui: &mut Ui, label: &str) -> egui::Response {
             widgets.hovered.bg_stroke = Stroke::NONE;
             widgets.active.bg_stroke = Stroke::NONE;
             ui.add(
-                egui::Button::new(RichText::new(label).size(17.0).color(SIDEBAR_INK))
+                egui::Button::new(RichText::new("").size(17.0).color(SIDEBAR_INK))
                     .min_size(egui::vec2(28.0, 28.0))
                     .frame_when_inactive(false),
             )
@@ -835,7 +822,7 @@ fn labeled(ui: &Ui, response: egui::Response, label: &str) -> egui::Response {
 }
 
 pub fn add_button(ui: &mut Ui) -> egui::Response {
-    let response = toolbar_button(ui, "");
+    let response = toolbar_button(ui);
     let center = response.rect.center();
     let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
     ui.painter().line_segment(
@@ -850,7 +837,7 @@ pub fn add_button(ui: &mut Ui) -> egui::Response {
 }
 
 pub fn more_button(ui: &mut Ui) -> egui::Response {
-    let response = toolbar_button(ui, "");
+    let response = toolbar_button(ui);
     let center = response.rect.center();
     let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
     ui.painter().circle_stroke(center, 8.0, stroke);
@@ -867,7 +854,7 @@ pub fn search_icon(ui: &mut Ui) {
 }
 
 pub fn search_button(ui: &mut Ui) -> egui::Response {
-    let response = toolbar_button(ui, "");
+    let response = toolbar_button(ui);
     paint_search_icon(
         ui,
         egui::Rect::from_center_size(
@@ -893,7 +880,7 @@ fn paint_search_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
 }
 
 pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egui::Response {
-    let response = toolbar_button(ui, "");
+    let response = toolbar_button(ui);
     let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
     let painter = ui.painter();
     if sidebar.is_some() {
@@ -920,6 +907,14 @@ pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egu
     labeled(ui, response, label)
 }
 
+fn initial(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('K')
+        .to_uppercase()
+        .to_string()
+}
+
 fn tile_color(name: &str) -> Tile {
     let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
@@ -936,16 +931,10 @@ pub fn monogram(ui: &mut Ui, name: &str, size: f32) {
 fn paint_monogram(ui: &Ui, rect: egui::Rect, name: &str) {
     let painter = ui.painter();
     paint_tile(painter, rect, rect.width() * 0.225, tile_color(name));
-    let letter = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .unwrap_or('K')
-        .to_uppercase()
-        .to_string();
     painter.text(
         rect.center() + egui::vec2(0.0, rect.height() * 0.02),
         egui::Align2::CENTER_CENTER,
-        letter,
+        initial(name),
         medium_font(rect.height() * 0.5),
         ACCENT_INK,
     );
@@ -1154,13 +1143,7 @@ mod tests {
             for activate in [false, true] {
                 let mut input = egui::RawInput::default();
                 if activate {
-                    input.events.push(egui::Event::Key {
-                        key: egui::Key::Enter,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    });
+                    test_ui::press(&mut input, egui::Key::Enter);
                 }
                 test_ui::panel(&ctx, input, |ui| {
                     let row = wallet_row(ui, "Public fixture", "Not synced", false);

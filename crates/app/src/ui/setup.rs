@@ -1,22 +1,34 @@
 use super::phrase::{
-    MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR, backup_buttons,
-    backup_fields, phrase_card, secret_field,
+    MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR, backup_fields, phrase_card,
+    secret_field,
 };
 use super::{Session, Stage, WalletApp};
 use crate::{
     catalog::Catalog,
     macos,
     model::{
-        Curve, ETH_DERIVATION_PATH, PendingWallet, Result, SOL_DERIVATION_PATH, StoredWallet,
-        WalletError, WalletSetup, WalletSummary, check_passphrase, derive, normalize,
+        Curve, ETH_DERIVATION_PATH, PendingWallet, Result, StoredWallet, WalletError, WalletSetup,
+        WalletSummary, account_path, check_passphrase, derive, normalize,
     },
-    theme,
+    theme::{self, Action},
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use zeroize::Zeroize;
 
-pub(super) fn curve_selector(ui: &mut egui::Ui, curve: &mut Curve) -> egui::Response {
-    egui::Frame::new()
+pub(super) fn path_label(curve: Curve) -> &'static str {
+    match curve {
+        Curve::Secp256k1 => "Path",
+        Curve::Ed25519 => "Hardened path",
+    }
+}
+
+pub(super) fn curve_selector(
+    ui: &mut egui::Ui,
+    curve: &mut Curve,
+    path: &mut String,
+) -> egui::Response {
+    let previous = *curve;
+    let mut response = egui::Frame::new()
         .fill(theme::SELECTED)
         .corner_radius(8)
         .inner_margin(2)
@@ -60,7 +72,12 @@ pub(super) fn curve_selector(ui: &mut egui::Ui, curve: &mut Curve) -> egui::Resp
                 }
             });
         })
-        .response
+        .response;
+    if *curve != previous {
+        *path = account_path(*curve, 0);
+        response.mark_changed();
+    }
+    response
 }
 
 pub(super) fn saved_message(indexed: bool, output: Result<()>) -> String {
@@ -78,7 +95,6 @@ pub(super) fn saved_message(indexed: bool, output: Result<()>) -> String {
 }
 
 pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> Option<bool> {
-    let mut choice = None;
     let response = egui::Modal::new(Id::new("discard-wallet-setup"))
         .frame(
             egui::Frame::popup(&ctx.style())
@@ -104,22 +120,14 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
                 },
                 "The details you entered for this wallet won\u{2019}t be kept.",
                 |ui| {
-                    let (discard, keep) =
-                        theme::alert_buttons(ui, "Keep editing", "Discard", true, true);
-                    if keep {
-                        choice = Some(false);
-                    }
-                    if discard {
-                        choice = Some(true);
-                    }
+                    let clicks = theme::destructive_buttons(ui, "Keep editing", "Discard", true);
+                    (clicks.default || clicks.secondary).then_some(clicks.default)
                 },
-            );
+            )
         });
-    if choice.is_none() && response.should_close() {
-        Some(false)
-    } else {
-        choice
-    }
+    response
+        .inner
+        .or_else(|| response.should_close().then_some(false))
 }
 
 impl WalletApp {
@@ -224,28 +232,12 @@ impl WalletApp {
     }
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
-        let previous = self.curve;
-        curve_selector(ui, &mut self.curve);
-        ui.add_space(8.0);
-        if self.curve != previous {
+        if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
             self.expected.clear();
-            self.path = if self.curve == Curve::Secp256k1 {
-                ETH_DERIVATION_PATH.into()
-            } else {
-                SOL_DERIVATION_PATH.into()
-            };
         }
+        ui.add_space(8.0);
         theme::public_field(ui, "Wallet name", &mut self.name, 64);
-        theme::public_field(
-            ui,
-            if self.curve == Curve::Ed25519 {
-                "Hardened path"
-            } else {
-                "Path"
-            },
-            &mut self.path,
-            128,
-        );
+        theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
         if self.setup == WalletSetup::Import {
             theme::public_field(
                 ui,
@@ -259,8 +251,7 @@ impl WalletApp {
             );
         }
         ui.add_space(12.0);
-        let (_, next) = theme::button_bar(ui, &[], &[theme::Action::primary("Continue")]);
-        if next[0] {
+        if theme::button_bar(ui, None, None, Action::primary("Continue")).default {
             let result = if self.setup == WalletSetup::Create {
                 self.request().validate()
             } else {
@@ -301,26 +292,24 @@ impl WalletApp {
         } else {
             ui.label("Focus this window to enter wallet secrets.");
         }
-        let (next, cancel) = theme::actions(
-            ui,
-            "Cancel",
-            match self.setup {
-                WalletSetup::Create => "Continue",
-                WalletSetup::Import => "Import",
-            },
-        );
-        if next
+        ui.add_space(20.0);
+        let primary = match self.setup {
+            WalletSetup::Create => "Continue",
+            WalletSetup::Import => "Import",
+        };
+        let clicks = theme::button_bar(ui, None, Some("Cancel"), Action::primary(primary));
+        if clicks.default
             && focused
             && let Err(error) = self.prepare()
         {
             self.message = error.user_message().into();
         }
-        if cancel {
+        if clicks.secondary {
             if self.session == Session::Import {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            self.back();
+            self.show_wallets();
         }
     }
 
@@ -337,13 +326,13 @@ impl WalletApp {
             },
         );
         ui.add_space(16.0);
-        let (reveal, cancel, _) = backup_buttons(ui, None, "Show");
-        if reveal || card.inner.clicked() {
+        let clicks = theme::backup_buttons(ui, None, "Show");
+        if clicks.default || card.inner.clicked() {
             self.message.clear();
             self.stage = Stage::Backup;
         }
-        if cancel {
-            self.back();
+        if clicks.secondary {
+            self.show_wallets();
         }
     }
 
@@ -372,9 +361,9 @@ impl WalletApp {
         } else {
             "Copy"
         };
-        let copy_action = theme::Action::secondary(copy_label).enabled(focused);
-        let (next, cancel, copy) = backup_buttons(ui, Some(copy_action), "Continue");
-        if copy
+        let copy = Action::secondary(copy_label).enabled(focused);
+        let clicks = theme::backup_buttons(ui, Some(copy), "Continue");
+        if clicks.leading
             && focused
             && let Some(pending) = &self.pending
         {
@@ -386,7 +375,7 @@ impl WalletApp {
                 Err(_) => self.message = SEED_COPY_ERROR.into(),
             }
         }
-        if next && focused {
+        if clicks.default && focused {
             self.message.clear();
             self.clipboard.clear();
             self.backup_confirmation.shuffle();
@@ -397,8 +386,8 @@ impl WalletApp {
             self.message.clear();
             self.stage = Stage::Reveal;
         }
-        if cancel {
-            self.back();
+        if clicks.secondary {
+            self.show_wallets();
         }
     }
 
@@ -411,8 +400,9 @@ impl WalletApp {
             ui.label("Focus this window to enter your backup.");
         }
         ui.add_space(16.0);
-        let (save, skip, cancel) = theme::backup_actions(ui);
-        if (save || skip) && focused {
+        let clicks = theme::backup_buttons(ui, Some(Action::secondary("Skip & save")), "Save");
+        let skip = clicks.leading;
+        if (clicks.default || skip) && focused {
             let confirmation = if skip {
                 self.pending
                     .as_mut()
@@ -435,8 +425,8 @@ impl WalletApp {
                 Ok(()) => {}
             }
         }
-        if cancel {
-            self.back();
+        if clicks.secondary {
+            self.show_wallets();
         }
     }
 
@@ -449,12 +439,11 @@ impl WalletApp {
             ui.label(egui::RichText::new(&self.identifier).monospace());
         }
         ui.add_space(12.0);
-        let (_, done) = theme::button_bar(ui, &[], &[theme::Action::primary("Done")]);
-        if done[0] {
+        if theme::button_bar(ui, None, None, Action::primary("Done")).default {
             if self.session == Session::Import {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                self.back();
+                self.show_wallets();
             }
         }
     }

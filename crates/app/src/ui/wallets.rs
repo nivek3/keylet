@@ -80,43 +80,32 @@ fn toolbar_row(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl WalletApp {
+    fn visible_wallets(&self) -> impl Iterator<Item = &WalletSummary> {
+        self.wallets
+            .iter()
+            .filter(|entry| entry.matches(&self.search))
+    }
+
     fn selected_entry(&self) -> Option<&WalletSummary> {
-        let visible = || {
-            self.wallets
-                .iter()
-                .filter(|entry| entry.matches(&self.search))
-        };
-        visible()
+        self.visible_wallets()
             .find(|entry| Some(&entry.name) == self.selected_wallet.as_ref())
-            .or_else(|| visible().next())
+            .or_else(|| self.visible_wallets().next())
     }
 
     fn wallet_rows(&mut self, ui: &mut egui::Ui) {
-        let selected = if self.stage == Stage::Wallets {
-            self.selected_entry().map(|entry| entry.name.clone())
-        } else {
-            self.selected_wallet
-                .clone()
-                .or_else(|| self.selected_entry().map(|entry| entry.name.clone()))
+        let selected = match (&self.selected_wallet, self.stage) {
+            (Some(name), stage) if stage != Stage::Wallets => Some(name),
+            _ => self.selected_entry().map(|entry| &entry.name),
         };
         let mut clicked = None;
-        for entry in self
-            .wallets
-            .iter()
-            .filter(|entry| entry.matches(&self.search))
-        {
+        for entry in self.visible_wallets() {
             ui.push_id(&entry.name, |ui| {
                 let subtitle = entry
                     .ethereum_address
                     .as_deref()
                     .map_or_else(|| "Not synced".to_owned(), theme::abbreviate_address);
-                if theme::wallet_row(
-                    ui,
-                    &entry.name,
-                    &subtitle,
-                    selected.as_ref() == Some(&entry.name),
-                )
-                .clicked()
+                if theme::wallet_row(ui, &entry.name, &subtitle, selected == Some(&entry.name))
+                    .clicked()
                 {
                     clicked = Some(entry.name.clone());
                 }
@@ -190,19 +179,12 @@ impl WalletApp {
                 ),
             ] {
                 let row = match address {
-                    // Abbreviated until clicked; the click copies and shows it in full
-                    // for as long as the copy stays on the clipboard.
-                    Some(address)
-                        if copied == Some(label)
-                            && self.account_view.copied_address() == Some(address) =>
-                    {
-                        theme::field_row(ui, label, RowValue::Mono(address), Some("Copied"))
-                    }
-                    Some(address) => theme::field_row(
+                    Some(address) => theme::address_row(
                         ui,
                         label,
-                        RowValue::Mono(&theme::abbreviate_address(address)),
-                        Some("Copy"),
+                        address,
+                        copied == Some(label)
+                            && self.account_view.copied_address() == Some(address),
                     ),
                     None => theme::field_row(ui, label, RowValue::Muted("Not synced"), None),
                 };
@@ -450,15 +432,7 @@ mod tests {
             });
             let pos = egui::pos2(field_rect.left() + 4.0, field_rect.center().y);
             let mut raw = egui::RawInput::default();
-            raw.events.push(egui::Event::PointerMoved(pos));
-            for pressed in [true, false] {
-                raw.events.push(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
+            test_ui::click(&mut raw, pos);
             test_ui::panel(&ctx, raw, |ui| {
                 assert!(wallet_search(ui, &mut search).has_focus());
             });
@@ -480,15 +454,14 @@ mod tests {
                     .unwrap()
             };
             assert!((icon_x(&output) - icon_x(&focused)).abs() < 0.5);
-            let typed = ctx.run(
+            let typed = test_ui::panel(
+                &ctx,
                 egui::RawInput {
                     events: vec![egui::Event::Text("wallet".into())],
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        wallet_search(ui, &mut search);
-                    });
+                |ui| {
+                    wallet_search(ui, &mut search);
                 },
             );
             assert!((icon_x(&output) - icon_x(&typed)).abs() < 0.5);
@@ -529,22 +502,21 @@ mod tests {
         ctx.enable_accesskit();
         let mut search = String::new();
         for expanded in [false, true] {
-            let output = ctx.run(
+            let output = test_ui::panel(
+                &ctx,
                 egui::RawInput {
                     focused: true,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        if expanded {
-                            assert!(wallet_search(ui, &mut search).has_focus());
-                        } else {
-                            theme::search_button(ui);
-                            ui.data_mut(|data| {
-                                data.insert_temp(Id::new("focus-wallet-search"), true);
-                            });
-                        }
-                    });
+                |ui| {
+                    if expanded {
+                        assert!(wallet_search(ui, &mut search).has_focus());
+                    } else {
+                        theme::search_button(ui);
+                        ui.data_mut(|data| {
+                            data.insert_temp(Id::new(FOCUS_SEARCH), true);
+                        });
+                    }
                 },
             );
             let tree = output.platform_output.accesskit_update.unwrap();

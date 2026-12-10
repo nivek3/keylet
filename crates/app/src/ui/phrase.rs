@@ -180,21 +180,6 @@ pub(super) fn recovery_words(
     });
 }
 
-/// Returns clicks for the primary action, Cancel, and the optional copy button.
-pub(super) fn backup_buttons(
-    ui: &mut egui::Ui,
-    copy: Option<theme::Action<'_>>,
-    primary: &str,
-) -> (bool, bool, bool) {
-    use theme::Action;
-    let (lead, trail) = theme::button_bar(
-        ui,
-        copy.as_slice(),
-        &[Action::secondary("Cancel"), Action::primary(primary)],
-    );
-    (trail[1], trail[0], lead.first() == Some(&true))
-}
-
 /// The seed phrase card body: the words once revealed, otherwise numbered
 /// placeholders that reveal the phrase when clicked. `height` keeps the card the
 /// same size across reveal and hide.
@@ -247,24 +232,24 @@ pub(super) enum PhraseAction {
 pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Option<PhraseAction> {
     use theme::Action;
     let clear = copied.then(|| Action::secondary("Clear clipboard"));
-    let trailing: &[Action<'_>] = if shown {
-        &[
-            Action::secondary("Hide"),
-            Action::primary(if copied { "Copied" } else { "Copy" }),
-        ]
-    } else {
-        &[Action::primary("Show")]
+    let primary = match (shown, copied) {
+        (false, _) => "Show",
+        (true, false) => "Copy",
+        (true, true) => "Copied",
     };
-    let (leading, clicks) = theme::button_bar(ui, clear.as_slice(), trailing);
-    if leading.first() == Some(&true) {
+    let clicks = theme::button_bar(ui, clear, shown.then_some("Hide"), Action::primary(primary));
+    if clicks.leading {
         Some(PhraseAction::ClearClipboard)
+    } else if clicks.secondary {
+        Some(PhraseAction::Hide)
+    } else if clicks.default {
+        Some(if shown {
+            PhraseAction::Copy
+        } else {
+            PhraseAction::Show
+        })
     } else {
-        match clicks.as_slice() {
-            [true] => Some(PhraseAction::Show),
-            [true, _] => Some(PhraseAction::Hide),
-            [false, true] => Some(PhraseAction::Copy),
-            _ => None,
-        }
+        None
     }
 }
 

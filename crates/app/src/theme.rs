@@ -1,3 +1,4 @@
+use crate::model::WalletSetup;
 use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     TextStyle, Ui,
@@ -170,28 +171,17 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.selection.stroke = Stroke::new(1.0_f32, INK);
     style.visuals.widgets.noninteractive.fg_stroke.color = INK;
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.widgets.inactive.bg_fill = CONTROL;
-    style.visuals.widgets.inactive.weak_bg_fill = CONTROL;
-    style.visuals.widgets.hovered.bg_fill = CONTROL_HOVER;
-    style.visuals.widgets.hovered.weak_bg_fill = CONTROL_HOVER;
-    style.visuals.widgets.active.bg_fill = SELECTED;
-    style.visuals.widgets.active.weak_bg_fill = SELECTED;
-    style.visuals.widgets.open.bg_fill = SELECTED;
-    style.visuals.widgets.open.weak_bg_fill = SELECTED;
-    style.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.widgets.open.fg_stroke.color = INK;
-    style.visuals.widgets.inactive.fg_stroke.color = INK;
-    style.visuals.widgets.hovered.fg_stroke.color = INK;
-    style.visuals.widgets.active.fg_stroke.color = INK;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, FOCUS);
-    for widget in [
-        &mut style.visuals.widgets.inactive,
-        &mut style.visuals.widgets.hovered,
-        &mut style.visuals.widgets.active,
-        &mut style.visuals.widgets.open,
+    let widgets = &mut style.visuals.widgets;
+    for (widget, fill, border) in [
+        (&mut widgets.inactive, CONTROL, FIELD_BORDER),
+        (&mut widgets.hovered, CONTROL_HOVER, MUTED),
+        (&mut widgets.active, SELECTED, FOCUS),
+        (&mut widgets.open, SELECTED, BORDER),
     ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, border);
+        widget.fg_stroke.color = INK;
         widget.corner_radius = 6.into();
         widget.expansion = 0.0;
     }
@@ -200,21 +190,13 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.menu_margin = Margin::same(6);
     style.spacing.interact_size.y = 26.0;
     style.spacing.icon_width = 16.0;
-    style
-        .text_styles
-        .insert(TextStyle::Heading, medium_font(20.0));
-    style
-        .text_styles
-        .insert(TextStyle::Body, FontId::proportional(13.0));
-    style
-        .text_styles
-        .insert(TextStyle::Button, FontId::proportional(13.0));
-    style
-        .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.0));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(12.0));
+    style.text_styles.extend([
+        (TextStyle::Heading, medium_font(20.0)),
+        (TextStyle::Body, FontId::proportional(13.0)),
+        (TextStyle::Button, FontId::proportional(13.0)),
+        (TextStyle::Small, FontId::proportional(11.0)),
+        (TextStyle::Monospace, FontId::monospace(12.0)),
+    ]);
     ctx.set_style(style);
 }
 
@@ -222,13 +204,12 @@ pub fn medium_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 
-fn button(
-    ui: &mut Ui,
-    label: &str,
-    size: egui::Vec2,
-    fills: [Color32; 3],
-    ink: Color32,
-) -> egui::Response {
+fn button(ui: &mut Ui, label: &str, tone: Tone) -> egui::Response {
+    let (fills, ink) = match tone {
+        Tone::Primary => ([ACCENT, ACCENT_HOVER, ACCENT_PRESSED], ACCENT_INK),
+        Tone::Secondary => ([SECONDARY, SECONDARY_HOVER, SECONDARY_PRESSED], INK),
+        Tone::Danger => ([DANGER, DANGER_HOVER, DANGER_PRESSED], ACCENT_INK),
+    };
     let response = ui
         .scope(|ui| {
             let widgets = &mut ui.visuals_mut().widgets;
@@ -250,7 +231,7 @@ fn button(
                     RichText::new(label).font(medium_font(13.0)).color(ink),
                     egui::Atom::grow(),
                 ))
-                .min_size(size),
+                .min_size(egui::vec2(80.0, 32.0)),
             )
         })
         .inner;
@@ -259,54 +240,22 @@ fn button(
 }
 
 pub fn primary(ui: &mut Ui, label: &str) -> egui::Response {
-    button(
-        ui,
-        label,
-        egui::vec2(80.0, 32.0),
-        [ACCENT, ACCENT_HOVER, ACCENT_PRESSED],
-        ACCENT_INK,
-    )
-}
-
-pub fn secondary(ui: &mut Ui, label: &str) -> egui::Response {
-    button(
-        ui,
-        label,
-        egui::vec2(80.0, 32.0),
-        [SECONDARY, SECONDARY_HOVER, SECONDARY_PRESSED],
-        INK,
-    )
-}
-
-pub fn danger(ui: &mut Ui, label: &str) -> egui::Response {
-    button(
-        ui,
-        label,
-        egui::vec2(80.0, 32.0),
-        [DANGER, DANGER_HOVER, DANGER_PRESSED],
-        ACCENT_INK,
-    )
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum WalletChoice {
-    Create,
-    Import,
+    button(ui, label, Tone::Primary)
 }
 
 /// The icon tile for creating or importing, shared by the choice cards and alerts.
-pub(crate) fn choice_tile(choice: WalletChoice) -> Tile {
+pub(crate) fn choice_tile(choice: WalletSetup) -> Tile {
     match choice {
-        WalletChoice::Create => CREATE_TILE,
-        WalletChoice::Import => TILES[7],
+        WalletSetup::Create => CREATE_TILE,
+        WalletSetup::Import => TILES[7],
     }
 }
 
-pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletChoice) -> egui::Response {
+pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egui::Response {
     let swatch = choice_tile(choice);
     let (title, detail) = match choice {
-        WalletChoice::Create => ("Create wallet", "New seed phrase"),
-        WalletChoice::Import => ("Import wallet", "Existing seed phrase"),
+        WalletSetup::Create => ("Create wallet", "New seed phrase"),
+        WalletSetup::Import => ("Import wallet", "Existing seed phrase"),
     };
     let size = egui::vec2(width, 112.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -337,7 +286,7 @@ pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletChoice) -> eg
     let center = icon.center();
     let point = |x, y| center + egui::vec2(x, y);
     let stroke = Stroke::new(2.0_f32, ACCENT_INK);
-    if matches!(choice, WalletChoice::Create) {
+    if matches!(choice, WalletSetup::Create) {
         painter.line_segment([point(-7.0, 0.0), point(7.0, 0.0)], stroke);
         painter.line_segment([point(0.0, -7.0), point(0.0, 7.0)], stroke);
     } else {
@@ -427,13 +376,9 @@ pub fn button_bar(
     trailing: &[Action<'_>],
 ) -> (Vec<bool>, Vec<bool>) {
     let draw = |ui: &mut Ui, action: &Action<'_>| {
-        ui.add_enabled_ui(action.enabled, |ui| match action.tone {
-            Tone::Primary => primary(ui, action.label),
-            Tone::Secondary => secondary(ui, action.label),
-            Tone::Danger => danger(ui, action.label),
-        })
-        .inner
-        .clicked()
+        ui.add_enabled_ui(action.enabled, |ui| button(ui, action.label, action.tone))
+            .inner
+            .clicked()
     };
     ui.horizontal(|ui| {
         let lead = leading.iter().map(|action| draw(ui, action)).collect();
@@ -1090,36 +1035,22 @@ pub fn focus_ring(ui: &Ui, rect: egui::Rect, focused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ui;
 
     #[test]
     fn add_wallet_choices_fit_side_by_side_at_narrow_width() {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(292.0, 200.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().inner_margin(16))
-                    .show(ctx, |ui| {
-                        let bounds = ui.max_rect();
-                        let width =
-                            ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
-                        ui.horizontal(|ui| {
-                            for choice in [WalletChoice::Create, WalletChoice::Import] {
-                                let card = wallet_choice(ui, width, choice);
-                                assert!(bounds.contains_rect(card.rect));
-                                assert!((card.rect.width() - width).abs() < 0.5);
-                            }
-                        });
-                    });
-            },
-        );
+        let ctx = test_ui::context();
+        test_ui::padded_panel(&ctx, test_ui::screen(292.0, 200.0), 16, |ui| {
+            let bounds = ui.max_rect();
+            let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
+            ui.horizontal(|ui| {
+                for choice in [WalletSetup::Create, WalletSetup::Import] {
+                    let card = wallet_choice(ui, width, choice);
+                    assert!(bounds.contains_rect(card.rect));
+                    assert!((card.rect.width() - width).abs() < 0.5);
+                }
+            });
+        });
     }
 
     #[test]
@@ -1183,60 +1114,35 @@ mod tests {
     #[test]
     fn page_heading_wraps_long_names_without_overflow() {
         for width in [280.0, 452.0] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 32.0, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().inner_margin(16))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            for name in [
-                                "demo",
-                                "long-wallet-name-with-no-spaces-".repeat(4).as_str(),
-                                "我的钱包",
-                            ] {
-                                let heading = page_header(ui, name, None);
-                                assert!(bounds.contains_rect(heading.rect));
-                                if name.len() > 64 {
-                                    assert!(heading.rect.height() > 30.0);
-                                }
-                            }
-                        });
-                },
-            );
+            let ctx = test_ui::context();
+            test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 400.0), 16, |ui| {
+                let bounds = ui.max_rect();
+                for name in [
+                    "demo",
+                    "long-wallet-name-with-no-spaces-".repeat(4).as_str(),
+                    "我的钱包",
+                ] {
+                    let heading = page_header(ui, name, None);
+                    assert!(bounds.contains_rect(heading.rect));
+                    if name.len() > 64 {
+                        assert!(heading.rect.height() > 30.0);
+                    }
+                }
+            });
         }
     }
 
     #[test]
     fn wallet_rows_fit_sidebar_and_narrow_window() {
         for width in [124.0, 164.0, 192.0, 236.0, 364.0] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width + 32.0, 200.0),
-                )),
-                ..Default::default()
-            };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().inner_margin(16))
-                    .show(ctx, |ui| {
-                        let bounds = ui.max_rect();
-                        let row = wallet_row(ui, &"long-wallet-".repeat(5), "0xf39F…2266", true);
-                        assert!(bounds.contains_rect(row.rect));
-                        assert!(row.rect.width() <= width + 1.0);
-                        assert!((row.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
-                    });
+            let ctx = test_ui::context();
+            let raw = test_ui::screen(width + 32.0, 200.0);
+            test_ui::padded_panel(&ctx, raw, 16, |ui| {
+                let bounds = ui.max_rect();
+                let row = wallet_row(ui, &"long-wallet-".repeat(5), "0xf39F…2266", true);
+                assert!(bounds.contains_rect(row.rect));
+                assert!(row.rect.width() <= width + 1.0);
+                assert!((row.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
             });
         }
     }
@@ -1244,8 +1150,7 @@ mod tests {
     #[test]
     fn wallet_row_can_be_activated_with_the_keyboard() {
         {
-            let ctx = egui::Context::default();
-            configure(&ctx);
+            let ctx = test_ui::context();
             for activate in [false, true] {
                 let mut input = egui::RawInput::default();
                 if activate {
@@ -1257,16 +1162,14 @@ mod tests {
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let row = wallet_row(ui, "Public fixture", "Not synced", false);
-                        if activate {
-                            assert!(row.has_focus());
-                            assert!(row.clicked());
-                        } else {
-                            row.request_focus();
-                        }
-                    });
+                test_ui::panel(&ctx, input, |ui| {
+                    let row = wallet_row(ui, "Public fixture", "Not synced", false);
+                    if activate {
+                        assert!(row.has_focus());
+                        assert!(row.clicked());
+                    } else {
+                        row.request_focus();
+                    }
                 });
             }
         }
@@ -1289,90 +1192,64 @@ mod tests {
     #[test]
     fn grouped_rows_wrap_addresses_inside_the_card() {
         for width in [280.0, 404.0, 520.0] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width + 32.0, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().inner_margin(16))
-                        .show(ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            let card = group(ui, |ui| {
-                                let eth = field_row(
-                                    ui,
-                                    "Ethereum",
-                                    RowValue::Mono("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
-                                    Some("Copy"),
-                                );
-                                group_separator(ui);
-                                let phrase = field_row(
-                                    ui,
-                                    "Seed phrase",
-                                    RowValue::Text("••••••••••••"),
-                                    Some("Show"),
-                                );
-                                group_separator(ui);
-                                let delete = destructive_row(ui, "Delete wallet…");
-                                [eth.rect, phrase.rect, delete.rect]
-                            });
-                            assert!(bounds.contains_rect(card.response.rect));
-                            for row in card.inner {
-                                assert!(card.response.rect.contains_rect(row));
-                            }
-                            if width >= 520.0 {
-                                assert!(card.inner[0].height() < 44.0);
-                            }
-                        });
-                },
-            );
+            let ctx = test_ui::context();
+            test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 400.0), 16, |ui| {
+                let bounds = ui.max_rect();
+                let card = group(ui, |ui| {
+                    let eth = field_row(
+                        ui,
+                        "Ethereum",
+                        RowValue::Mono("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+                        Some("Copy"),
+                    );
+                    group_separator(ui);
+                    let phrase = field_row(
+                        ui,
+                        "Seed phrase",
+                        RowValue::Text("••••••••••••"),
+                        Some("Show"),
+                    );
+                    group_separator(ui);
+                    let delete = destructive_row(ui, "Delete wallet…");
+                    [eth.rect, phrase.rect, delete.rect]
+                });
+                assert!(bounds.contains_rect(card.response.rect));
+                for row in card.inner {
+                    assert!(card.response.rect.contains_rect(row));
+                }
+                if width >= 520.0 {
+                    assert!(card.inner[0].height() < 44.0);
+                }
+            });
         }
     }
 
     #[test]
     fn field_rows_without_an_action_are_not_buttons() {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let plain = field_row(ui, "Ethereum", RowValue::Muted("Not synced"), None);
-                assert!(!plain.sense.senses_click());
-                assert!(!plain.sense.is_focusable());
-                let action = field_row(ui, "Seed phrase", RowValue::Text("••••"), Some("Show"));
-                assert!(action.sense.senses_click());
-            });
+        let ctx = test_ui::context();
+        test_ui::panel(&ctx, egui::RawInput::default(), |ui| {
+            let plain = field_row(ui, "Ethereum", RowValue::Muted("Not synced"), None);
+            assert!(!plain.sense.senses_click());
+            assert!(!plain.sense.is_focusable());
+            let action = field_row(ui, "Seed phrase", RowValue::Text("••••"), Some("Show"));
+            assert!(action.sense.senses_click());
         });
     }
 
     #[test]
     fn system_font_and_form_render_without_overflow() {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(440.0, 560.0),
-            )),
-            ..Default::default()
-        };
+        let ctx = test_ui::context();
+        let raw = test_ui::screen(440.0, 560.0);
         let mut text = "public form fixture".to_owned();
-        let _ = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let bounds = ui.max_rect();
-                ui.set_max_width(380.0);
-                ui.heading("Name your new wallet");
-                public_field(ui, "Wallet name", &mut text, 64);
-                let button = primary(ui, "Continue");
-                assert!(bounds.contains_rect(button.rect));
-                assert!(button.rect.width() <= 200.0);
-                assert!(button.rect.height() <= 36.0);
-            });
+        test_ui::panel(&ctx, raw, |ui| {
+            let bounds = ui.max_rect();
+            ui.set_max_width(380.0);
+            ui.heading("Name your new wallet");
+            public_field(ui, "Wallet name", &mut text, 64);
+            let button = primary(ui, "Continue");
+            assert!(bounds.contains_rect(button.rect));
+            assert!(button.rect.width() <= 200.0);
+            assert!(button.rect.height() <= 36.0);
         });
     }
 }

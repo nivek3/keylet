@@ -118,7 +118,7 @@ pub fn account_path(curve: Curve, index: u32) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WalletSummary {
     pub name: String,
@@ -154,11 +154,7 @@ impl WalletSummary {
     pub fn named(name: String) -> Self {
         Self {
             name,
-            ethereum_address: None,
-            solana_address: None,
-            ethereum_accounts: Vec::new(),
-            solana_accounts: Vec::new(),
-            saved_accounts: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -185,19 +181,19 @@ impl WalletSummary {
                 None,
             )
         };
-        let eth = derive(Curve::Secp256k1, ETH_DERIVATION_PATH.into())?;
-        let sol = derive(Curve::Ed25519, SOL_DERIVATION_PATH.into())?;
         let accounts = |curve| {
             (0..CACHED_ACCOUNTS)
                 .map(|index| derive(curve, account_path(curve, index)).map(|pair| pair.address))
                 .collect::<Result<Vec<_>>>()
         };
+        let ethereum_accounts = accounts(Curve::Secp256k1)?;
+        let solana_accounts = accounts(Curve::Ed25519)?;
         let mut summary = Self {
             name: name.into(),
-            ethereum_address: Some(eth.identifier),
-            solana_address: Some(sol.address),
-            ethereum_accounts: accounts(Curve::Secp256k1)?,
-            solana_accounts: accounts(Curve::Ed25519)?,
+            ethereum_address: ethereum_accounts.first().cloned(),
+            solana_address: solana_accounts.first().cloned(),
+            ethereum_accounts,
+            solana_accounts,
             saved_accounts: Vec::new(),
         };
         for saved in remembered {

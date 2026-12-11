@@ -28,14 +28,7 @@ impl Default for AccountView {
             full_path: false,
             index: "0".into(),
             path: ETH_DERIVATION_PATH.into(),
-            cached: WalletSummary {
-                name: String::new(),
-                ethereum_address: None,
-                solana_address: None,
-                ethereum_accounts: Vec::new(),
-                solana_accounts: Vec::new(),
-                saved_accounts: Vec::new(),
-            },
+            cached: WalletSummary::default(),
             copied: None,
             message: String::new(),
         }
@@ -273,31 +266,20 @@ impl WalletApp {
 mod tests {
     use super::*;
     use crate::model::{StoredWallet, derive};
+    use crate::test_ui;
 
     #[test]
     fn editing_account_index_keeps_the_address_row_in_place() {
-        let ctx = egui::Context::default();
-        theme::configure(&ctx);
+        let ctx = test_ui::context();
         let mut view = AccountView::default();
         view.select_wallet("public-test");
         let mut positions = Vec::new();
         for index in ["0", "", "2147483648", "2147483647", "2"] {
             view.index = index.into();
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(420.0, 300.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        view.inputs(ui);
-                        assert!(view.address_row(ui, false).is_none());
-                    });
-                },
-            );
+            let output = test_ui::panel(&ctx, test_ui::screen(420.0, 300.0), |ui| {
+                view.inputs(ui);
+                assert!(view.address_row(ui, false).is_none());
+            });
             let row_y = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == "Address" => Some(text.pos.y),
                 _ => None,
@@ -313,30 +295,18 @@ mod tests {
     #[test]
     fn form_captions_share_one_column_at_every_width() {
         for width in [400.0, 560.0] {
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
+            let ctx = test_ui::context();
             let mut view = AccountView::default();
             view.select_wallet("public-test");
             let mut bounds = egui::Rect::NOTHING;
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        bounds = ui.max_rect();
-                        let card = theme::group(ui, |ui| {
-                            view.inputs(ui);
-                            assert!(view.address_row(ui, false).is_none());
-                        });
-                        assert!(bounds.contains_rect(card.response.rect), "{width}");
-                    });
-                },
-            );
+            let output = test_ui::panel(&ctx, test_ui::screen(width, 400.0), |ui| {
+                bounds = ui.max_rect();
+                let card = theme::group(ui, |ui| {
+                    view.inputs(ui);
+                    assert!(view.address_row(ui, false).is_none());
+                });
+                assert!(bounds.contains_rect(card.response.rect), "{width}");
+            });
             let left = |label: &str| {
                 output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.x),
@@ -356,8 +326,7 @@ mod tests {
 
     #[test]
     fn address_row_keeps_its_height_once_derived() {
-        let ctx = egui::Context::default();
-        theme::configure(&ctx);
+        let ctx = test_ui::context();
         let mut view = AccountView::default();
         view.select_wallet("public-test");
         let mut heights = Vec::new();
@@ -368,24 +337,13 @@ mod tests {
         ] {
             view.cached.ethereum_address = address.map(Into::into);
             view.copied = address.filter(|_| copied).map(Into::into);
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(600.0, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let card = theme::group(ui, |ui| {
-                            view.inputs(ui);
-                            assert!(view.address_row(ui, copied).is_none());
-                        });
-                        heights.push(card.response.rect.height());
-                    });
-                },
-            );
+            test_ui::panel(&ctx, test_ui::screen(600.0, 400.0), |ui| {
+                let card = theme::group(ui, |ui| {
+                    view.inputs(ui);
+                    assert!(view.address_row(ui, copied).is_none());
+                });
+                heights.push(card.response.rect.height());
+            });
         }
         assert!(
             heights.iter().all(|h| (h - heights[0]).abs() < 1.0),

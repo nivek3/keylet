@@ -10,7 +10,7 @@ use crate::{
         Curve, ETH_DERIVATION_PATH, PendingWallet, Result, SOL_DERIVATION_PATH, StoredWallet,
         WalletError, WalletSetup, WalletSummary, check_passphrase, derive, normalize,
     },
-    theme::{self, WalletChoice},
+    theme,
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use zeroize::Zeroize;
@@ -91,11 +91,12 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
             theme::alert(
                 ui,
                 |ui| {
-                    let (choice, glyph) = match setup {
-                        WalletSetup::Create => (theme::WalletChoice::Create, "+"),
-                        WalletSetup::Import => (theme::WalletChoice::Import, "↓"),
+                    let glyph = if setup == WalletSetup::Create {
+                        "+"
+                    } else {
+                        "↓"
                     };
-                    theme::alert_icon(ui, theme::choice_tile(choice), glyph, None);
+                    theme::alert_icon(ui, theme::choice_tile(setup), glyph, None);
                 },
                 match setup {
                     WalletSetup::Create => "Discard wallet setup?",
@@ -156,6 +157,7 @@ impl WalletApp {
             self.mnemonic.zeroize();
             self.passphrase.zeroize();
             self.repeated_passphrase.zeroize();
+            self.message.clear();
             self.stage = Stage::Reveal;
             Ok(())
         } else {
@@ -204,18 +206,14 @@ impl WalletApp {
         let mut choice = None;
         let card_width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
         ui.horizontal(|ui| {
-            if theme::wallet_choice(ui, card_width, WalletChoice::Create).clicked() {
-                choice = Some(WalletChoice::Create);
-            }
-            if theme::wallet_choice(ui, card_width, WalletChoice::Import).clicked() {
-                choice = Some(WalletChoice::Import);
+            for setup in [WalletSetup::Create, WalletSetup::Import] {
+                if theme::wallet_choice(ui, card_width, setup).clicked() {
+                    choice = Some(setup);
+                }
             }
         });
-        if let Some(choice) = choice {
-            self.setup = match choice {
-                WalletChoice::Create => WalletSetup::Create,
-                WalletChoice::Import => WalletSetup::Import,
-            };
+        if let Some(setup) = choice {
+            self.setup = setup;
             self.no_passphrase = false;
             self.name.clear();
             self.expected.clear();
@@ -340,7 +338,7 @@ impl WalletApp {
             },
         );
         ui.add_space(16.0);
-        let (reveal, cancel) = backup_buttons(ui, None, "Show");
+        let (reveal, cancel, _) = backup_buttons(ui, None, "Show");
         if reveal || card.inner.clicked() {
             self.message.clear();
             self.stage = Stage::Backup;
@@ -375,12 +373,8 @@ impl WalletApp {
         } else {
             "Copy"
         };
-        let (next, cancel, copy) = {
-            let mut copy = false;
-            let (next, cancel) =
-                backup_buttons(ui, Some((copy_label, focused, &mut copy)), "Continue");
-            (next, cancel, copy)
-        };
+        let copy_action = theme::Action::secondary(copy_label).enabled(focused);
+        let (next, cancel, copy) = backup_buttons(ui, Some(copy_action), "Continue");
         if copy
             && focused
             && let Some(pending) = &self.pending

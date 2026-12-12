@@ -133,9 +133,13 @@ impl AccountView {
             .as_ref()
             .and_then(|request| self.cached.cached_account(request.curve, &request.path));
         // Full while this exact address is on the clipboard, abbreviated otherwise.
-        let copied = copied && self.copied.as_deref() == known;
         let row = match known {
-            Some(address) => theme::address_row(ui, "Address", address, copied),
+            Some(address) => theme::address_row(
+                ui,
+                "Address",
+                address,
+                copied && self.copied.as_deref() == Some(address),
+            ),
             None => {
                 ui.add_enabled_ui(focused, |ui| {
                     theme::field_row(
@@ -294,6 +298,48 @@ mod tests {
         )));
         assert!(action.is_none());
         assert!(view.message.contains("valid derivation path"));
+    }
+
+    #[test]
+    fn editing_index_switching_network_or_toggling_path_clears_copy_error() {
+        let ctx = test_ui::context();
+        let mut view = account_view();
+        view.index = "x".into();
+        let screen = || test_ui::screen(560.0, 300.0);
+        let draw = |view: &mut AccountView, input| {
+            test_ui::panel(&ctx, input, |ui| {
+                assert!(view.show(ui, false).is_none());
+            })
+        };
+        let initial = draw(&mut view, screen());
+        let copy = test_ui::text_rect(&initial, "Copy").center();
+        let field = test_ui::text_rect(&initial, "x").right_center();
+        let solana = test_ui::text_rect(&initial, "Solana").center();
+        // The checkbox shares the input column with the index field.
+        let checkbox = egui::pos2(
+            field.x,
+            test_ui::text_rect(&initial, "Custom path").center().y,
+        );
+        for target in [field, solana, checkbox] {
+            let mut submit = screen();
+            test_ui::click(&mut submit, copy);
+            draw(&mut view, submit);
+            assert!(view.message.contains("whole-number index"));
+
+            let mut input = screen();
+            test_ui::click(&mut input, target);
+            draw(&mut view, input);
+            if target == field {
+                assert!(!view.message.is_empty());
+                let mut edit = screen();
+                test_ui::press(&mut edit, egui::Key::Backspace);
+                draw(&mut view, edit);
+                assert!(view.index.is_empty());
+            }
+            assert!(view.message.is_empty());
+        }
+        assert_eq!(view.curve, Curve::Ed25519);
+        assert!(view.full_path);
     }
 
     #[test]

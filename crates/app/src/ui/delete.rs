@@ -65,8 +65,7 @@ impl WalletApp {
             } else {
                 self.return_to_wallets();
             }
-        }
-        if clicks.default && focused {
+        } else if clicks.default && focused {
             self.finish_delete(ctx);
         }
     }

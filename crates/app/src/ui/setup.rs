@@ -299,18 +299,17 @@ impl WalletApp {
             WalletSetup::Import => "Import",
         };
         let clicks = theme::button_bar(ui, None, Some("Cancel"), Action::primary(primary));
-        if clicks.default
-            && focused
-            && let Err(error) = self.prepare()
-        {
-            self.message = error.user_message().into();
-        }
         if clicks.secondary {
             if self.session == Session::Import {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             self.show_wallets();
+        } else if clicks.default
+            && focused
+            && let Err(error) = self.prepare()
+        {
+            self.message = error.user_message().into();
         }
     }
 
@@ -403,7 +402,9 @@ impl WalletApp {
         ui.add_space(16.0);
         let clicks = theme::backup_buttons(ui, Some(Action::secondary("Skip & save")), "Save");
         let skip = clicks.leading;
-        if (clicks.default || skip) && focused {
+        if clicks.secondary {
+            self.show_wallets();
+        } else if (clicks.default || skip) && focused {
             let confirmation = if skip {
                 self.pending
                     .as_mut()
@@ -425,9 +426,6 @@ impl WalletApp {
                 Err(error) => self.message = error.user_message().into(),
                 Ok(()) => {}
             }
-        }
-        if clicks.secondary {
-            self.show_wallets();
         }
     }
 

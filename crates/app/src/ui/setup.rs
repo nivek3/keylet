@@ -165,6 +165,7 @@ impl WalletApp {
             self.mnemonic.zeroize();
             self.passphrase.zeroize();
             self.repeated_passphrase.zeroize();
+            self.message.clear();
             self.stage = Stage::Reveal;
             Ok(())
         } else {

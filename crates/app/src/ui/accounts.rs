@@ -55,6 +55,7 @@ impl AccountView {
         }
     }
 
+    #[cfg(test)]
     fn known_address(&self) -> Option<&str> {
         let request = self.request().ok()?;
         self.cached.cached_account(request.curve, &request.path)
@@ -82,8 +83,8 @@ impl AccountView {
         Ok(request)
     }
 
-    /// Draws the network, path mode and index/path rows.
-    fn inputs(&mut self, ui: &mut egui::Ui) {
+    /// Resolve the request after editing so the preview and copy action agree.
+    fn inputs(&mut self, ui: &mut egui::Ui) -> Option<KeyRequest> {
         let network = theme::form_row(ui, "Network", |ui| {
             curve_selector(ui, &mut self.curve, &mut self.path)
         });
@@ -93,39 +94,44 @@ impl AccountView {
                 .on_hover_text("Enter a full derivation path instead of an account index")
         });
         theme::group_separator(ui);
-        let full_path = self.full_path;
-        let resolved = self.request().ok().map(|request| request.path);
-        let (label, value, limit, width) = if full_path {
-            (path_label(self.curve), &mut self.path, 128, f32::INFINITY)
+        let label = if self.full_path {
+            path_label(self.curve)
         } else {
-            ("Account index", &mut self.index, 10, 96.0)
+            "Account index"
         };
-        let field = theme::form_row(ui, label, |ui| {
-            let field = theme::text_field(ui, value, limit, width);
-            if !full_path {
+        let request = theme::form_row(ui, label, |ui| {
+            let field = if self.full_path {
+                theme::text_field(ui, &mut self.path, 128, f32::INFINITY)
+            } else {
+                theme::text_field(ui, &mut self.index, 10, 96.0)
+            };
+            if network.changed() || mode.changed() || field.changed() {
+                self.message.clear();
+            }
+            let request = self.request().ok();
+            if !self.full_path {
                 ui.add_space(4.0);
                 // Shown even before editing so the index's meaning is clear; reserves
                 // its line when invalid so the action below never moves.
-                let text = resolved.as_deref().unwrap_or("");
+                let text = request.as_ref().map_or("", |request| request.path.as_str());
                 ui.add(
                     egui::Label::new(egui::RichText::new(text).monospace().color(theme::MUTED))
                         .truncate(),
                 );
             }
-            field
+            request
         });
-        if network.changed() || mode.changed() || field.changed() {
-            self.message.clear();
-        }
         theme::group_separator(ui);
+        request
     }
 
-    /// The derived address row. Before authentication it offers to copy; a click
-    /// authenticates, derives and copies in one step. Afterwards it shows the
-    /// abbreviated address, or the full one while the copy is on the clipboard.
-    fn address_row(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<KeyRequest> {
+    /// Draw the account form and return the displayed request when Copy is clicked.
+    fn show(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<KeyRequest> {
+        let request = self.inputs(ui);
         let focused = ui.ctx().input(|input| input.focused);
-        let known = self.known_address();
+        let known = request
+            .as_ref()
+            .and_then(|request| self.cached.cached_account(request.curve, &request.path));
         // Full while this exact address is on the clipboard, abbreviated otherwise.
         let copied = copied && self.copied.as_deref() == known;
         let row = match known {
@@ -147,17 +153,15 @@ impl AccountView {
             return None;
         }
         self.message.clear();
-        if let Ok(request) = self.request() {
-            Some(request)
-        } else {
+        if request.is_none() {
             self.message = if self.full_path {
                 "Enter a valid derivation path. End each hardened index with ' or h. Solana requires all indices to be hardened."
             } else {
                 "Enter a whole-number index from 0 to 2147483647."
             }
             .into();
-            None
         }
+        request
     }
 }
 
@@ -211,11 +215,7 @@ impl WalletApp {
 
     pub(super) fn derived_account(&mut self, ui: &mut egui::Ui) {
         let copied = self.copied == Some("Address") && self.clipboard.has_copy();
-        let action = theme::group(ui, |ui| {
-            self.account_view.inputs(ui);
-            self.account_view.address_row(ui, copied)
-        })
-        .inner;
+        let action = theme::group(ui, |ui| self.account_view.show(ui, copied)).inner;
         if let Some(request) = action {
             self.account_view.message = self.copy_wallet_address(&request, "Address");
         }
@@ -237,6 +237,65 @@ mod tests {
         view
     }
 
+    fn edit_and_copy(
+        view: &mut AccountView,
+        field_text: &str,
+        typed: &str,
+    ) -> (egui::FullOutput, Option<KeyRequest>) {
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(560.0, 300.0);
+        let mut draw = |input| {
+            let mut action = None;
+            let output = test_ui::panel(&ctx, input, |ui| {
+                action = view.show(ui, false);
+            });
+            (output, action)
+        };
+
+        let (initial, _) = draw(screen());
+        let mut focus = screen();
+        test_ui::click(
+            &mut focus,
+            test_ui::text_rect(&initial, field_text).right_center(),
+        );
+        draw(focus);
+        let mut edit = screen();
+        edit.events.push(egui::Event::Text(typed.into()));
+        let (edited, _) = draw(edit);
+        let mut copy = screen();
+        test_ui::click(&mut copy, test_ui::text_rect(&edited, "Copy").center());
+        let (_, action) = draw(copy);
+        (edited, action)
+    }
+
+    #[test]
+    fn index_edit_updates_preview_address_and_copy_request_together() {
+        let mut view = account_view();
+        view.cached.ethereum_accounts = vec!["first".into(), "second".into()];
+        let (edited, action) = edit_and_copy(&mut view, "0", "1");
+        let path = "m/44'/60'/0'/0/1";
+        test_ui::text_rect(&edited, path);
+        test_ui::text_rect(&edited, "second");
+        assert_eq!(action.expect("copy request").path, path);
+    }
+
+    #[test]
+    fn invalid_custom_path_hides_cached_address_and_blocks_copy() {
+        let mut view = account_view();
+        view.curve = Curve::Ed25519;
+        view.full_path = true;
+        view.path = crate::model::SOL_DERIVATION_PATH.into();
+        view.cached.solana_address = Some("cached".into());
+        assert_eq!(view.known_address(), Some("cached"));
+
+        let (edited, action) = edit_and_copy(&mut view, crate::model::SOL_DERIVATION_PATH, "x");
+        assert!(!edited.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "cached"
+        )));
+        assert!(action.is_none());
+        assert!(view.message.contains("valid derivation path"));
+    }
+
     #[test]
     fn editing_account_index_keeps_the_address_row_in_place() {
         let ctx = test_ui::context();
@@ -245,8 +304,7 @@ mod tests {
         for index in ["0", "", "2147483648", "2147483647", "2"] {
             view.index = index.into();
             let output = test_ui::panel(&ctx, test_ui::screen(420.0, 300.0), |ui| {
-                view.inputs(ui);
-                assert!(view.address_row(ui, false).is_none());
+                assert!(view.show(ui, false).is_none());
             });
             positions.push(test_ui::text_rect(&output, "Address").top());
         }
@@ -265,8 +323,7 @@ mod tests {
             let output = test_ui::panel(&ctx, test_ui::screen(width, 400.0), |ui| {
                 bounds = ui.max_rect();
                 let card = theme::group(ui, |ui| {
-                    view.inputs(ui);
-                    assert!(view.address_row(ui, false).is_none());
+                    assert!(view.show(ui, false).is_none());
                 });
                 assert!(bounds.contains_rect(card.response.rect), "{width}");
             });
@@ -295,8 +352,7 @@ mod tests {
             view.copied = address.filter(|_| copied).map(Into::into);
             test_ui::panel(&ctx, test_ui::screen(600.0, 400.0), |ui| {
                 let card = theme::group(ui, |ui| {
-                    view.inputs(ui);
-                    assert!(view.address_row(ui, copied).is_none());
+                    assert!(view.show(ui, copied).is_none());
                 });
                 heights.push(card.response.rect.height());
             });

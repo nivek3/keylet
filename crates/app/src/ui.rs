@@ -182,10 +182,6 @@ impl WalletApp {
         Ok(())
     }
 
-    fn back(&mut self) {
-        self.show_wallets();
-    }
-
     fn navigate_back(&mut self) {
         let Some(previous) = self.stage.previous() else {
             self.revealed.clear();
@@ -303,8 +299,7 @@ impl WalletApp {
             Stage::Delete => self.show_delete(ui, ctx, focused),
             Stage::Fatal => {
                 ui.label(&self.message);
-                let (_, quit) = theme::button_bar(ui, &[], &[theme::Action::secondary("Quit")]);
-                if quit[0] {
+                if theme::button_bar(ui, None, None, theme::Action::secondary("Quit")).default {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -343,7 +338,7 @@ impl WalletApp {
                         Stage::Wallets | Stage::ViewPhrase | Stage::Delete
                     ) {
                         let wallet = match self.stage {
-                            Stage::ViewPhrase | Stage::Success => Some(self.name.as_str()),
+                            Stage::Success => Some(self.name.as_str()),
                             Stage::Secrets if self.session == Session::Import => {
                                 Some(self.name.as_str())
                             }
@@ -540,9 +535,7 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
-    use super::phrase::{
-        SEED_CLIPBOARD_NOTICE, backup_buttons, backup_fields, phrase_actions, recovery_words,
-    };
+    use super::phrase::{SEED_CLIPBOARD_NOTICE, backup_fields, phrase_actions, recovery_words};
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
@@ -559,12 +552,8 @@ mod tests {
     #[test]
     fn opening_settings_does_not_inherit_seed_phrase_scroll() {
         let ctx = test_ui::context();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(304.0, 344.0));
         let render_page = |stage, scroll| {
-            let mut input = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
+            let mut input = test_ui::screen(304.0, 344.0);
             if scroll {
                 input.events.extend([
                     Event::PointerMoved(egui::pos2(150.0, 200.0)),
@@ -604,6 +593,7 @@ mod tests {
         for width in [280.0, 420.0] {
             let ctx = test_ui::context();
             let mut curve = Curve::Secp256k1;
+            let mut path = String::from("custom");
             let mut bounds = egui::Rect::NOTHING;
             for target in [None, Some(Curve::Ed25519), Some(Curve::Secp256k1)] {
                 let mut input = test_ui::screen(width + 32.0, 100.0);
@@ -613,22 +603,17 @@ mod tests {
                             + bounds.width() * if target == Curve::Ed25519 { 0.75 } else { 0.25 },
                         bounds.center().y,
                     );
-                    input.events.push(egui::Event::PointerMoved(pos));
-                    for pressed in [true, false] {
-                        input.events.push(egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        });
-                    }
+                    test_ui::click(&mut input, pos);
                 }
                 test_ui::padded_panel(&ctx, input, 16, |ui| {
-                    bounds = curve_selector(ui, &mut curve).rect;
+                    bounds = curve_selector(ui, &mut curve, &mut path).rect;
                     assert!(ui.max_rect().contains_rect(bounds));
                 });
                 if let Some(target) = target {
                     assert_eq!(curve, target);
+                    assert_eq!(path, crate::model::account_path(target, 0));
+                } else {
+                    assert_eq!(path, "custom");
                 }
             }
         }
@@ -692,7 +677,9 @@ mod tests {
                     grid.response.rect
                 );
                 ui.add_space(16.0);
-                let actions = ui.scope(theme::backup_actions);
+                let actions = ui.scope(|ui| {
+                    theme::backup_buttons(ui, Some(theme::Action::secondary("Skip & save")), "Save")
+                });
                 assert!(
                     bounds.contains_rect(actions.response.rect),
                     "width={width}, actions={:?}, bounds={bounds:?}",
@@ -808,14 +795,7 @@ mod tests {
             );
             assert!(keep.right() < discard.left(), "{title}: {keep:?}");
             assert!((keep.center().y - discard.center().y).abs() < 1.0);
-            let title_left = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == title => Some(text.pos.x),
-                    _ => None,
-                })
-                .expect("dialog title should be visible");
+            let title_left = test_ui::text_rect(&output, title).left();
             // The title starts to the right of the 64pt icon.
             assert!(
                 title_left > center - 190.0 + 64.0,
@@ -831,13 +811,7 @@ mod tests {
             for escape in [false, true] {
                 let mut input = egui::RawInput::default();
                 if escape {
-                    input.events.push(egui::Event::Key {
-                        key: egui::Key::Escape,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    });
+                    test_ui::press(&mut input, egui::Key::Escape);
                 }
                 let _ = ctx.run(input, |ctx| {
                     assert_eq!(
@@ -910,29 +884,33 @@ mod tests {
     fn backup_buttons_stay_on_one_row() {
         for width in [392.0, 420.0, 560.0] {
             let ctx = test_ui::context();
-            let output =
-                test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 200.0), 16, |ui| {
+            let render = |input| {
+                let mut clicks = None;
+                let output = test_ui::padded_panel(&ctx, input, 16, |ui| {
                     let bounds = ui.max_rect();
                     let row = ui.scope(|ui| {
-                        backup_buttons(ui, Some(theme::Action::secondary("Copy")), "Continue")
+                        theme::backup_buttons(
+                            ui,
+                            Some(theme::Action::secondary("Copy")),
+                            "Continue",
+                        )
                     });
                     assert!(bounds.contains_rect(row.response.rect), "{width}");
+                    clicks = Some(row.inner);
                 });
-            let center_y = |label: &str| {
-                output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => {
-                            Some(text.pos.y + text.galley.size().y / 2.0)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("{label} missing at {width}"))
+                (output, clicks.expect("button row drawn"))
             };
-            let row = center_y("Cancel");
-            for label in ["Copy", "Continue"] {
-                assert!((center_y(label) - row).abs() < 1.0, "{label} at {width}");
+            let (output, _) = render(test_ui::screen(width + 32.0, 200.0));
+            let cancel = test_ui::text_rect(&output, "Cancel").center();
+            for label in ["Copy", "Cancel", "Continue"] {
+                let center = test_ui::text_rect(&output, label).center();
+                assert!((center.y - cancel.y).abs() < 1.0, "{label} at {width}");
+                let mut input = test_ui::screen(width + 32.0, 200.0);
+                test_ui::click(&mut input, center);
+                let (_, clicks) = render(input);
+                assert_eq!(clicks.leading, label == "Copy");
+                assert_eq!(clicks.secondary, label == "Cancel");
+                assert_eq!(clicks.default, label == "Continue");
             }
         }
     }

@@ -33,3 +33,38 @@ pub(crate) fn padded_panel(
         CentralPanel::default().frame(frame).show(ctx, &mut draw);
     })
 }
+
+pub(crate) fn click(input: &mut RawInput, pos: egui::Pos2) {
+    input.events.push(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+}
+
+pub(crate) fn press(input: &mut RawInput, key: egui::Key) {
+    input.events.push(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+}
+
+pub(crate) fn text_rect(output: &FullOutput, label: &str) -> egui::Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label {label}"))
+}

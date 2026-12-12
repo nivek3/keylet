@@ -35,22 +35,22 @@ pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
 impl WalletApp {
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui) {
         theme::group(ui, |ui| {
-            theme::form_row(ui, "Reuse Node auth", |ui| {
-                theme::text_field(ui, &mut self.authentication_minutes, 20, 64.0);
-                ui.label(egui::RichText::new("minutes").color(theme::MUTED));
-            });
-            theme::form_row(ui, "Reuse signer auth", |ui| {
-                theme::text_field(ui, &mut self.signer_authentication_minutes, 20, 64.0);
-                ui.label(egui::RichText::new("minutes").color(theme::MUTED));
-            });
+            for (label, minutes) in [
+                ("Reuse Node auth", &mut self.authentication_minutes),
+                ("Reuse signer auth", &mut self.signer_authentication_minutes),
+            ] {
+                theme::form_row(ui, label, |ui| {
+                    theme::text_field(ui, minutes, 20, 64.0);
+                    ui.label(egui::RichText::new("minutes").color(theme::MUTED));
+                });
+            }
         });
         theme::footnote(
             ui,
             "How long a Node.js process or signer session may reuse your authentication. A signer session signs any payload during this time. 0 asks every time.",
         );
         ui.add_space(14.0);
-        let (_, save) = theme::button_bar(ui, &[], &[theme::Action::primary("Save")]);
-        if save[0] {
+        if theme::button_bar(ui, None, None, theme::Action::primary("Save")).default {
             match (
                 authentication_seconds(&self.authentication_minutes),
                 authentication_seconds(&self.signer_authentication_minutes),
@@ -62,7 +62,7 @@ impl WalletApp {
                         .then(|| self.vault.set_signer_authentication_ttl(signer));
                     if signer_result == Some(Ok(())) {
                         self.message.clear();
-                        self.back();
+                        self.show_wallets();
                     } else {
                         let node = reload_setting(
                             &mut self.authentication_minutes,

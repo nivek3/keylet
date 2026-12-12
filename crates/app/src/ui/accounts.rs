@@ -330,13 +330,13 @@ mod tests {
             test_ui::click(&mut input, target);
             draw(&mut view, input);
             if target == field {
-                assert!(!view.message.is_empty());
+                assert_ne!(view.message, "");
                 let mut edit = screen();
                 test_ui::press(&mut edit, egui::Key::Backspace);
                 draw(&mut view, edit);
-                assert!(view.index.is_empty());
+                assert_eq!(view.index, "");
             }
-            assert!(view.message.is_empty());
+            assert_eq!(view.message, "");
         }
         assert_eq!(view.curve, Curve::Ed25519);
         assert!(view.full_path);

@@ -1,7 +1,8 @@
 use crate::{
+    catalog::SignerCatalog,
     emit,
     macos::{self, AuthContext, AuthenticationSession, Vault},
-    model::{self, Curve, Result, SignerKey, WalletError},
+    model::{self, Curve, Result, SignerKey, SignerOrigin, SignerSummary, WalletError},
 };
 use sha3::{Digest, Sha3_256};
 use solana_ed25519::ed_sigs::SigningKey;
@@ -192,7 +193,9 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
                 curve,
                 secret: macos::random_secret::<32>()?,
             };
-            vault.insert_signer(name, &key)?;
+            let summary = SignerSummary::from_key(name, &key, Some(SignerOrigin::Random))?;
+            vault.insert_signer(name, &key, Some(summary.fingerprint()?))?;
+            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.upsert(summary));
             emit(&public_info(name, &key)?)
         }
         "derive" => {
@@ -215,7 +218,16 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
                 false,
             );
             let key = model::derive_signer(&vault.read(wallet, &context)?, curve, path)?;
-            vault.insert_signer(name, &key)?;
+            let summary = SignerSummary::from_key(
+                name,
+                &key,
+                Some(SignerOrigin::Derived {
+                    wallet: wallet.into(),
+                    path: path.into(),
+                }),
+            )?;
+            vault.insert_signer(name, &key, Some(summary.fingerprint()?))?;
+            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.upsert(summary));
             let mut response = public_info(name, &key)?;
             response["wallet"] = wallet.into();
             response["path"] = path.into();
@@ -248,6 +260,7 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
             parse_options(args, &[])?;
             macos::initialize_accessory()?;
             vault.delete_signer(name)?;
+            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.remove(name));
             emit(&serde_json::json!({"name": name, "deleted": true}))
         }
         _ => Err(WalletError::Input),

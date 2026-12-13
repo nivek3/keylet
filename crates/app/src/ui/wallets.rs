@@ -1,4 +1,9 @@
-use super::{MIN_RECOVERY_CARD_HEIGHT, Stage, WalletApp, phrase_card};
+use super::{
+    MIN_RECOVERY_CARD_HEIGHT, PendingNavigation, Stage, WalletApp,
+    accounts::WalletSnippetLang,
+    phrase_card,
+    signers::{SignerSnippetLang, signer_subtitle},
+};
 use crate::{
     model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
     theme::{self, RowValue},
@@ -9,6 +14,8 @@ use std::time::Instant;
 const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
+    let p = theme::palette(ui);
+    let search_id = Id::new("wallet-search");
     let background = ui.interact(
         egui::Rect::from_min_size(
             ui.available_rect_before_wrap().min,
@@ -17,10 +24,9 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
         Id::new("wallet-search-background"),
         egui::Sense::CLICK,
     );
-    let field = theme::input_frame()
-        .fill(theme::SEARCH)
-        // The magnifier identifies the field, so it can use the quieter card hairline.
-        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+    let field = theme::input_frame_ui(ui)
+        .fill(p.soft)
+        .stroke(egui::Stroke::NONE)
         .corner_radius(7)
         .inner_margin(Margin {
             left: 9,
@@ -31,15 +37,46 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.horizontal(|ui| {
                 theme::search_icon(ui);
-                ui.add(
-                    egui::TextEdit::singleline(search)
-                        .id(Id::new("wallet-search"))
-                        .hint_text("Search")
-                        .char_limit(128)
-                        .frame(false)
-                        .margin(Margin::ZERO)
-                        .desired_width(f32::INFINITY),
-                )
+                let mut cleared = false;
+                let edit = if search.is_empty() {
+                    ui.add(
+                        egui::TextEdit::singleline(search)
+                            .id(search_id)
+                            .hint_text("Search")
+                            .char_limit(128)
+                            .frame(false)
+                            .margin(Margin::ZERO)
+                            .desired_width(f32::INFINITY),
+                    )
+                } else {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::clear_search_button(ui).clicked() {
+                            cleared = true;
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(search)
+                                .id(search_id)
+                                .hint_text("Search")
+                                .char_limit(128)
+                                .frame(false)
+                                .margin(Margin::ZERO)
+                                .desired_width(f32::INFINITY),
+                        )
+                    })
+                    .inner
+                };
+                // egui surrenders widget focus on Escape during begin_pass, so lost_focus()
+                // paired with Key::Escape catches Esc pressed while the search box was focused.
+                if cleared
+                    || (!search.is_empty()
+                        && (edit.has_focus() || edit.lost_focus())
+                        && ui
+                            .ctx()
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                {
+                    search.clear();
+                }
+                edit
             })
             .inner
         });
@@ -86,7 +123,7 @@ impl WalletApp {
             .filter(|entry| entry.matches(&self.search))
     }
 
-    fn selected_entry(&self) -> Option<&WalletSummary> {
+    pub(super) fn selected_entry(&self) -> Option<&WalletSummary> {
         self.visible_wallets()
             .find(|entry| Some(&entry.name) == self.selected_wallet.as_ref())
             .or_else(|| self.visible_wallets().next())
@@ -94,12 +131,13 @@ impl WalletApp {
 
     fn wallet_rows(&mut self, ui: &mut egui::Ui) {
         let selected = match (&self.selected_wallet, self.stage) {
+            (_, Stage::Signers | Stage::NewSigner | Stage::DeleteSigner) => None,
             (Some(name), stage) if stage != Stage::Wallets => Some(name),
             _ => self.selected_entry().map(|entry| &entry.name),
         };
         let mut clicked = None;
         for entry in self.visible_wallets() {
-            ui.push_id(&entry.name, |ui| {
+            ui.push_id(("wallet", &entry.name), |ui| {
                 let subtitle = entry
                     .ethereum_address
                     .as_deref()
@@ -117,30 +155,59 @@ impl WalletApp {
         }
     }
 
-    fn add_wallet(&mut self) {
+    fn signer_rows(&mut self, ui: &mut egui::Ui) {
+        let selected = match (&self.selected_signer, self.stage) {
+            (Some(name), Stage::Signers | Stage::DeleteSigner) => Some(name.as_str()),
+            _ => None,
+        };
+        let mut clicked = None;
+        for entry in self.visible_signers() {
+            ui.push_id(("signer", &entry.name), |ui| {
+                let subtitle = signer_subtitle(entry);
+                if theme::signer_row(
+                    ui,
+                    &entry.name,
+                    &subtitle,
+                    selected == Some(entry.name.as_str()),
+                )
+                .clicked()
+                {
+                    clicked = Some(entry.name.clone());
+                }
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(name) = clicked {
+            self.select_signer(name);
+        }
+    }
+
+    pub(super) fn add_wallet(&mut self) {
         self.wipe_draft();
         self.message.clear();
         self.stage = Stage::Welcome;
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         ui.add_space((ui.available_height() * 0.22).clamp(24.0, 120.0));
         ui.vertical_centered(|ui| {
             let empty = self.wallets.is_empty();
             ui.label(
-                RichText::new(if empty { "No wallets" } else { "No results" })
+                RichText::new(if empty { "No Wallets" } else { "No Results" })
                     .font(theme::medium_font(20.0)),
             );
             ui.add_space(2.0);
             let detail = if empty {
-                "Create a new wallet or import an existing seed phrase.".to_owned()
+                "Create a new wallet, import an existing seed phrase, or add a local signer."
+                    .to_owned()
             } else {
                 format!("No wallets match \u{201c}{}\u{201d}.", self.search.trim())
             };
-            ui.add(egui::Label::new(RichText::new(detail).color(theme::MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
             if empty {
                 ui.add_space(14.0);
-                if theme::primary(ui, "Add wallet").clicked() {
+                if theme::primary(ui, "Add Wallet").clicked() {
                     self.add_wallet();
                 }
             }
@@ -166,13 +233,13 @@ impl WalletApp {
         theme::group(ui, |ui| {
             for (label, curve, path, address) in [
                 (
-                    "Ethereum",
+                    "Ethereum (0)",
                     Curve::Secp256k1,
                     ETH_DERIVATION_PATH,
                     entry.ethereum_address.as_deref(),
                 ),
                 (
-                    "Solana",
+                    "Solana (0)",
                     Curve::Ed25519,
                     SOL_DERIVATION_PATH,
                     entry.solana_address.as_deref(),
@@ -193,13 +260,16 @@ impl WalletApp {
                 }
                 theme::group_separator(ui);
             }
-            show_phrase = theme::field_row(
+            if theme::field_row(
                 ui,
-                "Seed phrase",
+                "Seed Phrase",
                 RowValue::Text("••••••••••••"),
                 Some("Show"),
             )
-            .clicked();
+            .clicked()
+            {
+                show_phrase = true;
+            }
         });
         theme::footnote(
             ui,
@@ -222,10 +292,9 @@ impl WalletApp {
             self.stage = Stage::ViewPhrase;
             return;
         }
-        theme::section(ui, "Derived accounts");
         self.derived_account(ui);
-        ui.add_space(14.0);
-        let delete = theme::group(ui, |ui| theme::destructive_row(ui, "Delete wallet…")).inner;
+        ui.add_space(16.0);
+        let delete = theme::group(ui, |ui| theme::destructive_row(ui, "Delete Wallet…")).inner;
         if delete.clicked() {
             self.confirm_delete(vec![entry.name.clone()]);
         }
@@ -244,31 +313,46 @@ impl WalletApp {
         !shown && card.clicked()
     }
 
-    fn open_settings(&mut self) {
+    pub(super) fn open_settings(&mut self) {
         self.wipe_draft();
         self.message.clear();
-        let mut minutes = |ttl: crate::model::Result<u64>| {
+        let mut minutes = |ttl: crate::model::Result<u64>, cache: &mut Option<u64>| {
             if let Ok(seconds) = ttl {
+                *cache = Some(seconds);
                 (seconds / 60).to_string()
             } else {
                 self.message = "Unable to read settings. Enter a duration to save.".into();
                 String::new()
             }
         };
-        let node = minutes(self.vault.authentication_ttl());
-        let signer = minutes(self.vault.signer_authentication_ttl());
+        let mut cached_node = self.cached_node_ttl;
+        let mut cached_signer = self.cached_signer_ttl;
+        let node = minutes(self.vault.authentication_ttl(), &mut cached_node);
+        let signer = minutes(self.vault.signer_authentication_ttl(), &mut cached_signer);
+        self.cached_node_ttl = cached_node;
+        self.cached_signer_ttl = cached_signer;
         self.authentication_minutes = node;
         self.signer_authentication_minutes = signer;
         self.stage = Stage::Settings;
     }
 
+    fn copy_snippet(&mut self, label: &'static str, code: &str) {
+        if self.clipboard.copy(code).is_ok() {
+            self.copied = Some(label);
+            self.message.clear();
+        } else {
+            self.message = "Unable to copy the snippet.".into();
+        }
+    }
+
     fn wallet_controls(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         let more = theme::more_button(ui);
         theme::focus_ring(ui, more.rect, more.has_focus());
         egui::Popup::menu(&more).show(|ui| {
-            ui.set_min_width(180.0);
+            ui.set_min_width(185.0);
             if ui.button("Settings…").clicked() {
-                self.open_settings();
+                self.request_navigation(PendingNavigation::OpenSettings);
                 ui.close();
             }
             ui.separator();
@@ -284,9 +368,7 @@ impl WalletApp {
             if ui
                 .add_enabled(
                     !self.wallets.is_empty(),
-                    egui::Button::new(
-                        RichText::new("Delete all wallets…").color(theme::DANGER_INK),
-                    ),
+                    egui::Button::new(RichText::new("Delete All Wallets…").color(p.danger_ink)),
                 )
                 .clicked()
             {
@@ -299,8 +381,84 @@ impl WalletApp {
                 ui.close();
             }
         });
-        if theme::add_button(ui).clicked() {
-            self.add_wallet();
+        let add = theme::add_button(ui);
+        theme::focus_ring(ui, add.rect, add.has_focus());
+        egui::Popup::menu(&add).show(|ui| {
+            ui.set_min_width(185.0);
+            if ui.button("Create or Import Wallet…").clicked() {
+                self.request_navigation(PendingNavigation::AddWallet);
+                ui.close();
+            }
+            if ui.button("New Local Signer…").clicked() {
+                self.request_navigation(PendingNavigation::NewSigner);
+                ui.close();
+            }
+        });
+
+        // Quiet `</>` toolbar menu for developer SDK snippets (keeps detail canvas uncluttered).
+        let can_snippet = (self.stage == Stage::Wallets && self.selected_entry().is_some())
+            || (self.stage == Stage::Signers && self.selected_signer_entry().is_some());
+        if can_snippet {
+            let code = theme::code_button(ui);
+            theme::focus_ring(ui, code.rect, code.has_focus());
+            egui::Popup::menu(&code).show(|ui| {
+                ui.set_min_width(190.0);
+                if self.stage == Stage::Wallets {
+                    let node_snippet = self.account_view.snippet(WalletSnippetLang::Node);
+                    let py_snippet = self.account_view.snippet(WalletSnippetLang::Python);
+                    if ui
+                        .add_enabled(
+                            node_snippet.is_some(),
+                            egui::Button::new("Copy Node.js Snippet"),
+                        )
+                        .clicked()
+                        && let Some(snippet) = node_snippet
+                    {
+                        self.copy_snippet("Node.js snippet", &snippet);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            py_snippet.is_some(),
+                            egui::Button::new("Copy Python Snippet"),
+                        )
+                        .clicked()
+                        && let Some(snippet) = py_snippet
+                    {
+                        self.copy_snippet("Python snippet", &snippet);
+                        ui.close();
+                    }
+                } else if let Some(signer) = self.selected_signer_entry().cloned() {
+                    let ttl = self.cached_signer_ttl.unwrap_or(0);
+                    if ui.button("Copy Node.js Snippet").clicked() {
+                        let snippet = super::signers::SignerView::snippet(
+                            &signer,
+                            SignerSnippetLang::Node,
+                            ttl,
+                        );
+                        self.copy_snippet("Node.js snippet", &snippet);
+                        ui.close();
+                    }
+                    if ui.button("Copy Python Snippet").clicked() {
+                        let snippet = super::signers::SignerView::snippet(
+                            &signer,
+                            SignerSnippetLang::Python,
+                            ttl,
+                        );
+                        self.copy_snippet("Python snippet", &snippet);
+                        ui.close();
+                    }
+                    if ui.button("Copy CLI Session Command").clicked() {
+                        let snippet = super::signers::SignerView::snippet(
+                            &signer,
+                            SignerSnippetLang::Cli,
+                            ttl,
+                        );
+                        self.copy_snippet("CLI command", &snippet);
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 
@@ -334,7 +492,7 @@ impl WalletApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(10.0);
-                if self.stage == Stage::Wallets {
+                if matches!(self.stage, Stage::Wallets | Stage::Signers) {
                     self.wallet_controls(ui);
                 }
             });
@@ -342,38 +500,120 @@ impl WalletApp {
     }
 
     fn wallet_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         toolbar_row(ui, "sidebar-toolbar", |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.sidebar_toggle(ui);
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         if wallet_search(ui, &mut self.search).changed() {
             self.revealed.clear();
             self.clipboard.clear();
         }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Wallets")
-                    .font(theme::medium_font(11.0))
-                    .color(theme::MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(self.wallets.len().to_string())
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-            });
-        });
-        ui.add_space(4.0);
+        ui.add_space(12.0);
         egui::ScrollArea::vertical()
             .id_salt("wallet-list")
             .auto_shrink([false, false])
-            .show(ui, |ui| self.wallet_rows(ui));
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Wallets")
+                            .font(theme::medium_font(11.5))
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(self.wallets.len().to_string())
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                self.wallet_rows(ui);
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Local Signers")
+                            .font(theme::medium_font(11.5))
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(self.signers.len().to_string())
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                if self.signers.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let add = ui.add(
+                            egui::Button::new(
+                                RichText::new("Add Local Signer…")
+                                    .size(12.0)
+                                    .color(p.accent_text),
+                            )
+                            .frame(false),
+                        );
+                        if add
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.request_navigation(PendingNavigation::NewSigner);
+                        }
+                    });
+                } else {
+                    self.signer_rows(ui);
+                }
+            });
+    }
+
+    fn step_selection(&mut self, forward: bool) {
+        enum Item {
+            Wallet(String),
+            Signer(String),
+        }
+        let items: Vec<Item> = self
+            .visible_wallets()
+            .map(|w| Item::Wallet(w.name.clone()))
+            .chain(self.visible_signers().map(|s| Item::Signer(s.name.clone())))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let current = match self.stage {
+            Stage::Wallets => {
+                let target = self.selected_entry().map(|e| e.name.as_str());
+                items.iter().position(
+                    |item| matches!(item, Item::Wallet(name) if Some(name.as_str()) == target),
+                )
+            }
+            Stage::Signers => {
+                let target = self.selected_signer_entry().map(|e| e.name.as_str());
+                items.iter().position(
+                    |item| matches!(item, Item::Signer(name) if Some(name.as_str()) == target),
+                )
+            }
+            _ => None,
+        };
+        let next = match current {
+            Some(idx) if forward => (idx + 1) % items.len(),
+            Some(idx) => (idx + items.len() - 1) % items.len(),
+            None => 0,
+        };
+        match &items[next] {
+            Item::Wallet(name) => self.select_wallet(name.clone()),
+            Item::Signer(name) => self.select_signer(name.clone()),
+        }
     }
 
     pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
@@ -386,13 +626,33 @@ impl WalletApp {
             self.sidebar_visible = true;
             ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
         }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Comma,
+            ))
+        }) && self.stage != Stage::Fatal
+        {
+            self.request_navigation(PendingNavigation::OpenSettings);
+        }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::N,
+            ))
+        }) && self.stage != Stage::Fatal
+        {
+            self.request_navigation(PendingNavigation::AddWallet);
+        }
+
+        let p = theme::palette(ui);
         if self.sidebar_visible {
             egui::SidePanel::left("wallet-sidebar")
                 .show_separator_line(true)
-                .default_width(200.0)
-                .width_range(180.0..=(ui.available_width() - 380.0).clamp(180.0, 300.0))
+                .default_width(214.0)
+                .width_range(186.0..=(ui.available_width() - 380.0).clamp(186.0, 300.0))
                 .resizable(true)
-                .frame(Frame::new().fill(theme::SIDEBAR).inner_margin(Margin {
+                .frame(Frame::new().fill(p.sidebar).inner_margin(Margin {
                     left: 10,
                     right: 10,
                     top: 0,
@@ -406,13 +666,55 @@ impl WalletApp {
                 });
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(theme::CONTENT))
+            .frame(Frame::new().fill(p.canvas))
             .show_inside(ui, |ui| {
                 self.content_toolbar(ui);
-                Frame::new()
-                    .inner_margin(theme::PAGE_MARGIN)
-                    .show(ui, |ui| self.page_content(ui, ctx, focused));
+                let toast_remaining = self.clipboard.remaining(Instant::now());
+                let status_toast = self.status_toast.as_ref().map(|(msg, _)| msg.clone());
+                let has_toast = toast_remaining.is_some() || status_toast.is_some();
+                let toast_reserve = if has_toast { 40.0 } else { 0.0 };
+                let body_height = (ui.available_height() - toast_reserve).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), body_height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        Frame::new()
+                            .inner_margin(theme::PAGE_MARGIN)
+                            .show(ui, |ui| self.page_content(ui, ctx, focused));
+                    },
+                );
+                if let Some(remaining) = toast_remaining {
+                    let label = self.copied.unwrap_or("Copied");
+                    let text = format!("Copied {label} · Clears in {}s", remaining.as_secs());
+                    if theme::floating_toast(ui, &text, Some("Clear")) {
+                        self.clipboard.clear();
+                        self.copied = None;
+                    }
+                } else if let Some(msg) = status_toast {
+                    let _ = theme::floating_toast(ui, &msg, None);
+                }
             });
+        // Handle Esc-to-back and Up/Down list stepping after widgets (e.g. search) have consumed Escape.
+        if !ctx.wants_keyboard_input() && self.pending_navigation.is_none() {
+            if matches!(
+                self.stage,
+                Stage::Settings
+                    | Stage::ViewPhrase
+                    | Stage::Welcome
+                    | Stage::NewSigner
+                    | Stage::Delete
+                    | Stage::DeleteSigner
+            ) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.navigate_back();
+            } else if matches!(self.stage, Stage::Wallets | Stage::Signers) {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    self.step_selection(true);
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    self.step_selection(false);
+                }
+            }
+        }
     }
 }
 
@@ -528,5 +830,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn escape_clears_focused_search_query() {
+        let ctx = test_ui::context();
+        let mut search = String::from("abc");
+        let mut field_rect = egui::Rect::NOTHING;
+        test_ui::panel(&ctx, test_ui::screen(240.0, 120.0), |ui| {
+            field_rect = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
+        });
+        let mut click = test_ui::screen(240.0, 120.0);
+        test_ui::click(&mut click, field_rect.center());
+        test_ui::panel(&ctx, click, |ui| {
+            assert!(wallet_search(ui, &mut search).has_focus());
+        });
+        let mut esc = test_ui::screen(240.0, 120.0);
+        test_ui::press(&mut esc, egui::Key::Escape);
+        test_ui::panel(&ctx, esc, |ui| {
+            wallet_search(ui, &mut search);
+        });
+        assert_eq!(search, "");
     }
 }

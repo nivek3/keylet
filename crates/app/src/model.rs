@@ -464,6 +464,154 @@ impl SignerKey {
         }
         Ok(())
     }
+
+    /// Computes the public key hex and optional Base58 address (Ed25519 only).
+    pub fn public_key_and_address(&self) -> Result<(String, Option<String>)> {
+        match self.curve {
+            Curve::Ed25519 => {
+                let public_key: [u8; 32] =
+                    solana_ed25519::ed_sigs::SigningKey::from_bytes(&self.secret)
+                        .verification_key()
+                        .into();
+                Ok((
+                    encode_hex(&public_key),
+                    Some(bs58::encode(public_key).into_string()),
+                ))
+            }
+            Curve::Secp256k1 => {
+                let public_key = wallet_crypto::secp256k1_public_key(&self.secret)
+                    .ok_or(WalletError::Corrupt)?;
+                Ok((encode_hex(&public_key), None))
+            }
+        }
+    }
+}
+
+/// How a device-local signing key was created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SignerOrigin {
+    Random,
+    Derived { wallet: String, path: String },
+}
+
+/// Public display metadata cached for a device-local signer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignerSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<Curve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SignerOrigin>,
+}
+
+impl SignerSummary {
+    pub fn from_key(name: &str, key: &SignerKey, origin: Option<SignerOrigin>) -> Result<Self> {
+        validate_name(name)?;
+        let (public_key, address) = key.public_key_and_address()?;
+        Ok(Self {
+            name: name.into(),
+            curve: Some(key.curve),
+            public_key: Some(public_key),
+            address,
+            origin,
+        })
+    }
+
+    /// SHA3-256 fingerprint covering the signer's name, curve, public key, address, and origin.
+    pub fn fingerprint(&self) -> Result<[u8; 32]> {
+        use sha3::{Digest, Sha3_256};
+        let bytes = serde_json::to_vec(self).map_err(|_| WalletError::Catalog)?;
+        Ok(Sha3_256::digest(bytes).into())
+    }
+
+    /// Preserves a remembered origin only when the curve and public key still match.
+    pub fn carry_origin(
+        previous: Option<&Self>,
+        curve: Curve,
+        public_key: &str,
+    ) -> Option<SignerOrigin> {
+        let old = previous?;
+        if old.curve == Some(curve)
+            && old
+                .public_key
+                .as_deref()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(public_key))
+        {
+            old.origin.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn matches_fingerprint(&self, fingerprint: &[u8]) -> bool {
+        self.fingerprint()
+            .is_ok_and(|expected| expected.as_slice() == fingerprint)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.name).map_err(|_| WalletError::Catalog)?;
+        let hex_len = |text: &str, expected_bytes: usize| {
+            text.len() == expected_bytes * 2 + 2
+                && text.starts_with("0x")
+                && text[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        let valid_solana = |sol: &str| {
+            sol.len() <= 44
+                && bs58::decode(sol)
+                    .into_vec()
+                    .is_ok_and(|bytes| bytes.len() == 32)
+        };
+        match (
+            self.curve,
+            self.public_key.as_deref(),
+            self.address.as_deref(),
+        ) {
+            (None, None, None) => {}
+            (Some(Curve::Ed25519), Some(pk), Some(addr))
+                if hex_len(pk, 32) && valid_solana(addr) => {}
+            (Some(Curve::Secp256k1), Some(pk), None) if hex_len(pk, 33) => {}
+            _ => return Err(WalletError::Catalog),
+        }
+        if let Some(SignerOrigin::Derived { wallet, path }) = &self.origin {
+            validate_name(wallet).map_err(|_| WalletError::Catalog)?;
+            if let Some(curve) = self.curve {
+                if !curve.valid_signer_path(path) {
+                    return Err(WalletError::Catalog);
+                }
+            } else if path.is_empty() || path.len() > 128 {
+                return Err(WalletError::Catalog);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_ascii_lowercase();
+        let curve = self.curve.map_or("", |curve| match curve {
+            Curve::Ed25519 => "ed25519 solana",
+            Curve::Secp256k1 => "secp256k1 ethereum bitcoin",
+        });
+        let origin = match &self.origin {
+            Some(SignerOrigin::Random) => "random",
+            Some(SignerOrigin::Derived { wallet, .. }) => wallet.as_str(),
+            None => "",
+        };
+        [
+            self.name.as_str(),
+            curve,
+            self.public_key.as_deref().unwrap_or(""),
+            self.address.as_deref().unwrap_or(""),
+            origin,
+        ]
+        .iter()
+        .any(|value| value.to_ascii_lowercase().contains(&query))
+    }
 }
 
 /// Copy the key at a wallet path into a standalone signer key.
@@ -959,5 +1107,78 @@ mod tests {
         );
         assert!(pending.confirm("wrong backup").is_err());
         assert!(pending.for_save().is_err());
+    }
+
+    #[test]
+    fn signer_summary_validates_curve_public_key_and_origin() {
+        let ed_key = SignerKey {
+            curve: Curve::Ed25519,
+            secret: Zeroizing::new([17; 32]),
+        };
+        let ed = SignerSummary::from_key("sol-bot", &ed_key, Some(SignerOrigin::Random)).unwrap();
+        assert!(ed.validate().is_ok());
+        assert!(ed.address.is_some());
+        assert!(ed.matches("sol-bot"));
+        assert!(ed.matches("random"));
+
+        let secp_key = SignerKey {
+            curve: Curve::Secp256k1,
+            secret: Zeroizing::new([17; 32]),
+        };
+        let evm = SignerSummary::from_key(
+            "evm-hot",
+            &secp_key,
+            Some(SignerOrigin::Derived {
+                wallet: "trading".into(),
+                path: "m/84'/0'/0'/0/0".into(),
+            }),
+        )
+        .unwrap();
+        assert!(evm.validate().is_ok());
+        assert!(evm.address.is_none());
+        assert!(evm.matches("trading"));
+
+        let mut bad = evm;
+        bad.address = Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".into());
+        assert!(bad.validate().is_err());
+
+        let mut bad_ed = ed;
+        bad_ed.address = None;
+        assert!(bad_ed.validate().is_err());
+    }
+
+    #[test]
+    fn signer_origin_and_fingerprint_bind_to_exact_public_key() {
+        let key_a = SignerKey {
+            curve: Curve::Ed25519,
+            secret: Zeroizing::new([17; 32]),
+        };
+        let key_b = SignerKey {
+            curve: Curve::Ed25519,
+            secret: Zeroizing::new([42; 32]),
+        };
+        let origin = SignerOrigin::Derived {
+            wallet: "trading".into(),
+            path: "m/44'/501'/0'/0'".into(),
+        };
+        let summary_a = SignerSummary::from_key("bot", &key_a, Some(origin.clone())).unwrap();
+        let (pk_a, _) = key_a.public_key_and_address().unwrap();
+        let (pk_b, _) = key_b.public_key_and_address().unwrap();
+        assert_eq!(
+            SignerSummary::carry_origin(Some(&summary_a), Curve::Ed25519, &pk_a),
+            Some(origin)
+        );
+        assert_eq!(
+            SignerSummary::carry_origin(Some(&summary_a), Curve::Ed25519, &pk_b),
+            None
+        );
+        assert_eq!(
+            SignerSummary::carry_origin(Some(&summary_a), Curve::Secp256k1, &pk_a),
+            None
+        );
+        let fp = summary_a.fingerprint().unwrap();
+        assert!(summary_a.matches_fingerprint(&fp));
+        let summary_b = SignerSummary::from_key("bot", &key_b, None).unwrap();
+        assert!(!summary_b.matches_fingerprint(&fp));
     }
 }

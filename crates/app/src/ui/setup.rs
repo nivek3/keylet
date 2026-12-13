@@ -27,55 +27,14 @@ pub(super) fn curve_selector(
     curve: &mut Curve,
     path: &mut String,
 ) -> egui::Response {
-    let previous = *curve;
-    let mut response = egui::Frame::new()
-        .fill(theme::SELECTED)
-        .corner_radius(8)
-        .inner_margin(2)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
-                for (value, label) in [(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")] {
-                    let selected = *curve == value;
-                    let response = ui.add(
-                        egui::Button::new(if selected {
-                            egui::RichText::new(label).font(theme::medium_font(13.0))
-                        } else {
-                            egui::RichText::new(label)
-                        })
-                        .selected(selected)
-                        .min_size(egui::vec2(110.0, 24.0))
-                        .fill(if selected {
-                            theme::SURFACE
-                        } else {
-                            theme::TRANSPARENT
-                        })
-                        .stroke(if selected {
-                            egui::Stroke::new(1.0_f32, theme::BORDER)
-                        } else {
-                            egui::Stroke::NONE
-                        })
-                        .corner_radius(6),
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::RadioButton,
-                            ui.is_enabled(),
-                            selected,
-                            label,
-                        )
-                    });
-                    theme::focus_ring(ui, response.rect, response.has_focus());
-                    if response.clicked() {
-                        *curve = value;
-                    }
-                }
-            });
-        })
-        .response;
-    if *curve != previous {
+    let response = theme::segmented(
+        ui,
+        &[(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")],
+        curve,
+        110.0,
+    );
+    if response.changed() {
         *path = account_path(*curve, 0);
-        response.mark_changed();
     }
     response
 }
@@ -212,7 +171,8 @@ impl WalletApp {
 
     pub(super) fn show_welcome(&mut self, ui: &mut egui::Ui) {
         let mut choice = None;
-        let card_width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
+        let width = ui.available_width();
+        let card_width = ((width - ui.spacing().item_spacing.x) / 2.0).floor();
         ui.horizontal(|ui| {
             for setup in [WalletSetup::Create, WalletSetup::Import] {
                 if theme::wallet_choice(ui, card_width, setup).clicked() {
@@ -220,9 +180,15 @@ impl WalletApp {
                 }
             }
         });
+        ui.add_space(10.0);
+        if theme::signer_choice(ui, width).clicked() {
+            self.start_new_signer();
+            return;
+        }
         if let Some(setup) = choice {
             self.setup = setup;
             self.no_passphrase = false;
+            self.advanced_details = false;
             self.name.clear();
             self.expected.clear();
             self.curve = Curve::Secp256k1;
@@ -233,13 +199,47 @@ impl WalletApp {
     }
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
-        if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
-            self.expected.clear();
-        }
-        ui.add_space(8.0);
-        theme::public_field(ui, "Wallet name", &mut self.name, 64);
-        theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
-        if self.setup == WalletSetup::Import {
+        let steps: &[&str] = match self.setup {
+            WalletSetup::Create => &["Setup", "Passphrase", "Backup", "Verify"],
+            WalletSetup::Import => &["Setup", "Secrets", "Done"],
+        };
+        theme::stepper(ui, steps, 0);
+        if self.setup == WalletSetup::Create {
+            theme::public_field(ui, "Wallet name", &mut self.name, 64);
+            theme::hint(
+                ui,
+                "Ethereum and Solana indices 0–9 are cached automatically on creation.",
+            );
+            ui.add_space(6.0);
+            let p = theme::palette(ui);
+            let label = if self.advanced_details {
+                "▾ Advanced preview options"
+            } else {
+                "▸ Advanced preview options"
+            };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(label).size(12.0).color(p.accent_text))
+                        .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.advanced_details = !self.advanced_details;
+            }
+            if self.advanced_details {
+                ui.add_space(6.0);
+                curve_selector(ui, &mut self.curve, &mut self.path);
+                ui.add_space(6.0);
+                theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
+            }
+        } else {
+            if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
+                self.expected.clear();
+            }
+            ui.add_space(8.0);
+            theme::public_field(ui, "Wallet name", &mut self.name, 64);
+            theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
             theme::public_field(
                 ui,
                 if self.curve == Curve::Secp256k1 {
@@ -269,6 +269,13 @@ impl WalletApp {
     }
 
     pub(super) fn show_secrets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        if self.session != Session::Import {
+            let steps: &[&str] = match self.setup {
+                WalletSetup::Create => &["Setup", "Passphrase", "Backup", "Verify"],
+                WalletSetup::Import => &["Setup", "Secrets", "Done"],
+            };
+            theme::stepper(ui, steps, 1);
+        }
         if self.session == Session::Import {
             theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         }
@@ -289,7 +296,16 @@ impl WalletApp {
                 &mut self.repeated_passphrase,
             );
             ui.checkbox(&mut self.no_passphrase, "No passphrase");
-            theme::hint(ui, "A BIP-39 passphrase changes the wallet. Spaces count.");
+            let p = theme::palette(ui);
+            if !self.no_passphrase && !self.passphrase.is_empty() {
+                theme::footnote_tinted(
+                    ui,
+                    "A BIP-39 passphrase derives a completely different wallet. Spaces count. It is not your Mac login password.",
+                    p.amber,
+                );
+            } else {
+                theme::hint(ui, "A BIP-39 passphrase changes the wallet. Spaces count.");
+            }
         } else {
             ui.label("Focus this window to enter wallet secrets.");
         }
@@ -314,6 +330,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_reveal(&mut self, ui: &mut egui::Ui) {
+        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
         // The words stay masked until asked for, like the wallet's Seed phrase page.
         let card = theme::group(ui, |ui| phrase_card(ui, None, MIN_RECOVERY_CARD_HEIGHT));
         theme::footnote(
@@ -337,6 +354,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_backup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
         let phrase = self
             .pending
             .as_ref()
@@ -369,6 +387,7 @@ impl WalletApp {
         {
             match self.clipboard.copy(pending.phrase()) {
                 Ok(()) => {
+                    self.copied = Some("Seed phrase");
                     self.message.clear();
                     ctx.request_repaint();
                 }
@@ -392,6 +411,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_confirm(&mut self, ui: &mut egui::Ui, focused: bool) {
+        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 3);
         if focused {
             ui.label("Match each word to its number.");
             ui.add_space(8.0);

@@ -115,6 +115,11 @@ impl PhraseReveal {
         }
         Some(&self.phrase)
     }
+
+    pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
 }
 
 pub(super) fn recovery_words(
@@ -137,6 +142,7 @@ pub(super) fn recovery_words(
     let rows = phrase.split_whitespace().count().div_ceil(columns).max(1) as f32;
     let row_gap = 6.0;
     let row_height = ((min_height - (rows - 1.0) * row_gap) / rows).clamp(24.0, 32.0);
+    let p = theme::palette(ui);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, row_gap);
         // Controls inside a cell fill the row minus the cell's padding.
@@ -146,7 +152,7 @@ pub(super) fn recovery_words(
             ui.horizontal(|ui| {
                 for (i, word) in words.by_ref().take(columns) {
                     egui::Frame::new()
-                        .fill(theme::SOFT)
+                        .fill(p.soft)
                         .corner_radius(6)
                         .inner_margin(cell_padding)
                         .show(ui, |ui| {
@@ -159,7 +165,7 @@ pub(super) fn recovery_words(
                                         egui::RichText::new(format!("{:02}", i + 1))
                                             .monospace()
                                             .size(11.0)
-                                            .color(theme::MUTED),
+                                            .color(p.muted),
                                     )
                                     .selectable(false),
                                 );
@@ -184,13 +190,14 @@ pub(super) fn recovery_words(
 /// placeholders that reveal the phrase when clicked. `height` keeps the card the
 /// same size across reveal and hide.
 pub(super) fn phrase_card(ui: &mut egui::Ui, phrase: Option<&str>, height: f32) -> egui::Response {
+    let p = theme::palette(ui);
     let padding = egui::Margin::same(14);
     let inset = padding.sum();
     let width = ui.available_width();
     let mask = ["••••••"; 12].join(" ");
     let (words, color) = match phrase {
-        Some(phrase) => (phrase, theme::INK),
-        None => (mask.as_str(), theme::MUTED),
+        Some(phrase) => (phrase, p.ink),
+        None => (mask.as_str(), p.muted),
     };
     let body = egui::Frame::new()
         .inner_margin(padding)
@@ -205,8 +212,7 @@ pub(super) fn phrase_card(ui: &mut egui::Ui, phrase: Option<&str>, height: f32) 
     }
     let response = ui.interact(body.rect, Id::new("seed-phrase-mask"), egui::Sense::click());
     if response.hovered() {
-        ui.painter()
-            .rect_filled(body.rect.shrink(3.0), 8, egui::Color32::from_black_alpha(8));
+        ui.painter().rect_filled(body.rect.shrink(3.0), 8, p.hover);
     }
     theme::focus_ring(ui, body.rect.shrink(1.0), response.has_focus());
     response.widget_info(|| {
@@ -260,7 +266,7 @@ pub(super) fn secret_field(
     value: &mut String,
 ) -> egui::Response {
     let label = theme::label(ui, label);
-    let field = theme::input_frame().show(ui, |ui| {
+    let field = theme::input_frame_ui(ui).show(ui, |ui| {
         TextEdit::singleline(value)
             .id(Id::new(id))
             .password(true)
@@ -286,15 +292,36 @@ impl WalletApp {
         focused: bool,
     ) {
         let name = self.name.clone();
-        theme::detail_header(ui, &name, "Seed phrase");
+        let now = Instant::now();
+        let shown = self.revealed.visible(now, focused).is_some();
+        let remaining = shown.then(|| self.revealed.remaining(now)).flatten();
+        let subtitle = match remaining {
+            Some(rem) => format!("Seed Phrase · Hides in {}s", rem.as_secs()),
+            None => "Seed Phrase".into(),
+        };
+        theme::detail_header(ui, &name, &subtitle);
         ui.add_space(14.0);
-        let card_clicked = theme::group(ui, |ui| self.recovery_card(ui)).inner;
+        let card_clicked = theme::group(ui, |ui| {
+            let clicked = self.recovery_card(ui);
+            // Always reserve the progress hairline space so buttons stay stationary on reveal/hide.
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 14,
+                    top: 0,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    theme::progress_hairline(ui, remaining.map(|rem| rem.as_secs()), 60);
+                });
+            clicked
+        })
+        .inner;
         theme::footnote(
             ui,
-            "Anyone with these words can take your funds. Keep your screen private.",
+            "Anyone with these words can take your funds. Hides automatically when inactive.",
         );
         ui.add_space(14.0);
-        let shown = self.revealed.visible(Instant::now(), focused).is_some();
         let copied = self.clipboard.has_copy();
         let action = phrase_actions(ui, shown, copied);
         if copied {
@@ -325,6 +352,7 @@ impl WalletApp {
         if copy && let Some(phrase) = self.revealed.visible(Instant::now(), focused) {
             match self.clipboard.copy(phrase) {
                 Ok(()) => {
+                    self.copied = Some("Seed phrase");
                     self.message.clear();
                     ui.data_mut(|data| {
                         data.insert_temp(Id::new("scroll-seed-notice"), true);

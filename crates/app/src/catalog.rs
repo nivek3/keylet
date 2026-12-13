@@ -1,4 +1,8 @@
-use crate::model::{Result, WalletError, WalletSummary, validate_name};
+use crate::{
+    model::{Result, SignerSummary, WalletError, WalletSummary, validate_name},
+    theme::Appearance,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -6,13 +10,26 @@ use std::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// This is an untrusted display cache. Keychain remains authoritative for every key read and deletion.
-pub struct Catalog {
-    path: PathBuf,
+const MAX_STORE_BYTES: usize = 1_048_576;
+
+fn group_file(group: &str, filename: &str) -> Result<PathBuf> {
+    if group.is_empty()
+        || group.len() > 255
+        || !group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(WalletError::Catalog);
+    }
+    let home = std::env::var_os("HOME").ok_or(WalletError::Catalog)?;
+    Ok(PathBuf::from(home)
+        .join("Library/Application Support/Keylet")
+        .join(group)
+        .join(filename))
 }
 
 #[derive(PartialEq, Eq)]
@@ -23,56 +40,35 @@ struct CatalogRevision {
     changed_nanos: i64,
 }
 
-impl Catalog {
-    pub fn for_group(group: &str) -> Result<Self> {
-        if group.is_empty()
-            || group.len() > 255
-            || !group
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return Err(WalletError::Catalog);
-        }
-        let home = std::env::var_os("HOME").ok_or(WalletError::Catalog)?;
-        Ok(Self {
-            path: PathBuf::from(home)
-                .join("Library/Application Support/Keylet")
-                .join(group)
-                .join("wallets.json"),
-        })
+/// Hardened atomic JSON file store shared by `Catalog`, `SignerCatalog`, and `PreferencesStore`.
+struct JsonStore<'a> {
+    path: &'a Path,
+    stem: &'a str,
+}
+
+impl<'a> JsonStore<'a> {
+    const fn new(path: &'a Path, stem: &'a str) -> Self {
+        Self { path, stem }
     }
 
-    fn validate(mut names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
-        if names.len() > 10000 {
-            return Err(WalletError::Catalog);
-        }
-        for entry in &mut names {
-            entry.validate_and_deduplicate()?;
-        }
-        names.sort_by(|a, b| a.name.cmp(&b.name));
-        names.dedup_by(|a, b| a.name == b.name);
-        Ok(names)
-    }
-
-    pub fn load(&self) -> Result<Vec<WalletSummary>> {
+    fn read_bytes(&self) -> Result<Option<Vec<u8>>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path)
+            .open(self.path)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(WalletError::Catalog),
         };
         let mut bytes = Vec::new();
-        file.take(1_048_577)
+        file.take((MAX_STORE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| WalletError::Catalog)?;
-        if bytes.len() > 1_048_576 {
+        if bytes.len() > MAX_STORE_BYTES {
             return Err(WalletError::Catalog);
         }
-        let entries = serde_json::from_slice(&bytes).map_err(|_| WalletError::Catalog)?;
-        Self::validate(entries)
+        Ok(Some(bytes))
     }
 
     fn lock(&self) -> Result<File> {
@@ -89,7 +85,7 @@ impl Catalog {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(parent.join("wallets.lock"))
+            .open(parent.join(format!("{}.lock", self.stem)))
             .map_err(|_| WalletError::Catalog)?;
         // SAFETY: `lock` is an open file, so its descriptor is valid for this call.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -98,24 +94,17 @@ impl Catalog {
         Ok(lock)
     }
 
-    fn write(&self, names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
-        let names = Self::validate(names)?;
-        let bytes = serde_json::to_vec(&names).map_err(|_| WalletError::Catalog)?;
-        if bytes.len() > 1_048_576 {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_STORE_BYTES {
             return Err(WalletError::Catalog);
         }
-        self.write_bytes(&bytes)?;
-        Ok(names)
-    }
-
-    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| WalletError::Catalog)?
             .as_nanos();
-        let temp = self
-            .path
-            .with_file_name(format!(".wallets-{}-{nonce}.tmp", std::process::id()));
+        let temp =
+            self.path
+                .with_file_name(format!(".{}-{}-{nonce}.tmp", self.stem, std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -125,7 +114,7 @@ impl Catalog {
         let result = (|| {
             file.write_all(bytes).map_err(|_| WalletError::Catalog)?;
             file.sync_all().map_err(|_| WalletError::Catalog)?;
-            fs::rename(&temp, &self.path).map_err(|_| WalletError::Catalog)
+            fs::rename(&temp, self.path).map_err(|_| WalletError::Catalog)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -133,37 +122,8 @@ impl Catalog {
         result
     }
 
-    pub fn upsert(&self, entry: WalletSummary) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut names = self.load()?;
-        names.retain(|old| old.name != entry.name);
-        names.push(entry);
-        self.write(names).map(|_| ())
-    }
-
-    pub fn remove(&self, name: &str) -> Result<()> {
-        validate_name(name).map_err(|_| WalletError::Catalog)?;
-        let _lock = self.lock()?;
-        let mut names = self.load()?;
-        names.retain(|n| n.name != name);
-        self.write(names).map(|_| ())
-    }
-
-    pub fn sync(
-        &self,
-        authenticated_entries: impl FnOnce() -> Result<Vec<WalletSummary>>,
-    ) -> Result<Vec<WalletSummary>> {
-        let revision = self.revision()?;
-        let entries = authenticated_entries()?;
-        let _lock = self.lock()?;
-        if self.revision()? != revision {
-            return Err(WalletError::CatalogChanged);
-        }
-        self.write(entries)
-    }
-
     fn revision(&self) -> Result<Option<CatalogRevision>> {
-        let metadata = match fs::symlink_metadata(&self.path) {
+        let metadata = match fs::symlink_metadata(self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(WalletError::Catalog),
@@ -174,6 +134,229 @@ impl Catalog {
             changed_at: metadata.ctime(),
             changed_nanos: metadata.ctime_nsec(),
         }))
+    }
+}
+
+// This is an untrusted display cache. Keychain remains authoritative for every key read and deletion.
+pub struct Catalog {
+    path: PathBuf,
+}
+
+impl Catalog {
+    pub fn for_group(group: &str) -> Result<Self> {
+        Ok(Self {
+            path: group_file(group, "wallets.json")?,
+        })
+    }
+
+    fn store(&self) -> JsonStore<'_> {
+        JsonStore::new(&self.path, "wallets")
+    }
+
+    fn validate(mut names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
+        if names.len() > 10000 {
+            return Err(WalletError::Catalog);
+        }
+        for entry in &mut names {
+            entry.validate_and_deduplicate()?;
+        }
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        names.dedup_by(|a, b| a.name == b.name);
+        Ok(names)
+    }
+
+    pub fn load(&self) -> Result<Vec<WalletSummary>> {
+        let Some(bytes) = self.store().read_bytes()? else {
+            return Ok(Vec::new());
+        };
+        let entries = serde_json::from_slice(&bytes).map_err(|_| WalletError::Catalog)?;
+        Self::validate(entries)
+    }
+
+    fn write(&self, names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
+        let names = Self::validate(names)?;
+        let bytes = serde_json::to_vec(&names).map_err(|_| WalletError::Catalog)?;
+        self.store().write_bytes(&bytes)?;
+        Ok(names)
+    }
+
+    pub fn upsert(&self, entry: WalletSummary) -> Result<()> {
+        let _lock = self.store().lock()?;
+        let mut names = self.load()?;
+        names.retain(|old| old.name != entry.name);
+        names.push(entry);
+        self.write(names).map(|_| ())
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        validate_name(name).map_err(|_| WalletError::Catalog)?;
+        let _lock = self.store().lock()?;
+        let mut names = self.load()?;
+        names.retain(|n| n.name != name);
+        self.write(names).map(|_| ())
+    }
+
+    pub fn sync(
+        &self,
+        authenticated_entries: impl FnOnce() -> Result<Vec<WalletSummary>>,
+    ) -> Result<Vec<WalletSummary>> {
+        let store = self.store();
+        let revision = store.revision()?;
+        let entries = authenticated_entries()?;
+        let _lock = store.lock()?;
+        if store.revision()? != revision {
+            return Err(WalletError::CatalogChanged);
+        }
+        self.write(entries)
+    }
+}
+
+/// Untrusted public display cache for device-local signers (`signers.json`).
+/// Keychain remains authoritative for every signing operation and deletion.
+pub struct SignerCatalog {
+    path: PathBuf,
+}
+
+impl SignerCatalog {
+    pub fn for_group(group: &str) -> Result<Self> {
+        Ok(Self {
+            path: group_file(group, "signers.json")?,
+        })
+    }
+
+    fn store(&self) -> JsonStore<'_> {
+        JsonStore::new(&self.path, "signers")
+    }
+
+    fn validate(mut entries: Vec<SignerSummary>) -> Result<Vec<SignerSummary>> {
+        if entries.len() > 10000 {
+            return Err(WalletError::Catalog);
+        }
+        for entry in &entries {
+            entry.validate()?;
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.dedup_by(|a, b| a.name == b.name);
+        Ok(entries)
+    }
+
+    pub fn load(&self) -> Result<Vec<SignerSummary>> {
+        let Some(bytes) = self.store().read_bytes()? else {
+            return Ok(Vec::new());
+        };
+        let entries = serde_json::from_slice(&bytes).map_err(|_| WalletError::Catalog)?;
+        Self::validate(entries)
+    }
+
+    fn write(&self, entries: Vec<SignerSummary>) -> Result<Vec<SignerSummary>> {
+        let entries = Self::validate(entries)?;
+        let bytes = serde_json::to_vec(&entries).map_err(|_| WalletError::Catalog)?;
+        self.store().write_bytes(&bytes)?;
+        Ok(entries)
+    }
+
+    pub fn upsert(&self, entry: SignerSummary) -> Result<()> {
+        let _lock = self.store().lock()?;
+        let mut entries = self.load()?;
+        entries.retain(|old| old.name != entry.name);
+        entries.push(entry);
+        self.write(entries).map(|_| ())
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        validate_name(name).map_err(|_| WalletError::Catalog)?;
+        let _lock = self.store().lock()?;
+        let mut entries = self.load()?;
+        entries.retain(|old| old.name != name);
+        self.write(entries).map(|_| ())
+    }
+
+    pub fn sync(
+        &self,
+        authenticated_entries: impl FnOnce(Vec<SignerSummary>) -> Result<Vec<SignerSummary>>,
+    ) -> Result<Vec<SignerSummary>> {
+        let store = self.store();
+        let (revision, existing) = {
+            let _lock = store.lock()?;
+            let revision = store.revision()?;
+            let existing = self.load().unwrap_or_default();
+            (revision, existing)
+        };
+        let entries = authenticated_entries(existing)?;
+        let _lock = store.lock()?;
+        if store.revision()? != revision {
+            return Err(WalletError::CatalogChanged);
+        }
+        self.write(entries)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredPreferences {
+    appearance: StoredAppearance,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StoredAppearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl From<Appearance> for StoredAppearance {
+    fn from(value: Appearance) -> Self {
+        match value {
+            Appearance::System => Self::System,
+            Appearance::Light => Self::Light,
+            Appearance::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<StoredAppearance> for Appearance {
+    fn from(value: StoredAppearance) -> Self {
+        match value {
+            StoredAppearance::System => Self::System,
+            StoredAppearance::Light => Self::Light,
+            StoredAppearance::Dark => Self::Dark,
+        }
+    }
+}
+
+/// Non-sensitive UI preferences (such as Appearance) stored alongside the catalog.
+pub struct PreferencesStore {
+    path: PathBuf,
+}
+
+impl PreferencesStore {
+    pub fn for_group(group: &str) -> Result<Self> {
+        Ok(Self {
+            path: group_file(group, "preferences.json")?,
+        })
+    }
+
+    fn store(&self) -> JsonStore<'_> {
+        JsonStore::new(&self.path, "preferences")
+    }
+
+    pub fn load_appearance(&self) -> Appearance {
+        let Ok(Some(bytes)) = self.store().read_bytes() else {
+            return Appearance::System;
+        };
+        serde_json::from_slice::<StoredPreferences>(&bytes)
+            .map_or(Appearance::System, |prefs| prefs.appearance.into())
+    }
+
+    pub fn save_appearance(&self, appearance: Appearance) -> Result<()> {
+        let _lock = self.store().lock()?;
+        let prefs = StoredPreferences {
+            appearance: appearance.into(),
+        };
+        let bytes = serde_json::to_vec(&prefs).map_err(|_| WalletError::Catalog)?;
+        self.store().write_bytes(&bytes)
     }
 }
 
@@ -366,5 +549,122 @@ mod tests {
         assert!(c.upsert(malformed).is_err());
         assert_eq!(c.load().unwrap().len(), 1);
         fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn signer_catalog_persists_validates_and_removes_entries() {
+        use crate::model::{Curve, SignerKey, SignerOrigin};
+        use zeroize::Zeroizing;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "signer-catalog-test-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let catalog = SignerCatalog {
+            path: dir.join("signers.json"),
+        };
+        assert_eq!(catalog.load().unwrap(), []);
+        let key = SignerKey {
+            curve: Curve::Ed25519,
+            secret: Zeroizing::new([7; 32]),
+        };
+        let summary = SignerSummary::from_key("sol-bot", &key, Some(SignerOrigin::Random)).unwrap();
+        catalog.upsert(summary.clone()).unwrap();
+        assert_eq!(catalog.load().unwrap(), [summary]);
+        catalog.remove("sol-bot").unwrap();
+        assert_eq!(catalog.load().unwrap(), []);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signer_catalog_sync_snapshots_disk_origins_and_detects_concurrent_cli_writes() {
+        use crate::model::{Curve, SignerKey, SignerOrigin};
+        use zeroize::Zeroizing;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "signer-sync-test-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let catalog = SignerCatalog {
+            path: dir.join("signers.json"),
+        };
+        let key = SignerKey {
+            curve: Curve::Ed25519,
+            secret: Zeroizing::new([9; 32]),
+        };
+        let cli_origin = SignerOrigin::Derived {
+            wallet: "trading".into(),
+            path: "m/44'/501'/0'/0'".into(),
+        };
+        let cli_entry = SignerSummary::from_key("cli-bot", &key, Some(cli_origin.clone())).unwrap();
+
+        // A concurrent CLI write during sync must fail with CatalogChanged instead of
+        // overwriting the CLI-recorded origin with None.
+        let concurrent = std::thread::scope(|scope| {
+            catalog.sync(|existing| {
+                assert_eq!(existing, []);
+                let (send, receive) = std::sync::mpsc::channel();
+                let catalog = &catalog;
+                let entry = cli_entry.clone();
+                scope.spawn(move || {
+                    let _ = send.send(catalog.upsert(entry));
+                });
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("concurrent CLI writer must finish while sync waits")?;
+                let mut without_origin = cli_entry.clone();
+                without_origin.origin = None;
+                Ok(vec![without_origin])
+            })
+        });
+        assert_eq!(concurrent, Err(WalletError::CatalogChanged));
+        assert_eq!(catalog.load().unwrap(), std::slice::from_ref(&cli_entry));
+
+        // A subsequent sync snapshots the disk catalog together with its revision and
+        // preserves the CLI origin when Keychain confirms the matching key.
+        let (pk, _) = key.public_key_and_address().unwrap();
+        let synced = catalog
+            .sync(|existing| {
+                assert_eq!(existing, std::slice::from_ref(&cli_entry));
+                let origin = SignerSummary::carry_origin(existing.first(), key.curve, &pk);
+                let refreshed = SignerSummary::from_key("cli-bot", &key, origin).unwrap();
+                Ok(vec![refreshed])
+            })
+            .unwrap();
+        assert_eq!(synced[0].origin, Some(cli_origin));
+        assert_eq!(catalog.load().unwrap(), [cli_entry]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preferences_store_persists_appearance() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "prefs-store-test-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let prefs = PreferencesStore {
+            path: dir.join("preferences.json"),
+        };
+        assert_eq!(prefs.load_appearance(), Appearance::System);
+        prefs.save_appearance(Appearance::Dark).unwrap();
+        assert_eq!(prefs.load_appearance(), Appearance::Dark);
+        prefs.save_appearance(Appearance::Light).unwrap();
+        assert_eq!(prefs.load_appearance(), Appearance::Light);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

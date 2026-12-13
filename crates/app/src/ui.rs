@@ -428,7 +428,7 @@ impl WalletApp {
             Stage::Settings => self.show_settings(ui, ctx),
             Stage::Details => self.show_details(ui),
             Stage::Secrets => self.show_secrets(ui, ctx, focused),
-            Stage::Reveal => self.show_reveal(ui),
+            Stage::Reveal => self.show_reveal(ui, focused),
             Stage::Backup => self.show_backup(ui, ctx, focused),
             Stage::Confirm => self.show_confirm(ui, focused),
             Stage::Success => self.show_success(ui, ctx),
@@ -1055,6 +1055,67 @@ mod tests {
     }
 
     #[test]
+    fn masked_backup_offers_save_later_without_revealing_words() {
+        let mut app = test_app();
+        app.stage = Stage::Reveal;
+        app.setup = WalletSetup::Create;
+        let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum buyer";
+        app.pending = Some(PendingWallet::new(
+            StoredWallet {
+                version: 1,
+                mnemonic: phrase.into(),
+                passphrase: String::new(),
+            },
+            app.setup,
+        ));
+        for width in [332.0, 392.0, 560.0] {
+            let ctx = test_ui::context();
+            let draw = |app: &mut WalletApp, input, focused| {
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.show_reveal(ui, focused))
+            };
+            let screen = || test_ui::screen(width + 32.0, 500.0);
+            let output = draw(&mut app, screen(), true);
+            let later = test_ui::text_rect(&output, "Skip");
+            let cancel = test_ui::text_rect(&output, "Cancel");
+            let show = test_ui::text_rect(&output, "Show");
+            assert!(
+                later.right() < cancel.left() && show.right() <= width + 16.0,
+                "{width}"
+            );
+            assert!(!output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("abandon"))
+            ));
+            let mut input = screen();
+            test_ui::click(&mut input, later.center());
+            draw(&mut app, input, false);
+            assert_eq!(app.stage, Stage::Reveal);
+            assert!(app.pending.as_ref().unwrap().for_save().is_err());
+            let mut input = screen();
+            test_ui::click(&mut input, show.center());
+            draw(&mut app, input, true);
+            assert_eq!(app.stage, Stage::Backup);
+            let visible = test_ui::padded_panel(&ctx, screen(), 16, |ui| {
+                app.show_backup(ui, &ctx, true);
+            });
+            assert!(
+                test_ui::text_rect(&visible, "Hide")
+                    .center()
+                    .distance(show.center())
+                    < 0.5
+            );
+            assert_eq!(test_ui::text_rect(&visible, "Cancel"), cancel);
+            let next = test_ui::text_rect(&visible, "Continue");
+            assert!((next.center().y - show.center().y).abs() < 0.5);
+            assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            let mut input = screen();
+            test_ui::click(&mut input, show.center());
+            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
+            assert_eq!(app.stage, Stage::Reveal);
+            assert!(!app.clipboard.has_copy());
+        }
+    }
+
+    #[test]
     fn backup_buttons_stay_on_one_row() {
         for width in [392.0, 420.0, 560.0] {
             let ctx = test_ui::context();
@@ -1254,7 +1315,7 @@ mod tests {
     #[test]
     fn seed_phrase_page_with_progress_hairline_keeps_actions_stationary() {
         let ctx = test_ui::context();
-        let mut button_tops = Vec::new();
+        let mut toggle_centers = Vec::new();
         for (phrase, remaining) in [
             (None, None),
             (
@@ -1288,13 +1349,46 @@ mod tests {
                     phrase_actions(ui, phrase.is_some(), false);
                 },
             );
-            let label = if phrase.is_some() { "Copy" } else { "Show" };
-            button_tops.push(test_ui::text_rect(&output, label).top());
+            let label = if phrase.is_some() { "Hide" } else { "Show" };
+            toggle_centers.push(test_ui::text_rect(&output, label).center());
         }
         assert!(
-            button_tops.iter().all(|y| (y - button_tops[0]).abs() < 0.5),
-            "{button_tops:?}"
+            toggle_centers
+                .iter()
+                .all(|pos| pos.distance(toggle_centers[0]) < 0.5),
+            "{toggle_centers:?}"
         );
+    }
+
+    #[test]
+    fn clicking_show_again_hides_instead_of_copying() {
+        use super::phrase::PhraseAction;
+        for width in [332.0, 560.0, 720.0] {
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(width + 32.0, 90.0);
+            let draw = |input, shown, copied| {
+                let mut action = None;
+                let output = test_ui::padded_panel(&ctx, input, 16, |ui| {
+                    action = phrase_actions(ui, shown, copied);
+                });
+                (output, action)
+            };
+            let (masked, _) = draw(screen(), false, false);
+            let toggle = test_ui::text_rect(&masked, "Show").center();
+            for copied in [false, true] {
+                let (shown, _) = draw(screen(), true, copied);
+                let copy = test_ui::text_rect(&shown, if copied { "Copied" } else { "Copy" });
+                assert!(copy.right() < toggle.x);
+                for (pos, expected) in [
+                    (toggle, PhraseAction::Hide),
+                    (copy.center(), PhraseAction::Copy),
+                ] {
+                    let mut input = screen();
+                    test_ui::click(&mut input, pos);
+                    assert_eq!(draw(input, true, copied).1, Some(expected));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1363,6 +1457,27 @@ mod tests {
             pending_navigation: None,
             deletion: None,
             cli_result: Rc::new(Cell::new(None)),
+        }
+    }
+
+    #[test]
+    fn settings_returns_to_wallets_from_either_section() {
+        for source in [Stage::Wallets, Stage::Signers] {
+            let mut app = test_app();
+            app.stage = source;
+            app.selected_signer = Some("bot".into());
+            app.open_settings();
+            assert_eq!(app.stage, Stage::Settings);
+            app.navigate_back();
+            assert_eq!(app.stage, Stage::Wallets);
+
+            app.stage = source;
+            app.request_navigation(PendingNavigation::OpenSettings);
+            let ctx = test_ui::context();
+            let mut input = test_ui::screen(920.0, 640.0);
+            test_ui::press(&mut input, egui::Key::Escape);
+            test_ui::panel(&ctx, input, |ui| app.wallet_browser(ui, &ctx, true));
+            assert_eq!(app.stage, Stage::Wallets);
         }
     }
 

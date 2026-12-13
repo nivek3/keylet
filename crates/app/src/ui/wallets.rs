@@ -314,6 +314,9 @@ impl WalletApp {
     }
 
     pub(super) fn open_settings(&mut self) {
+        if self.stage == Stage::Settings {
+            return;
+        }
         self.wipe_draft();
         self.message.clear();
         let mut minutes = |ttl: crate::model::Result<u64>, cache: &mut Option<u64>| {

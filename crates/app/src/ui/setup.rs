@@ -329,27 +329,40 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_reveal(&mut self, ui: &mut egui::Ui) {
+    fn save_without_verification(&mut self) {
+        let Some(pending) = &mut self.pending else {
+            self.message = WalletError::Input.user_message().into();
+            return;
+        };
+        pending.skip_backup();
+        if let Err(error) = self.save() {
+            self.message = error.user_message().into();
+        }
+    }
+
+    pub(super) fn show_reveal(&mut self, ui: &mut egui::Ui, focused: bool) {
         theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
         // The words stay masked until asked for, like the wallet's Seed phrase page.
         let card = theme::group(ui, |ui| phrase_card(ui, None, MIN_RECOVERY_CARD_HEIGHT));
+        ui.add_space(16.0);
+        let later = Action::secondary("Skip").enabled(focused);
+        let clicks = theme::backup_buttons(ui, Some(later), "Show");
         theme::footnote(
             ui,
             if self.clipboard.has_copy() {
                 SEED_CLIPBOARD_NOTICE
             } else {
-                "Write the words down in order and keep them offline. \
-                 Anyone with them can take your funds."
+                "Skip saves this wallet now. You can back up later from wallet details. \
+                 Without a backup, losing this Mac could mean losing your wallet."
             },
         );
-        ui.add_space(16.0);
-        let clicks = theme::backup_buttons(ui, None, "Show");
-        if clicks.default || card.inner.clicked() {
-            self.message.clear();
-            self.stage = Stage::Backup;
-        }
         if clicks.secondary {
             self.show_wallets();
+        } else if focused && clicks.leading {
+            self.save_without_verification();
+        } else if focused && (clicks.default || card.inner.clicked()) {
+            self.message.clear();
+            self.stage = Stage::Backup;
         }
     }
 
@@ -361,27 +374,30 @@ impl WalletApp {
             .filter(|_| focused)
             .map(PendingWallet::phrase);
         theme::group(ui, |ui| phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT));
-        let hide = theme::footnote_action(
-            ui,
-            if !focused {
-                "Seed phrase hidden while this window is inactive."
-            } else if self.clipboard.has_copy() {
-                SEED_CLIPBOARD_NOTICE
-            } else {
-                "Write the words down in order and keep them offline."
-            },
-            "Hide",
-        )
-        .clicked();
         ui.add_space(16.0);
-        let copy_label = if self.clipboard.has_copy() {
-            "Copied"
+        let copied = self.clipboard.has_copy();
+        let clicks = theme::button_bar(
+            ui,
+            Some(Action::primary("Continue").enabled(focused)),
+            Some("Cancel"),
+            Action::secondary("Hide"),
+        );
+        let copy = if focused {
+            theme::footnote_action(
+                ui,
+                if copied {
+                    SEED_CLIPBOARD_NOTICE
+                } else {
+                    "Write the words down in order and keep them offline."
+                },
+                if copied { "Copied" } else { "Copy" },
+            )
+            .clicked()
         } else {
-            "Copy"
+            theme::footnote(ui, "Seed phrase hidden while this window is inactive.");
+            false
         };
-        let copy = Action::secondary(copy_label).enabled(focused);
-        let clicks = theme::backup_buttons(ui, Some(copy), "Continue");
-        if clicks.leading
+        if copy
             && focused
             && let Some(pending) = &self.pending
         {
@@ -394,13 +410,13 @@ impl WalletApp {
                 Err(_) => self.message = SEED_COPY_ERROR.into(),
             }
         }
-        if clicks.default && focused {
+        if clicks.leading && focused {
             self.message.clear();
             self.clipboard.clear();
             self.backup_confirmation.shuffle();
             self.stage = Stage::Confirm;
         }
-        if hide {
+        if clicks.default {
             // Masks the words only; a copy stays until its 60-second clear.
             self.message.clear();
             self.stage = Stage::Reveal;
@@ -421,26 +437,19 @@ impl WalletApp {
         }
         ui.add_space(16.0);
         let clicks = theme::backup_buttons(ui, Some(Action::secondary("Skip & save")), "Save");
-        let skip = clicks.leading;
         if clicks.secondary {
             self.show_wallets();
-        } else if (clicks.default || skip) && focused {
-            let confirmation = if skip {
+        } else if focused && clicks.leading {
+            self.save_without_verification();
+        } else if focused && clicks.default {
+            let confirmation = self.backup_confirmation.phrase().and_then(|phrase| {
                 self.pending
                     .as_mut()
-                    .ok_or(WalletError::Input)
-                    .map(PendingWallet::skip_backup)
-            } else {
-                self.backup_confirmation.phrase().and_then(|phrase| {
-                    self.pending
-                        .as_mut()
-                        .ok_or(WalletError::Input)?
-                        .confirm(&phrase)
-                })
-            };
-            let result = confirmation.and_then(|()| self.save());
-            match result {
-                Err(WalletError::Input) if !skip => {
+                    .ok_or(WalletError::Input)?
+                    .confirm(&phrase)
+            });
+            match confirmation.and_then(|()| self.save()) {
+                Err(WalletError::Input) => {
                     self.message = "Check each word against its number. Nothing was saved.".into();
                 }
                 Err(error) => self.message = error.user_message().into(),
@@ -450,6 +459,12 @@ impl WalletApp {
     }
 
     pub(super) fn show_success(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.setup == WalletSetup::Create {
+            theme::footnote(
+                ui,
+                "To back up later, open Seed Phrase in wallet details and authenticate with macOS.",
+            );
+        }
         theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         theme::label(ui, "Public key");
         ui.label(egui::RichText::new(&self.public_key).monospace());

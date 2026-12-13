@@ -233,24 +233,21 @@ pub(super) enum PhraseAction {
     ClearClipboard,
 }
 
-/// The phrase page's button row: Clear clipboard on the leading edge once copied;
-/// Hide and Copy while shown, or Show while masked, on the trailing edge.
+/// Keep the visibility toggle at the trailing edge so a second click hides
+/// the phrase instead of copying it.
 pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Option<PhraseAction> {
     use theme::Action;
     let clear = copied.then(|| Action::secondary("Clear clipboard"));
-    let primary = match (shown, copied) {
-        (false, _) => "Show",
-        (true, false) => "Copy",
-        (true, true) => "Copied",
-    };
-    let clicks = theme::button_bar(ui, clear, shown.then_some("Hide"), Action::primary(primary));
+    let copy = shown.then_some(if copied { "Copied" } else { "Copy" });
+    let toggle = Action::primary(if shown { "Hide" } else { "Show" });
+    let clicks = theme::button_bar(ui, clear, copy, toggle);
     if clicks.leading {
         Some(PhraseAction::ClearClipboard)
     } else if clicks.secondary {
-        Some(PhraseAction::Hide)
+        Some(PhraseAction::Copy)
     } else if clicks.default {
         Some(if shown {
-            PhraseAction::Copy
+            PhraseAction::Hide
         } else {
             PhraseAction::Show
         })

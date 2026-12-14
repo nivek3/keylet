@@ -1,7 +1,6 @@
 use super::{
-    MIN_RECOVERY_CARD_HEIGHT, PendingNavigation, Stage, WalletApp,
+    PendingNavigation, Stage, WalletApp,
     accounts::WalletSnippetLang,
-    phrase_card,
     signers::{SignerSnippetLang, signer_subtitle},
 };
 use crate::{
@@ -13,9 +12,21 @@ use std::time::Instant;
 
 const FOCUS_SEARCH: &str = "focus-wallet-search";
 
+const SEARCH_ID: &str = "wallet-search";
+
+fn clear_query(search: &mut String) {
+    search.clear();
+    // AppKit keeps preedit text independently of the egui field.
+    crate::macos::discard_marked_text();
+}
+
+fn reset_search_editor(ctx: &egui::Context) {
+    egui::text_edit::TextEditState::default().store(ctx, Id::new(SEARCH_ID));
+}
+
 fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
     let p = theme::palette(ui);
-    let search_id = Id::new("wallet-search");
+    let search_id = Id::new(SEARCH_ID);
     let background = ui.interact(
         egui::Rect::from_min_size(
             ui.available_rect_before_wrap().min,
@@ -38,7 +49,7 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
             ui.horizontal(|ui| {
                 theme::search_icon(ui);
                 let mut cleared = false;
-                let edit = if search.is_empty() {
+                let mut edit = if search.is_empty() {
                     ui.add(
                         egui::TextEdit::singleline(search)
                             .id(search_id)
@@ -74,7 +85,9 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
                             .ctx()
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
                 {
-                    search.clear();
+                    clear_query(search);
+                    reset_search_editor(ui.ctx());
+                    edit.mark_changed();
                 }
                 edit
             })
@@ -157,7 +170,8 @@ impl WalletApp {
 
     fn signer_rows(&mut self, ui: &mut egui::Ui) {
         let selected = match (&self.selected_signer, self.stage) {
-            (Some(name), Stage::Signers | Stage::DeleteSigner) => Some(name.as_str()),
+            (_, Stage::Signers) => self.selected_signer_entry().map(|s| s.name.as_str()),
+            (Some(name), Stage::DeleteSigner) => Some(name.as_str()),
             _ => None,
         };
         let mut clicked = None;
@@ -188,11 +202,11 @@ impl WalletApp {
         self.stage = Stage::Welcome;
     }
 
-    fn empty_state(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn empty_state(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
         ui.add_space((ui.available_height() * 0.22).clamp(24.0, 120.0));
         ui.vertical_centered(|ui| {
-            let empty = self.wallets.is_empty();
+            let empty = self.search.trim().is_empty();
             ui.label(
                 RichText::new(if empty { "No Wallets" } else { "No Results" })
                     .font(theme::medium_font(20.0)),
@@ -202,7 +216,10 @@ impl WalletApp {
                 "Create a new wallet, import an existing seed phrase, or add a local signer."
                     .to_owned()
             } else {
-                format!("No wallets match \u{201c}{}\u{201d}.", self.search.trim())
+                format!(
+                    "No wallets or local signers match \u{201c}{}\u{201d}.",
+                    self.search.trim()
+                )
             };
             ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
             if empty {
@@ -287,7 +304,6 @@ impl WalletApp {
             self.wipe_draft();
             self.name.clone_from(&entry.name);
             self.selected_wallet = Some(entry.name.clone());
-            self.recovery_card_height = MIN_RECOVERY_CARD_HEIGHT;
             self.message.clear();
             self.stage = Stage::ViewPhrase;
             return;
@@ -299,18 +315,6 @@ impl WalletApp {
             self.confirm_delete(vec![entry.name.clone()]);
         }
         ui.add_space(12.0);
-    }
-
-    /// Draws the phrase card and reports a click on the masked placeholders.
-    pub(super) fn recovery_card(&mut self, ui: &mut egui::Ui) -> bool {
-        let focused = ui.ctx().input(|input| input.focused);
-        let phrase = self.revealed.visible(Instant::now(), focused);
-        let shown = phrase.is_some();
-        let card = phrase_card(ui, phrase, self.recovery_card_height);
-        if shown {
-            self.recovery_card_height = card.rect.height();
-        }
-        !shown && card.clicked()
     }
 
     pub(super) fn open_settings(&mut self) {
@@ -502,6 +506,37 @@ impl WalletApp {
         });
     }
 
+    pub(super) fn clear_search(&mut self) {
+        if !self.search.is_empty() {
+            clear_query(&mut self.search);
+            // Navigation can clear the query after the sidebar has rendered.
+            self.reset_search_editor = true;
+        }
+    }
+
+    fn sync_search_selection(&mut self) {
+        if self.search.trim().is_empty() || !matches!(self.stage, Stage::Wallets | Stage::Signers) {
+            return;
+        }
+        let wallet = self.selected_entry();
+        let signer = self.selected_signer_entry();
+        // Keep the current category for mixed or empty results. Remember the
+        // displayed entry so clearing the filter doesn't select a different one.
+        if let Some(entry) = signer
+            && (self.stage == Stage::Signers || wallet.is_none())
+        {
+            if self.selected_signer.as_ref() != Some(&entry.name) {
+                self.selected_signer = Some(entry.name.clone());
+            }
+            self.stage = Stage::Signers;
+        } else if let Some(entry) = wallet {
+            if self.selected_wallet.as_ref() != Some(&entry.name) {
+                self.selected_wallet = Some(entry.name.clone());
+            }
+            self.stage = Stage::Wallets;
+        }
+    }
+
     fn wallet_sidebar(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
         toolbar_row(ui, "sidebar-toolbar", |ui| {
@@ -510,10 +545,14 @@ impl WalletApp {
             });
         });
         ui.add_space(6.0);
+        if std::mem::take(&mut self.reset_search_editor) {
+            reset_search_editor(ui.ctx());
+        }
         if wallet_search(ui, &mut self.search).changed() {
             self.revealed.clear();
             self.clipboard.clear();
         }
+        self.sync_search_selection();
         ui.add_space(12.0);
         egui::ScrollArea::vertical()
             .id_salt("wallet-list")
@@ -529,7 +568,7 @@ impl WalletApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(self.wallets.len().to_string())
+                            RichText::new(self.visible_wallets().count().to_string())
                                 .size(11.0)
                                 .color(p.muted),
                         );
@@ -549,7 +588,7 @@ impl WalletApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(self.signers.len().to_string())
+                            RichText::new(self.visible_signers().count().to_string())
                                 .size(11.0)
                                 .color(p.muted),
                         );
@@ -667,13 +706,23 @@ impl WalletApp {
                     }
                     self.wallet_sidebar(ui);
                 });
+        } else {
+            self.sync_search_selection();
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.canvas))
             .show_inside(ui, |ui| {
                 self.content_toolbar(ui);
-                let toast_remaining = self.clipboard.remaining(Instant::now());
-                let status_toast = self.status_toast.as_ref().map(|(msg, _)| msg.clone());
+                // The phrase page has its own inline countdown and clear action.
+                let toast_remaining = self
+                    .clipboard
+                    .remaining(Instant::now())
+                    .filter(|_| self.stage != Stage::ViewPhrase);
+                let status_toast = self
+                    .status_toast
+                    .as_ref()
+                    .filter(|_| self.stage != Stage::ViewPhrase)
+                    .map(|(msg, _)| msg.clone());
                 let has_toast = toast_remaining.is_some() || status_toast.is_some();
                 let toast_reserve = if has_toast { 40.0 } else { 0.0 };
                 let body_height = (ui.available_height() - toast_reserve).max(80.0);
@@ -829,10 +878,61 @@ mod tests {
             if expanded {
                 assert_eq!(
                     ctx.memory(eframe::egui::Memory::focused),
-                    Some(Id::new("wallet-search"))
+                    Some(Id::new(SEARCH_ID))
                 );
             }
         }
+    }
+
+    #[test]
+    fn clearing_search_resets_pending_composition() {
+        use egui::{Event, ImeEvent};
+
+        let ctx = test_ui::context();
+        let mut search = String::new();
+        let screen = || test_ui::screen(240.0, 120.0);
+        let draw = |input, search: &mut String| {
+            test_ui::panel(&ctx, input, |ui| {
+                wallet_search(ui, search);
+            })
+        };
+        let compose = |text: &str| {
+            let mut input = screen();
+            input.events.extend([
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit(text.into())),
+            ]);
+            input
+        };
+        let focus = || ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
+        focus();
+        draw(screen(), &mut search);
+        draw(compose("pe"), &mut search);
+        assert_eq!(search, "pe");
+        let output = draw(screen(), &mut search);
+        let clear = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if (circle.radius - 6.5).abs() < f32::EPSILON => {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .expect("search clear button");
+        let mut click = screen();
+        test_ui::click(&mut click, clear);
+        draw(click, &mut search);
+        assert_eq!(search, "");
+        let state = egui::text_edit::TextEditState::load(&ctx, Id::new(SEARCH_ID)).unwrap();
+        assert!(
+            state.cursor.char_range().is_none(),
+            "preedit selection should be reset"
+        );
+        focus();
+        draw(screen(), &mut search);
+        draw(compose("z"), &mut search);
+        assert_eq!(search, "z");
     }
 
     #[test]

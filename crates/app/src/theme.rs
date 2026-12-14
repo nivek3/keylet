@@ -980,7 +980,7 @@ pub fn detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Response 
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.add_space(5.0);
-            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).wrap());
+            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
             ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
         });
     })
@@ -995,7 +995,7 @@ pub fn signer_detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Re
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.add_space(5.0);
-            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).wrap());
+            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
             ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
         });
     })

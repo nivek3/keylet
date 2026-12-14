@@ -166,7 +166,11 @@ impl WalletApp {
 
     pub(super) fn signer_detail(&mut self, ui: &mut egui::Ui) {
         let Some(entry) = self.selected_signer_entry().cloned() else {
-            self.signer_empty_state(ui);
+            if self.search.trim().is_empty() {
+                self.signer_empty_state(ui);
+            } else {
+                self.empty_state(ui);
+            }
             return;
         };
         let subtitle = detail_subtitle(&entry);

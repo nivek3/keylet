@@ -163,7 +163,7 @@ impl WalletApp {
         };
         self.message = saved_message(indexed, output);
         self.stage = Stage::Success;
-        self.search.clear();
+        self.clear_search();
         self.selected_wallet = Some(self.name.clone());
         self.cli_result.set(Some(output));
         Ok(())

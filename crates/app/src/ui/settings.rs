@@ -105,7 +105,7 @@ impl WalletApp {
             theme::footnote_tinted(
                 ui,
                 &format!(
-                    "Signer window active ({signer_min} min): once authenticated, a running signer session can sign any payload without prompting until the timer expires."
+                    "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
                 ),
                 p.amber,
             );

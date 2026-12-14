@@ -14,7 +14,7 @@ use core_foundation::{
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSColor, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSPasteboard,
+    NSEventModifierFlags, NSPasteboard, NSTextInputContext,
 };
 use objc2_foundation::{NSBundle, NSString};
 use objc2_local_authentication::LAContext;
@@ -912,12 +912,29 @@ impl Drop for SecureInput {
     }
 }
 
+/// Cancel the input method's preedit buffer as well as the widget's local text.
+pub fn discard_marked_text() {
+    if let Some(mtm) = MainThreadMarker::new()
+        && let Some(context) = NSTextInputContext::currentInputContext(mtm)
+    {
+        context.discardMarkedText();
+    }
+}
+
 pub struct Clipboard {
     board: Retained<NSPasteboard>,
     expiry: Option<(Instant, isize)>,
 }
 
 impl Clipboard {
+    #[cfg(test)]
+    pub fn isolated() -> Self {
+        Self {
+            board: NSPasteboard::pasteboardWithUniqueName(),
+            expiry: None,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             board: NSPasteboard::generalPasteboard(),

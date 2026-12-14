@@ -10,8 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub(super) const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
 pub(super) const SEED_CLIPBOARD_NOTICE: &str =
     "Clears after 60s while open. Other apps may keep a copy.";
-/// The phrase card starts at its content's height, then keeps its revealed height so
-/// hiding the words never moves the actions below.
+/// Setup cards grow with their contents.
 pub(super) const MIN_RECOVERY_CARD_HEIGHT: f32 = 0.0;
 /// Height the word grid's rows are sized against.
 const WORD_GRID_HEIGHT: f32 = 156.0;
@@ -141,7 +140,15 @@ pub(super) fn recovery_words(
     let word_width = (cell_width - cell_padding.sum().x).max(60.0);
     let rows = phrase.split_whitespace().count().div_ceil(columns).max(1) as f32;
     let row_gap = 6.0;
-    let row_height = ((min_height - (rows - 1.0) * row_gap) / rows).clamp(24.0, 32.0);
+    let gaps = (rows - 1.0) * row_gap;
+    let row_height = if min_height > 0.0 {
+        let height = ((min_height - gaps) / rows).floor().clamp(24.0, 44.0);
+        ui.add_space(((min_height - rows * height - gaps) / 2.0).max(0.0));
+        height
+    } else {
+        // Creation and backup use compact, content-sized rows.
+        ((WORD_GRID_HEIGHT - gaps) / rows).clamp(24.0, 32.0)
+    };
     let p = theme::palette(ui);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, row_gap);
@@ -203,8 +210,9 @@ pub(super) fn phrase_card(ui: &mut egui::Ui, phrase: Option<&str>, height: f32) 
         .inner_margin(padding)
         .show(ui, |ui| {
             ui.set_width((width - inset.x).max(0.0));
-            ui.set_min_height((height - inset.y).max(0.0));
-            recovery_words(ui, words, WORD_GRID_HEIGHT, color);
+            let grid_height = (height - inset.y).max(0.0);
+            ui.set_min_height(grid_height);
+            recovery_words(ui, words, grid_height, color);
         })
         .response;
     if phrase.is_some() {
@@ -290,46 +298,64 @@ impl WalletApp {
     ) {
         let name = self.name.clone();
         let now = Instant::now();
-        let shown = self.revealed.visible(now, focused).is_some();
-        let remaining = shown.then(|| self.revealed.remaining(now)).flatten();
+        let remaining = self.revealed.remaining(now);
+        let phrase = self.revealed.visible(now, focused);
+        let shown = phrase.is_some();
+        let remaining = remaining.filter(|_| shown);
         let subtitle = match remaining {
-            Some(rem) => format!("Seed Phrase · Hides in {}s", rem.as_secs()),
+            Some(rem) => format!(
+                "Seed Phrase · {} words · Hides in {}s",
+                phrase.unwrap_or_default().split_whitespace().count(),
+                rem.as_secs()
+            ),
             None => "Seed Phrase".into(),
         };
         theme::detail_header(ui, &name, &subtitle);
         ui.add_space(14.0);
         let card_clicked = theme::group(ui, |ui| {
-            let clicked = self.recovery_card(ui);
+            // Leave room for the progress line, actions and a two-line notice.
+            // Only the words scroll, even on the first reveal of a 24-word phrase.
+            let height = (ui.available_height() - 118.0).clamp(100.0, 222.0);
+            let mut words = egui::ScrollArea::vertical()
+                .id_salt("phrase-words")
+                .max_height(height)
+                .auto_shrink([false, false]);
+            if !shown {
+                words = words.vertical_scroll_offset(0.0);
+            }
+            let card = words.show(ui, |ui| phrase_card(ui, phrase, height)).inner;
             // Always reserve the progress hairline space so buttons stay stationary on reveal/hide.
             egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: 14,
                     right: 14,
-                    top: 0,
+                    top: 6,
                     bottom: 10,
                 })
                 .show(ui, |ui| {
                     theme::progress_hairline(ui, remaining.map(|rem| rem.as_secs()), 60);
                 });
-            clicked
+            !shown && card.clicked()
         })
         .inner;
-        theme::footnote(
-            ui,
-            "Anyone with these words can take your funds. Hides automatically when inactive.",
-        );
         ui.add_space(14.0);
-        let copied = self.clipboard.has_copy();
-        let action = phrase_actions(ui, shown, copied);
-        if copied {
-            let notice = theme::footnote(ui, SEED_CLIPBOARD_NOTICE);
-            let scroll = Id::new("scroll-seed-notice");
-            if ui
-                .data_mut(|data| data.remove_temp::<bool>(scroll))
-                .unwrap_or(false)
-            {
-                notice.scroll_to_me(None);
-            }
+        let clipboard = self.clipboard.remaining(now);
+        let action = phrase_actions(ui, shown, clipboard.is_some());
+        if !self.message.is_empty() {
+            theme::footnote_tinted(ui, &self.message, theme::palette(ui).danger_ink);
+        } else if let Some(time) = clipboard {
+            theme::footnote(
+                ui,
+                &format!(
+                    "Clipboard clears in {}s while open. Other apps may keep a copy.",
+                    time.as_secs()
+                ),
+            );
+        } else {
+            theme::footnote(
+                ui,
+                "Anyone with these words can take your funds. Hides automatically when inactive.",
+            );
         }
         let (show, copy, hide, clear) = (
             card_clicked || action == Some(PhraseAction::Show),
@@ -351,9 +377,6 @@ impl WalletApp {
                 Ok(()) => {
                     self.copied = Some("Seed phrase");
                     self.message.clear();
-                    ui.data_mut(|data| {
-                        data.insert_temp(Id::new("scroll-seed-notice"), true);
-                    });
                     ctx.request_repaint();
                 }
                 Err(_) => self.message = SEED_COPY_ERROR.into(),

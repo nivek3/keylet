@@ -16,7 +16,9 @@ use crate::{
     },
 };
 use eframe::egui::{self, Event, ViewportCommand};
-use phrase::{BackupConfirmation, MIN_RECOVERY_CARD_HEIGHT, PhraseReveal, phrase_card};
+use phrase::{BackupConfirmation, PhraseReveal};
+#[cfg(test)]
+use phrase::{MIN_RECOVERY_CARD_HEIGHT, phrase_card};
 use setup::{curve_selector, discard_wallet_dialog};
 use std::{
     cell::Cell,
@@ -115,7 +117,6 @@ struct WalletApp {
     no_passphrase: bool,
     pending: Option<PendingWallet>,
     revealed: PhraseReveal,
-    recovery_card_height: f32,
     public_key: String,
     identifier: String,
     message: String,
@@ -130,6 +131,7 @@ struct WalletApp {
     wallets: Vec<WalletSummary>,
     signers: Vec<SignerSummary>,
     search: String,
+    reset_search_editor: bool,
     selected_wallet: Option<String>,
     selected_signer: Option<String>,
     account_view: accounts::AccountView,
@@ -248,9 +250,10 @@ impl WalletApp {
             self.wipe_draft();
         }
         self.message.clear();
-        self.stage = previous;
         if previous == Stage::Wallets {
             self.show_wallets();
+        } else {
+            self.stage = previous;
         }
     }
 
@@ -281,7 +284,7 @@ impl WalletApp {
                         .iter()
                         .any(|w| w.name == name && w.matches(&self.search))
                 {
-                    self.search.clear();
+                    self.clear_search();
                 }
                 self.selected_wallet = Some(name);
             }
@@ -293,7 +296,7 @@ impl WalletApp {
                         .iter()
                         .any(|s| s.name == name && s.matches(&self.search))
                 {
-                    self.search.clear();
+                    self.clear_search();
                 }
                 self.selected_signer = Some(name);
                 self.stage = Stage::Signers;
@@ -309,6 +312,10 @@ impl WalletApp {
     }
 
     fn show_wallets(&mut self) {
+        // A signer-only filter would immediately redirect Settings back to Signers.
+        if self.stage == Stage::Settings && self.selected_entry().is_none() {
+            self.clear_search();
+        }
         self.return_to_wallets();
         self.wallets.clear();
         self.signers.clear();
@@ -441,8 +448,10 @@ impl WalletApp {
                 }
             }
         }
-        if !matches!(self.stage, Stage::Fatal | Stage::Wallets | Stage::Signers)
-            && !self.message.is_empty()
+        if !matches!(
+            self.stage,
+            Stage::Fatal | Stage::Wallets | Stage::Signers | Stage::ViewPhrase
+        ) && !self.message.is_empty()
         {
             let p = theme::palette(ui);
             ui.add_space(12.0);
@@ -462,38 +471,46 @@ impl WalletApp {
             ui.colored_label(p.danger_ink, &self.message);
             ui.add_space(8.0);
         }
-        page_scroll(self.stage).show(ui, |ui| {
-            let max_width = match self.stage {
-                Stage::Wallets | Stage::Signers | Stage::ViewPhrase => 720.0,
-                Stage::Delete | Stage::DeleteSigner | Stage::Settings | Stage::NewSigner => 540.0,
-                Stage::Reveal | Stage::Backup => 560.0,
-                _ => 460.0,
-            };
-            let width = ui.available_width().min(max_width);
-            ui.vertical_centered(|ui| {
-                ui.set_width(width);
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    // Wallet and signer pages draw their own header with an icon.
-                    if !matches!(
-                        self.stage,
-                        Stage::Wallets
-                            | Stage::Signers
-                            | Stage::ViewPhrase
-                            | Stage::Delete
-                            | Stage::DeleteSigner
-                    ) {
-                        let wallet = match self.stage {
-                            Stage::Success => Some(self.name.as_str()),
-                            Stage::Secrets if self.session == Session::Import => {
-                                Some(self.name.as_str())
-                            }
-                            _ => None,
-                        };
-                        theme::page_header(ui, self.title(), wallet);
-                    }
-                    let has_pending = self.pending_navigation.is_some();
-                    self.content(ui, ctx, focused && !has_pending);
-                });
+        // The phrase page scrolls only its word grid. Its header and controls
+        // must stay anchored even when an error is displayed.
+        if self.stage == Stage::ViewPhrase {
+            self.page_body(ui, ctx, focused);
+        } else {
+            page_scroll(self.stage).show(ui, |ui| self.page_body(ui, ctx, focused));
+        }
+    }
+
+    fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let max_width = match self.stage {
+            Stage::Wallets | Stage::Signers | Stage::ViewPhrase => 720.0,
+            Stage::Delete | Stage::DeleteSigner | Stage::Settings | Stage::NewSigner => 540.0,
+            Stage::Reveal | Stage::Backup => 560.0,
+            _ => 460.0,
+        };
+        let width = ui.available_width().min(max_width);
+        ui.vertical_centered(|ui| {
+            ui.set_width(width);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                // Wallet and signer pages draw their own header with an icon.
+                if !matches!(
+                    self.stage,
+                    Stage::Wallets
+                        | Stage::Signers
+                        | Stage::ViewPhrase
+                        | Stage::Delete
+                        | Stage::DeleteSigner
+                ) {
+                    let wallet = match self.stage {
+                        Stage::Success => Some(self.name.as_str()),
+                        Stage::Secrets if self.session == Session::Import => {
+                            Some(self.name.as_str())
+                        }
+                        _ => None,
+                    };
+                    theme::page_header(ui, self.title(), wallet);
+                }
+                let has_pending = self.pending_navigation.is_some();
+                self.content(ui, ctx, focused && !has_pending);
             });
         });
     }
@@ -617,7 +634,6 @@ pub fn run(
         no_passphrase: false,
         pending: None,
         revealed: PhraseReveal::default(),
-        recovery_card_height: MIN_RECOVERY_CARD_HEIGHT,
         public_key: String::new(),
         identifier: String::new(),
         message: String::new(),
@@ -632,6 +648,7 @@ pub fn run(
         wallets: Vec::new(),
         signers: Vec::new(),
         search: String::new(),
+        reset_search_editor: false,
         selected_wallet: None,
         selected_signer: None,
         account_view: accounts::AccountView::default(),
@@ -709,7 +726,7 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
-    use super::phrase::{SEED_CLIPBOARD_NOTICE, backup_fields, phrase_actions, recovery_words};
+    use super::phrase::{backup_fields, phrase_actions, recovery_words};
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
@@ -724,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_settings_does_not_inherit_seed_phrase_scroll() {
+    fn opening_settings_does_not_inherit_backup_scroll() {
         let ctx = test_ui::context();
         let render_page = |stage, scroll| {
             let mut input = test_ui::screen(304.0, 344.0);
@@ -742,7 +759,7 @@ mod tests {
             test_ui::panel(&ctx, input, |ui| {
                 page_scroll(stage).show(ui, |ui| {
                     top = ui.label("Page heading").rect.top();
-                    if stage == Stage::ViewPhrase {
+                    if stage == Stage::Backup {
                         ui.allocate_space(egui::vec2(1.0, 600.0));
                     }
                 });
@@ -750,11 +767,11 @@ mod tests {
             top
         };
         let settings_top = render_page(Stage::Settings, false);
-        let phrase_top = render_page(Stage::ViewPhrase, false);
+        let backup_top = render_page(Stage::Backup, false);
         for _ in 0..8 {
-            render_page(Stage::ViewPhrase, true);
+            render_page(Stage::Backup, true);
         }
-        assert!(render_page(Stage::ViewPhrase, false) < phrase_top);
+        assert!(render_page(Stage::Backup, false) < backup_top);
         // The same page must lay out at exactly the same offset.
         assert_eq!(
             render_page(Stage::Settings, false).to_bits(),
@@ -1151,53 +1168,141 @@ mod tests {
     }
 
     #[test]
-    fn copied_seed_phrase_notice_is_visible_at_supported_sizes() {
-        for (width, height, words, scroll) in [
-            (392.0, 420.0, 12, true),
-            (560.0, 560.0, 12, false),
-            (760.0, 560.0, 12, false),
-            (560.0, 420.0, 24, true),
+    fn phrase_controls_stay_visible_through_reveal_scroll_copy_and_hide() {
+        for (w, h, sidebar) in [
+            (660.0, 440.0, 214.0),
+            (660.0, 440.0, 280.0),
+            (920.0, 640.0, 300.0),
         ] {
-            let ctx = test_ui::context();
-            let mut visible = false;
-            for frame in 0..if scroll { 24 } else { 1 } {
-                test_ui::padded_panel(
-                    &ctx,
-                    test_ui::screen(width + 48.0, height),
-                    theme::PAGE_MARGIN,
-                    |ui| {
-                        let page = page_scroll(Stage::ViewPhrase).show(ui, |ui| {
-                            theme::detail_header(ui, &"wallet-name-".repeat(5), "Seed phrase");
-                            ui.add_space(14.0);
-                            theme::group(ui, |ui| {
-                                phrase_card(
-                                    ui,
-                                    Some(&"abstract ".repeat(words)),
-                                    MIN_RECOVERY_CARD_HEIGHT,
-                                )
-                            });
-                            theme::footnote(ui, "Keep your screen private.");
-                            ui.add_space(14.0);
-                            phrase_actions(ui, true, true);
-                            let notice = theme::footnote(ui, SEED_CLIPBOARD_NOTICE);
-                            if scroll && frame == 0 {
-                                notice.scroll_to_me(None);
-                            }
-                            notice.rect
-                        });
-                        assert!(page.content_size.x <= width + 0.5);
-                        visible = page.inner_rect.contains_rect(page.inner);
-                    },
-                );
-                if visible {
-                    break;
+            for count in [12, 24] {
+                let ctx = test_ui::context();
+                ctx.data_mut(|data| {
+                    data.insert_persisted(
+                        Id::new("wallet-sidebar"),
+                        egui::containers::panel::PanelState {
+                            rect: egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(sidebar, h),
+                            ),
+                        },
+                    );
+                });
+                let mut app = test_app();
+                app.stage = Stage::ViewPhrase;
+                app.name = "W".repeat(64);
+                let draw = |app: &mut WalletApp, input| {
+                    test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+                };
+                let screen = || test_ui::screen(w, h);
+                app.show_toast("Settings saved");
+                let masked = draw(&mut app, screen());
+                let toggle = test_ui::text_rect(&masked, "Show").center();
+                app.status_toast = None;
+                app.message = "Seed phrase not shown (AUTHENTICATION_FAILED).".into();
+                let error = draw(&mut app, screen());
+                assert!(test_ui::text_rect(&error, &app.message).bottom() <= h);
+                assert!(test_ui::text_rect(&error, "Show").contains(toggle));
+                app.message.clear();
+                app.revealed.show("example ".repeat(count), Instant::now());
+                let mut out = draw(&mut app, screen());
+                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                if count == 24 {
+                    let mut scroll = screen();
+                    scroll.events.extend([
+                        Event::PointerMoved(egui::pos2(400.0, 220.0)),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -400.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    draw(&mut app, scroll);
+                    for _ in 0..24 {
+                        out = draw(&mut app, screen());
+                    }
+                    assert!(test_ui::text_rect(&out, "24").bottom() < toggle.y);
                 }
+                let mut click = screen();
+                test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
+                draw(&mut app, click);
+                out = draw(&mut app, screen());
+                let clear = test_ui::text_rect(&out, "Clear clipboard");
+                assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
+                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                assert!(
+                    out.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.text().starts_with("Clipboard clears")
+                            && t.pos.y + t.galley.size().y <= h)
+                    }),
+                    "clipboard notice must fit at {w} × {h}"
+                );
+                let mut hide = screen();
+                test_ui::click(&mut hide, toggle);
+                draw(&mut app, hide);
+                assert!(test_ui::text_rect(&draw(&mut app, screen()), "Show").contains(toggle));
+                app.clipboard.clear();
             }
-            assert!(
-                visible,
-                "{words} words at {width} × {height}: notice outside the viewport"
-            );
         }
+    }
+
+    #[test]
+    fn search_shows_matching_category_without_leaving_forms() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.wallets.push(WalletSummary {
+            name: "trading".into(),
+            ..Default::default()
+        });
+        app.signers.push(SignerSummary {
+            name: "bot".into(),
+            curve: None,
+            public_key: None,
+            address: None,
+            origin: None,
+        });
+        let mut first = app.signers[0].clone();
+        "alpha".clone_into(&mut first.name);
+        app.signers.insert(0, first);
+        for (query, stage) in [
+            ("t", Stage::Wallets),
+            ("bot", Stage::Signers),
+            ("", Stage::Signers),
+            ("t", Stage::Signers),
+            ("missing", Stage::Signers),
+            ("", Stage::Signers),
+            ("trading", Stage::Wallets),
+            ("missing", Stage::Wallets),
+            ("bot", Stage::Signers),
+        ] {
+            query.clone_into(&mut app.search);
+            let out = test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+                app.wallet_browser(ui, &ctx, true);
+            });
+            assert_eq!(app.stage, stage, "{query}");
+            if query == "missing" {
+                test_ui::text_rect(&out, "No Results");
+            } else if stage == Stage::Signers {
+                assert_eq!(
+                    app.selected_signer_entry().map(|s| s.name.as_str()),
+                    Some("bot")
+                );
+            }
+        }
+        app.stage = Stage::Settings;
+        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+            app.wallet_browser(ui, &ctx, true);
+        });
+        assert_eq!(app.stage, Stage::Settings);
+        app.navigate_back();
+        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+            app.wallet_browser(ui, &ctx, true);
+        });
+        assert_eq!(app.stage, Stage::Wallets);
+        assert!(
+            app.search.is_empty(),
+            "leaving Settings should keep the wallet homepage visible"
+        );
     }
 
     #[test]
@@ -1227,6 +1332,16 @@ mod tests {
         reveal.clear();
         assert!(reveal.phrase.is_empty());
         assert!(reveal.visible(now, true).is_none());
+    }
+
+    #[test]
+    fn wide_backup_keeps_three_compact_rows() {
+        let ctx = test_ui::context();
+        test_ui::padded_panel(&ctx, test_ui::screen(560.0, 440.0), 0, |ui| {
+            let card = phrase_card(ui, Some(&"example ".repeat(12)), MIN_RECOVERY_CARD_HEIGHT);
+            // Three 32-point rows, two 6-point gaps and 14 points of padding per side.
+            assert!(card.rect.height() <= 136.5, "{:?}", card.rect);
+        });
     }
 
     #[test]
@@ -1432,7 +1547,6 @@ mod tests {
             no_passphrase: false,
             pending: None,
             revealed: PhraseReveal::default(),
-            recovery_card_height: MIN_RECOVERY_CARD_HEIGHT,
             public_key: String::new(),
             identifier: String::new(),
             message: String::new(),
@@ -1440,13 +1554,14 @@ mod tests {
             signer_authentication_minutes: String::new(),
             cached_node_ttl: None,
             cached_signer_ttl: None,
-            clipboard: Clipboard::new(),
+            clipboard: Clipboard::isolated(),
             clipboard_gate: ClipboardGate::noop(),
             secure_input: SecureInput::new(),
             session: Session::Browse,
             wallets: Vec::new(),
             signers: Vec::new(),
             search: String::new(),
+            reset_search_editor: false,
             selected_wallet: None,
             selected_signer: None,
             account_view: accounts::AccountView::default(),
@@ -1457,6 +1572,56 @@ mod tests {
             pending_navigation: None,
             deletion: None,
             cli_result: Rc::new(Cell::new(None)),
+        }
+    }
+
+    #[test]
+    fn returning_from_settings_resets_search_preedit() {
+        for escape in [false, true] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.signers.push(SignerSummary {
+                name: "peng".into(),
+                curve: None,
+                public_key: None,
+                address: None,
+                origin: None,
+            });
+            let screen = || test_ui::screen(920.0, 640.0);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true));
+            };
+            let search = Id::new("wallet-search");
+            let compose = |app: &mut WalletApp, text: &str| {
+                ctx.memory_mut(|memory| memory.request_focus(search));
+                draw(app, screen());
+                let mut input = screen();
+                input.events.extend([
+                    Event::Ime(egui::ImeEvent::Enabled),
+                    Event::Ime(egui::ImeEvent::Preedit(text.into())),
+                ]);
+                draw(app, input);
+                assert_eq!(app.search, text);
+            };
+            draw(&mut app, screen());
+            compose(&mut app, "pe");
+            assert_eq!(app.stage, Stage::Signers);
+            ctx.memory_mut(|memory| memory.surrender_focus(search));
+            app.open_settings();
+            draw(&mut app, screen());
+            let mut back = screen();
+            if escape {
+                test_ui::press(&mut back, egui::Key::Escape);
+            } else {
+                test_ui::click(&mut back, egui::pos2(239.0, 19.0));
+            }
+            draw(&mut app, back);
+            draw(&mut app, screen());
+            assert_eq!(app.stage, Stage::Wallets);
+            assert_eq!(app.search, "");
+            let state = egui::text_edit::TextEditState::load(&ctx, search).unwrap();
+            assert!(state.cursor.char_range().is_none(), "stale search cursor");
+            compose(&mut app, "z");
         }
     }
 

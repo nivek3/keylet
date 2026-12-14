@@ -2,14 +2,33 @@ use super::{WalletApp, curve_selector, setup::path_label};
 use crate::catalog::Catalog;
 use crate::{
     macos,
-    model::{Curve, ETH_DERIVATION_PATH, KeyRequest, Result, WalletError, WalletSummary},
+    model::{
+        Curve, ETH_DERIVATION_PATH, KeyRequest, Result, WalletError, WalletSummary, account_path,
+    },
     theme,
 };
 use eframe::egui;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AccountsViewMode {
+    #[default]
+    Compact,
+    AllCached,
+    Custom,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum WalletSnippetLang {
+    #[default]
+    Node,
+    Python,
+}
+
 pub(super) struct AccountView {
     wallet: String,
     curve: Curve,
+    mode: AccountsViewMode,
+    selected_cached_index: u32,
     full_path: bool,
     index: String,
     path: String,
@@ -25,6 +44,8 @@ impl Default for AccountView {
         Self {
             wallet: String::new(),
             curve: Curve::Secp256k1,
+            mode: AccountsViewMode::Compact,
+            selected_cached_index: 0,
             full_path: false,
             index: "0".into(),
             path: ETH_DERIVATION_PATH.into(),
@@ -114,8 +135,9 @@ impl AccountView {
                 // Shown even before editing so the index's meaning is clear; reserves
                 // its line when invalid so the action below never moves.
                 let text = request.as_ref().map_or("", |request| request.path.as_str());
+                let p = theme::palette(ui);
                 ui.add(
-                    egui::Label::new(egui::RichText::new(text).monospace().color(theme::MUTED))
+                    egui::Label::new(egui::RichText::new(text).monospace().color(p.muted))
                         .truncate(),
                 );
             }
@@ -166,6 +188,161 @@ impl AccountView {
             .into();
         }
         request
+    }
+
+    fn show_cached_rows(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<KeyRequest> {
+        let accounts: &[String] = match self.curve {
+            Curve::Secp256k1 => &self.cached.ethereum_accounts,
+            Curve::Ed25519 => &self.cached.solana_accounts,
+        };
+        if accounts.is_empty() {
+            theme::field_row(
+                ui,
+                "Accounts",
+                theme::RowValue::Muted("Not synced — use Sync from Keychain"),
+                None,
+            );
+            theme::group_separator(ui);
+            if theme::disclosure_row(ui, "Custom Derivation Path…", None, true).clicked() {
+                self.mode = AccountsViewMode::Custom;
+            }
+            return None;
+        }
+        // Compact view starts at Account 1 (Account 0 is already shown in the primary card).
+        let range: std::ops::Range<usize> = match self.mode {
+            AccountsViewMode::Compact => 1..accounts.len().min(3),
+            AccountsViewMode::AllCached | AccountsViewMode::Custom => 0..accounts.len(),
+        };
+        let mut clicked = None;
+        for (offset, idx) in range.enumerate() {
+            if offset > 0 {
+                theme::group_separator(ui);
+            }
+            let address = &accounts[idx];
+            let index = idx as u32;
+            let path = account_path(self.curve, index);
+            let is_copied = copied && self.copied.as_deref() == Some(address.as_str());
+            let row_label = format!("Account {index}");
+            if theme::address_row(ui, &row_label, address, is_copied).clicked() {
+                self.selected_cached_index = index;
+                self.index = index.to_string();
+                self.path.clone_from(&path);
+                clicked = Some(KeyRequest {
+                    name: self.wallet.clone(),
+                    curve: self.curve,
+                    path,
+                });
+            }
+        }
+        theme::group_separator(ui);
+        match self.mode {
+            AccountsViewMode::Compact => {
+                if theme::disclosure_row(ui, "Show Accounts 0–9 or Custom Path…", None, true)
+                    .clicked()
+                {
+                    self.mode = AccountsViewMode::AllCached;
+                }
+            }
+            AccountsViewMode::AllCached => {
+                if theme::disclosure_row(ui, "Custom Derivation Path…", None, true).clicked() {
+                    self.mode = AccountsViewMode::Custom;
+                }
+                theme::group_separator(ui);
+                if theme::field_row(ui, "", theme::RowValue::Muted(""), Some("Show Less")).clicked()
+                {
+                    self.mode = AccountsViewMode::Compact;
+                }
+            }
+            AccountsViewMode::Custom => {}
+        }
+        clicked
+    }
+
+    fn show_saved_chips(&mut self, ui: &mut egui::Ui) -> Option<KeyRequest> {
+        let saved: Vec<_> = self
+            .cached
+            .saved_accounts
+            .iter()
+            .filter(|item| item.curve == self.curve)
+            .cloned()
+            .collect();
+        if saved.is_empty() {
+            return None;
+        }
+        let p = theme::palette(ui);
+        ui.add_space(6.0);
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Remembered:").size(11.5).color(p.muted));
+            for item in &saved {
+                let chip_text = format!(
+                    "{} · {}",
+                    item.path,
+                    theme::abbreviate_address(&item.address)
+                );
+                let chip = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(chip_text)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.ink),
+                    )
+                    .fill(p.soft)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(6),
+                );
+                if chip.clicked() {
+                    self.full_path = true;
+                    self.path.clone_from(&item.path);
+                    clicked = Some(KeyRequest {
+                        name: self.wallet.clone(),
+                        curve: item.curve,
+                        path: item.path.clone(),
+                    });
+                }
+            }
+        });
+        clicked
+    }
+
+    pub(super) fn snippet(&self, lang: WalletSnippetLang) -> Option<String> {
+        let (use_index, index, path) = match self.mode {
+            AccountsViewMode::Compact | AccountsViewMode::AllCached => (
+                self.curve == Curve::Secp256k1,
+                self.selected_cached_index,
+                account_path(self.curve, self.selected_cached_index),
+            ),
+            AccountsViewMode::Custom => {
+                let request = self.request().ok()?;
+                let idx = if self.full_path {
+                    0
+                } else {
+                    self.index.parse::<u32>().ok()?
+                };
+                (
+                    !self.full_path && self.curve == Curve::Secp256k1,
+                    idx,
+                    request.path,
+                )
+            }
+        };
+        let curve = self.curve;
+        let wallet = &self.wallet;
+        Some(match (lang, use_index) {
+            (WalletSnippetLang::Node, true) => format!(
+                "import {{ getKeyPair }} from 'keylet';\nconst {{ privateKey }} = await getKeyPair({{\n  name: '{wallet}',\n  curve: '{curve}',\n  index: {index},\n}});"
+            ),
+            (WalletSnippetLang::Node, false) => format!(
+                "import {{ getKeyPair }} from 'keylet';\nconst {{ privateKey }} = await getKeyPair({{\n  name: '{wallet}',\n  curve: '{curve}',\n  path: \"{path}\",\n}});"
+            ),
+            (WalletSnippetLang::Python, true) => format!(
+                "from keylet import get_key_pair\npair = get_key_pair(name=\"{wallet}\", curve=\"{curve}\", index={index})"
+            ),
+            (WalletSnippetLang::Python, false) => format!(
+                "from keylet import get_key_pair\npair = get_key_pair(name=\"{wallet}\", curve=\"{curve}\", path=\"{path}\")"
+            ),
+        })
     }
 }
 
@@ -218,8 +395,36 @@ impl WalletApp {
     }
 
     pub(super) fn derived_account(&mut self, ui: &mut egui::Ui) {
+        theme::section_with_trailing(ui, "Derived Accounts", |ui| {
+            if self.account_view.mode == AccountsViewMode::Custom {
+                if theme::secondary_compact(ui, "Back to 0–9").clicked() {
+                    self.account_view.mode = AccountsViewMode::AllCached;
+                }
+            } else {
+                let prev = self.account_view.curve;
+                theme::segmented(
+                    ui,
+                    &[(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")],
+                    &mut self.account_view.curve,
+                    72.0,
+                );
+                if self.account_view.curve != prev {
+                    self.account_view.path = account_path(self.account_view.curve, 0);
+                    self.account_view.message.clear();
+                }
+            }
+        });
         let copied = self.copied == Some("Address") && self.clipboard.has_copy();
-        let action = theme::group(ui, |ui| self.account_view.show(ui, copied)).inner;
+        let action = match self.account_view.mode {
+            AccountsViewMode::Compact | AccountsViewMode::AllCached => {
+                theme::group(ui, |ui| self.account_view.show_cached_rows(ui, copied)).inner
+            }
+            AccountsViewMode::Custom => {
+                let form = theme::group(ui, |ui| self.account_view.show(ui, copied)).inner;
+                let saved = self.account_view.show_saved_chips(ui);
+                form.or(saved)
+            }
+        };
         if let Some(request) = action {
             self.account_view.message = self.copy_wallet_address(&request, "Address");
         }
@@ -550,5 +755,33 @@ mod tests {
                 .address,
             "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96"
         );
+    }
+
+    #[test]
+    fn invalid_custom_index_disables_sdk_snippet_and_legacy_cache_exposes_custom_path() {
+        let mut view = account_view();
+        view.mode = AccountsViewMode::Custom;
+        view.index = String::new();
+        assert!(view.snippet(WalletSnippetLang::Node).is_none());
+        assert!(view.snippet(WalletSnippetLang::Python).is_none());
+        view.index = "2".into();
+        let node = view.snippet(WalletSnippetLang::Node).unwrap();
+        assert!(node.contains("index: 2"));
+
+        // Legacy wallet cache without 0..9 arrays must still expose Custom Derivation Path.
+        let mut legacy = account_view();
+        legacy.mode = AccountsViewMode::Compact;
+        legacy.cached.ethereum_address = Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".into());
+        let ctx = test_ui::context();
+        let output = test_ui::panel(&ctx, test_ui::screen(560.0, 240.0), |ui| {
+            theme::group(ui, |ui| legacy.show_cached_rows(ui, false));
+        });
+        let disclosure = test_ui::text_rect(&output, "Custom Derivation Path…");
+        let mut click = test_ui::screen(560.0, 240.0);
+        test_ui::click(&mut click, disclosure.center());
+        test_ui::panel(&ctx, click, |ui| {
+            theme::group(ui, |ui| legacy.show_cached_rows(ui, false));
+        });
+        assert_eq!(legacy.mode, AccountsViewMode::Custom);
     }
 }

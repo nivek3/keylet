@@ -1,5 +1,6 @@
 use crate::model::{
-    KeyRequest, Result, SignerKey, StoredWallet, WalletError, WalletSeed, WalletSummary,
+    KeyRequest, Result, SignerKey, SignerSummary, StoredWallet, WalletError, WalletSeed,
+    WalletSummary,
 };
 use core_foundation::{
     array::CFArray,
@@ -13,7 +14,7 @@ use core_foundation::{
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSColor, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSPasteboard,
+    NSEventModifierFlags, NSPasteboard, NSTextInputContext,
 };
 use objc2_foundation::{NSBundle, NSString};
 use objc2_local_authentication::LAContext;
@@ -410,7 +411,12 @@ impl Vault {
         )
     }
 
-    pub fn insert_signer(&self, name: &str, key: &SignerKey) -> Result<()> {
+    pub fn insert_signer(
+        &self,
+        name: &str,
+        key: &SignerKey,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<()> {
         crate::model::validate_name(name)?;
         key.validate()?;
         self.insert_protected(
@@ -418,7 +424,7 @@ impl Vault {
             name,
             &format!("Keylet signer: {name}"),
             &key.encode(),
-            None,
+            fingerprint,
         )
     }
 
@@ -586,6 +592,73 @@ impl Vault {
         Ok((address, summary))
     }
 
+    /// Verifies that the cached local signer summary matches Keychain's stored fingerprint
+    /// without prompting Touch ID.
+    pub fn verified_signer(&self, cached: &SignerSummary) -> bool {
+        let context = AuthContext::new("verify a cached local signer", true);
+        let mut query = self.item_query(SIGNER_SERVICE, Some(&cached.name));
+        // SAFETY: Security exports these constants for the lifetime of the process.
+        unsafe {
+            query.push((
+                symbol(kSecReturnAttributes),
+                CFBoolean::true_value().as_CFType(),
+            ));
+            query.push((symbol(kSecUseAuthenticationContext), context.as_cf()));
+            let Ok(item) = Self::copy_item(&query) else {
+                return false;
+            };
+            let Ok(attributes) = dictionary(&item) else {
+                return false;
+            };
+            let Some(stored) = attributes
+                .find(symbol(kSecAttrGeneric))
+                .and_then(|value| value.downcast::<CFData>())
+            else {
+                return false;
+            };
+            cached.matches_fingerprint(stored.bytes())
+        }
+    }
+
+    /// Reads an authenticated local signer, carries over its origin only if the curve and
+    /// public key still match, and binds the updated fingerprint to that exact Keychain item.
+    pub fn refresh_signer(
+        &self,
+        name: &str,
+        previous: Option<&SignerSummary>,
+        context: &AuthContext,
+    ) -> Result<SignerSummary> {
+        let mut query = self.protected_data_query(SIGNER_SERVICE, name, context)?;
+        // SAFETY: Security exports these constants for the lifetime of the process.
+        unsafe {
+            query.push((
+                symbol(kSecReturnPersistentRef),
+                CFBoolean::true_value().as_CFType(),
+            ));
+        }
+        let item = dictionary(&Self::copy_item(&query)?).map_err(|_| WalletError::Corrupt)?;
+        // SAFETY: the item dictionary owns the returned value.
+        let data = item
+            .find(unsafe { symbol(kSecValueData) })
+            .ok_or(WalletError::Corrupt)?;
+        let key = Self::decode_signer(&data)?;
+        let (public_key, _) = key.public_key_and_address()?;
+        let origin = SignerSummary::carry_origin(previous, key.curve, &public_key);
+        let summary = SignerSummary::from_key(name, &key, origin)?;
+        let target = Self::persistent_item_query(&item, context)?;
+        let digest = CFData::from_buffer(&summary.fingerprint()?);
+        // SAFETY: both dictionaries retain their values for the duration of SecItemUpdate.
+        unsafe {
+            let attributes =
+                Dict::from_CFType_pairs(&[(symbol(kSecAttrGeneric), digest.as_CFType())]);
+            status(SecItemUpdate(
+                target.as_concrete_TypeRef(),
+                attributes.as_concrete_TypeRef(),
+            ))
+        }?;
+        Ok(summary)
+    }
+
     pub fn read_signer(&self, name: &str, context: &AuthContext) -> Result<SignerKey> {
         let q = self.protected_data_query(SIGNER_SERVICE, name, context)?;
         Self::decode_signer(&Self::copy_item(&q)?)
@@ -596,10 +669,15 @@ impl Vault {
         SignerKey::decode(data.bytes())
     }
 
+    #[cfg(test)]
     fn names_query(&self, context: &AuthContext) -> Dict {
+        self.service_names_query(WALLET_SERVICE, context)
+    }
+
+    fn service_names_query(&self, service: &str, context: &AuthContext) -> Dict {
         // SAFETY: Security exports these keys as process-lifetime CFString constants.
         unsafe {
-            let mut q = self.query(None);
+            let mut q = self.item_query(service, None);
             q.push((symbol(kSecUseAuthenticationContext), context.as_cf()));
             q.push((
                 symbol(kSecReturnAttributes),
@@ -613,10 +691,10 @@ impl Vault {
         }
     }
 
-    fn names_with_context(&self, context: &AuthContext) -> Result<Vec<String>> {
+    fn names_with_context(&self, service: &str, context: &AuthContext) -> Result<Vec<String>> {
         // SAFETY: the query outlives SecItemCopyMatching; a non-null result is an owned reference wrapped under the create rule, and rows are borrowed from it while it is alive.
         unsafe {
-            let q = self.names_query(context);
+            let q = self.service_names_query(service, context);
             let mut output = ptr::null();
             let code = SecItemCopyMatching(q.as_concrete_TypeRef(), &raw mut output);
             if code == ITEM_NOT_FOUND {
@@ -649,7 +727,7 @@ impl Vault {
             "refresh your wallet list and default account addresses",
             false,
         );
-        self.names_with_context(&context)?
+        self.names_with_context(WALLET_SERVICE, &context)?
             .into_iter()
             .map(|name| {
                 let wallet = self.read(&name, &context)?;
@@ -658,6 +736,19 @@ impl Vault {
                     .find(|old| old.name == name)
                     .map_or(&[][..], |old| &old.saved_accounts[..]);
                 WalletSummary::from_wallet(&name, &wallet, remembered)
+            })
+            .collect()
+    }
+
+    /// Rebuilds every local signer's display cache from Keychain, preserving remembered origin
+    /// tags only when the curve and public key still match, and updating Keychain fingerprints.
+    pub fn signer_summaries(&self, previous: &[SignerSummary]) -> Result<Vec<SignerSummary>> {
+        let context = AuthContext::new("refresh your local signers and public keys", false);
+        self.names_with_context(SIGNER_SERVICE, &context)?
+            .into_iter()
+            .map(|name| {
+                let old = previous.iter().find(|entry| entry.name == name);
+                self.refresh_signer(&name, old, &context)
             })
             .collect()
     }
@@ -698,6 +789,27 @@ impl Vault {
         self.delete_protected(SIGNER_SERVICE, name, &context, |data| {
             Self::decode_signer(data).map(drop)
         })
+    }
+
+    /// Deletes a local signer only after authenticating and verifying that its public key
+    /// still matches `expected_public_key`.
+    pub fn delete_signer_matching(&self, name: &str, expected_public_key: &str) -> Result<()> {
+        let context = AuthContext::new(
+            &format!("permanently delete local signer \"{name}\""),
+            false,
+        );
+        self.delete_protected(SIGNER_SERVICE, name, &context, |data| {
+            let key = Self::decode_signer(data)?;
+            Self::verify_signer_for_delete(&key, expected_public_key)
+        })
+    }
+
+    fn verify_signer_for_delete(key: &SignerKey, expected_public_key: &str) -> Result<()> {
+        let (actual, _) = key.public_key_and_address()?;
+        if !actual.eq_ignore_ascii_case(expected_public_key) {
+            return Err(WalletError::PublicKey);
+        }
+        Ok(())
     }
 
     fn delete_protected(
@@ -800,12 +912,29 @@ impl Drop for SecureInput {
     }
 }
 
+/// Cancel the input method's preedit buffer as well as the widget's local text.
+pub fn discard_marked_text() {
+    if let Some(mtm) = MainThreadMarker::new()
+        && let Some(context) = NSTextInputContext::currentInputContext(mtm)
+    {
+        context.discardMarkedText();
+    }
+}
+
 pub struct Clipboard {
     board: Retained<NSPasteboard>,
     expiry: Option<(Instant, isize)>,
 }
 
 impl Clipboard {
+    #[cfg(test)]
+    pub fn isolated() -> Self {
+        Self {
+            board: NSPasteboard::pasteboardWithUniqueName(),
+            expiry: None,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             board: NSPasteboard::generalPasteboard(),
@@ -859,6 +988,12 @@ impl Clipboard {
             .is_some_and(|(_, count)| self.board.changeCount() == count)
     }
 
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.expiry.and_then(|(deadline, count)| {
+            (self.board.changeCount() == count).then(|| deadline.saturating_duration_since(now))
+        })
+    }
+
     pub fn clear(&mut self) {
         if let Some((_, count)) = self.expiry.take()
             && self.board.changeCount() == count
@@ -869,11 +1004,19 @@ impl Clipboard {
 }
 // Intercept before winit can read the system clipboard; egui's input hook is too late.
 pub struct ClipboardGate {
-    monitor: Retained<AnyObject>,
+    monitor: Option<Retained<AnyObject>>,
     blocked: Rc<Cell<bool>>,
 }
 
 impl ClipboardGate {
+    #[cfg(test)]
+    pub fn noop() -> Self {
+        Self {
+            monitor: None,
+            blocked: Rc::new(Cell::new(true)),
+        }
+    }
+
     pub fn new() -> Result<Self> {
         let blocked = Rc::new(Cell::new(true));
         let gate = Rc::clone(&blocked);
@@ -895,7 +1038,10 @@ impl ClipboardGate {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
         }
         .ok_or(WalletError::Configuration)?;
-        Ok(Self { monitor, blocked })
+        Ok(Self {
+            monitor: Some(monitor),
+            blocked,
+        })
     }
 
     pub fn set_blocked(&self, blocked: bool) {
@@ -905,9 +1051,11 @@ impl ClipboardGate {
 
 impl Drop for ClipboardGate {
     fn drop(&mut self) {
-        // SAFETY: `monitor` came from addLocalMonitorForEventsMatchingMask and is removed exactly once.
-        unsafe {
-            NSEvent::removeMonitor(&self.monitor);
+        if let Some(monitor) = &self.monitor {
+            // SAFETY: `monitor` came from addLocalMonitorForEventsMatchingMask and is removed exactly once.
+            unsafe {
+                NSEvent::removeMonitor(monitor);
+            }
         }
     }
 }
@@ -1136,6 +1284,28 @@ mod tests {
         assert_eq!(status(-25308), Err(WalletError::Authentication));
         assert_eq!(status(-25299), Err(WalletError::Duplicate));
         assert_eq!(status(-1), Err(WalletError::Keychain));
+    }
+
+    #[test]
+    fn signer_delete_validation_rejects_mismatched_public_key() {
+        let key_a = SignerKey {
+            curve: crate::model::Curve::Ed25519,
+            secret: Zeroizing::new([17; 32]),
+        };
+        let key_b = SignerKey {
+            curve: crate::model::Curve::Ed25519,
+            secret: Zeroizing::new([42; 32]),
+        };
+        let (pk_a, _) = key_a.public_key_and_address().unwrap();
+        assert!(Vault::verify_signer_for_delete(&key_a, &pk_a).is_ok());
+        assert_eq!(
+            Vault::verify_signer_for_delete(&key_a, ""),
+            Err(WalletError::PublicKey)
+        );
+        assert_eq!(
+            Vault::verify_signer_for_delete(&key_b, &pk_a),
+            Err(WalletError::PublicKey)
+        );
     }
 
     #[test]

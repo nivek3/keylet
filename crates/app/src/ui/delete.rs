@@ -22,14 +22,15 @@ impl WalletApp {
             "Their seed phrases will be removed from Keychain on this Mac. \
              Each wallet asks for authentication; if you stop, earlier deletions still apply."
         };
+        let p = theme::palette(ui);
         let clicks = theme::alert(
             ui,
             |ui| {
                 if let [name] = plan.remaining.as_slice() {
-                    theme::wallet_alert_icon(ui, name, Some(theme::DANGER));
+                    theme::wallet_alert_icon(ui, name, Some(p.danger));
                 } else {
                     let count = plan.remaining.len().to_string();
-                    theme::alert_icon(ui, theme::MUTED, &count, Some(theme::DANGER));
+                    theme::alert_icon(ui, p.muted, &count, Some(p.danger));
                 }
             },
             &title,
@@ -47,7 +48,7 @@ impl WalletApp {
                 }
                 if !single {
                     for name in &plan.remaining {
-                        ui.label(egui::RichText::new(name).color(theme::MUTED));
+                        ui.label(egui::RichText::new(name).color(p.muted));
                     }
                 }
                 ui.checkbox(

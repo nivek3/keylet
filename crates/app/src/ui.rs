@@ -3,19 +3,22 @@ mod delete;
 mod phrase;
 mod settings;
 mod setup;
+mod signers;
 mod wallets;
 
-use crate::catalog::Catalog;
-use crate::theme;
+use crate::catalog::{Catalog, PreferencesStore, SignerCatalog};
+use crate::theme::{self, Appearance};
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
     model::{
-        Curve, DeletePlan, ETH_DERIVATION_PATH, KeyRequest, PendingWallet, Result, WalletError,
-        WalletSetup, WalletSummary,
+        Curve, DeletePlan, ETH_DERIVATION_PATH, KeyRequest, PendingWallet, Result, SignerSummary,
+        WalletError, WalletSetup, WalletSummary,
     },
 };
 use eframe::egui::{self, Event, ViewportCommand};
-use phrase::{BackupConfirmation, MIN_RECOVERY_CARD_HEIGHT, PhraseReveal, phrase_card};
+use phrase::{BackupConfirmation, PhraseReveal};
+#[cfg(test)]
+use phrase::{MIN_RECOVERY_CARD_HEIGHT, phrase_card};
 use setup::{curve_selector, discard_wallet_dialog};
 use std::{
     cell::Cell,
@@ -24,17 +27,27 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WalletOutcome {
+    BackupVerified,
+    BackupSkipped,
+    Imported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Stage {
     Welcome,
     Wallets,
+    Signers,
+    NewSigner,
+    DeleteSigner,
     Settings,
     Details,
     Secrets,
     Reveal,
     Backup,
     Confirm,
-    Success,
+    Success(WalletOutcome),
     ViewPhrase,
     Delete,
     Fatal,
@@ -57,7 +70,8 @@ impl Stage {
 
     fn previous(self) -> Option<Self> {
         match self {
-            Self::Wallets | Self::Fatal => None,
+            Self::Wallets | Self::Signers | Self::Fatal => None,
+            Self::DeleteSigner => Some(Self::Signers),
             Self::Details => Some(Self::Welcome),
             Self::Secrets => Some(Self::Details),
             Self::Reveal => Some(Self::Secrets),
@@ -82,10 +96,23 @@ impl Session {
     }
 }
 
+/// Deferred navigation target held while confirming discard of an unfinished wallet draft.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum PendingNavigation {
+    SelectWallet(String),
+    SelectSigner(String),
+    AddWallet,
+    NewSigner,
+    OpenSettings,
+}
+
 struct WalletApp {
     vault: Vault,
     stage: Stage,
+    appearance: Appearance,
+    applied_dark: Option<bool>,
     setup: WalletSetup,
+    advanced_details: bool,
     name: String,
     path: String,
     curve: Curve,
@@ -97,23 +124,29 @@ struct WalletApp {
     no_passphrase: bool,
     pending: Option<PendingWallet>,
     revealed: PhraseReveal,
-    recovery_card_height: f32,
     public_key: String,
     identifier: String,
     message: String,
     authentication_minutes: String,
     signer_authentication_minutes: String,
+    cached_node_ttl: Option<u64>,
+    cached_signer_ttl: Option<u64>,
     clipboard: Clipboard,
     clipboard_gate: ClipboardGate,
     secure_input: SecureInput,
     session: Session,
     wallets: Vec<WalletSummary>,
+    signers: Vec<SignerSummary>,
     search: String,
+    reset_search_editor: bool,
     selected_wallet: Option<String>,
+    selected_signer: Option<String>,
     account_view: accounts::AccountView,
+    signer_view: signers::SignerView,
     sidebar_visible: bool,
     copied: Option<&'static str>,
-    pending_wallet_selection: Option<String>,
+    status_toast: Option<(String, Instant)>,
+    pending_navigation: Option<PendingNavigation>,
     deletion: Option<DeletePlan>,
     cli_result: Rc<Cell<Option<Result<()>>>>,
 }
@@ -134,6 +167,34 @@ fn page_scroll(stage: Stage) -> egui::ScrollArea {
 }
 
 impl WalletApp {
+    fn show_toast(&mut self, message: impl Into<String>) {
+        self.status_toast = Some((message.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn sync_appearance(&mut self, ctx: &egui::Context) {
+        let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let want_dark = self.appearance.resolve_dark(system_dark);
+        if self.applied_dark != Some(want_dark) {
+            theme::apply_appearance(ctx, self.appearance, system_dark);
+            let bg = theme::palette_for(want_dark).canvas;
+            let _ = macos::configure_window_background([bg.r(), bg.g(), bg.b()]);
+            self.applied_dark = Some(want_dark);
+        }
+    }
+
+    fn set_appearance(&mut self, ctx: &egui::Context, appearance: Appearance) {
+        self.appearance = appearance;
+        let _ = PreferencesStore::for_group(&self.vault.group)
+            .and_then(|prefs| prefs.save_appearance(appearance));
+        ctx.send_viewport_cmd(ViewportCommand::SetTheme(match appearance {
+            Appearance::System => egui::SystemTheme::SystemDefault,
+            Appearance::Light => egui::SystemTheme::Light,
+            Appearance::Dark => egui::SystemTheme::Dark,
+        }));
+        self.applied_dark = None;
+        self.sync_appearance(ctx);
+    }
+
     fn prepare_authentication(&mut self) {
         self.revealed.clear();
         // Authentication can block the UI timer; clear our sensitive copy first.
@@ -157,7 +218,7 @@ impl WalletApp {
         self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
         self.pending = None;
-        self.pending_wallet_selection = None;
+        self.pending_navigation = None;
     }
 
     fn reveal_wallet(&mut self, name: &str) -> Result<()> {
@@ -196,9 +257,10 @@ impl WalletApp {
             self.wipe_draft();
         }
         self.message.clear();
-        self.stage = previous;
         if previous == Stage::Wallets {
             self.show_wallets();
+        } else {
+            self.stage = previous;
         }
     }
 
@@ -209,20 +271,61 @@ impl WalletApp {
         self.stage = Stage::Wallets;
     }
 
-    fn select_wallet(&mut self, name: String) {
+    pub(super) fn request_navigation(&mut self, target: PendingNavigation) {
         if self.stage.has_draft() {
             self.revealed.clear();
             self.clipboard.clear();
-            self.pending_wallet_selection = Some(name);
+            self.pending_navigation = Some(target);
         } else {
-            self.return_to_wallets();
-            self.selected_wallet = Some(name);
+            self.execute_navigation(target);
         }
     }
 
+    fn execute_navigation(&mut self, target: PendingNavigation) {
+        match target {
+            PendingNavigation::SelectWallet(name) => {
+                self.return_to_wallets();
+                if !self.search.is_empty()
+                    && !self
+                        .wallets
+                        .iter()
+                        .any(|w| w.name == name && w.matches(&self.search))
+                {
+                    self.clear_search();
+                }
+                self.selected_wallet = Some(name);
+            }
+            PendingNavigation::SelectSigner(name) => {
+                self.return_to_wallets();
+                if !self.search.is_empty()
+                    && !self
+                        .signers
+                        .iter()
+                        .any(|s| s.name == name && s.matches(&self.search))
+                {
+                    self.clear_search();
+                }
+                self.selected_signer = Some(name);
+                self.stage = Stage::Signers;
+            }
+            PendingNavigation::AddWallet => self.add_wallet(),
+            PendingNavigation::NewSigner => self.start_new_signer(),
+            PendingNavigation::OpenSettings => self.open_settings(),
+        }
+    }
+
+    fn select_wallet(&mut self, name: String) {
+        self.request_navigation(PendingNavigation::SelectWallet(name));
+    }
+
     fn show_wallets(&mut self) {
+        // A signer-only filter would immediately redirect Settings back to Signers.
+        if self.stage == Stage::Settings && self.selected_entry().is_none() {
+            self.clear_search();
+        }
         self.return_to_wallets();
         self.wallets.clear();
+        self.signers.clear();
         match Catalog::for_group(&self.vault.group).and_then(|c| c.load()) {
             Ok(entries) => self.wallets = entries,
             Err(error) => {
@@ -231,6 +334,11 @@ impl WalletApp {
                 );
             }
         }
+        if let Ok(entries) = SignerCatalog::for_group(&self.vault.group).and_then(|c| c.load()) {
+            self.signers = entries;
+        }
+        self.cached_node_ttl = self.vault.authentication_ttl().ok();
+        self.cached_signer_ttl = self.vault.signer_authentication_ttl().ok();
     }
 
     fn sync_wallets(&mut self) {
@@ -245,9 +353,47 @@ impl WalletApp {
             Err(WalletError::CatalogChanged) => {
                 self.message =
                     "The wallet list changed during sync. Run Sync from Keychain again.".into();
+                return;
             }
             Err(error) => {
                 self.message = format!("Sync stopped ({error}). The previous list was kept.");
+                return;
+            }
+        }
+        // Snapshot the on-disk signer catalog together with its sync revision so CLI-created
+        // signers keep their recorded origin (verified against curve and public key) and any
+        // concurrent catalog write aborts the sync instead of overwriting it.
+        let memory_signers = &self.signers;
+        let vault = &self.vault;
+        match SignerCatalog::for_group(&self.vault.group).and_then(|c| {
+            c.sync(|disk_signers| {
+                let mut known_signers = memory_signers.clone();
+                for entry in disk_signers {
+                    if let Some(existing) = known_signers.iter_mut().find(|s| s.name == entry.name)
+                    {
+                        if existing.origin.is_none() || existing.public_key != entry.public_key {
+                            *existing = entry;
+                        }
+                    } else {
+                        known_signers.push(entry);
+                    }
+                }
+                vault.signer_summaries(&known_signers)
+            })
+        }) {
+            Ok(entries) => {
+                self.signers = entries;
+                self.message.clear();
+                self.show_toast("Synced from Keychain");
+            }
+            Err(WalletError::CatalogChanged) => {
+                self.message =
+                    "Wallets synced, but local signers changed during sync. Run Sync again.".into();
+            }
+            Err(error) => {
+                self.message = format!(
+                    "Wallets synced, but local signer sync stopped ({error}). Previous signers were kept."
+                );
             }
         }
     }
@@ -266,8 +412,11 @@ impl WalletApp {
 
     fn title(&self) -> &'static str {
         match self.stage {
-            Stage::Welcome => "Add wallet",
+            Stage::Welcome => "Add to Keylet",
             Stage::Wallets => "Wallets",
+            Stage::Signers => "Local Signers",
+            Stage::NewSigner => "New local signer",
+            Stage::DeleteSigner | Stage::Delete => "Confirm deletion",
             Stage::Settings => "Settings",
             Stage::Details | Stage::Secrets => match self.setup {
                 WalletSetup::Create => "New wallet",
@@ -275,11 +424,10 @@ impl WalletApp {
             },
             Stage::Reveal | Stage::Backup | Stage::ViewPhrase => "Seed phrase",
             Stage::Confirm => "Verify backup",
-            Stage::Success => match self.setup {
-                WalletSetup::Create => "Wallet created",
-                WalletSetup::Import => "Wallet imported",
-            },
-            Stage::Delete => "Confirm deletion",
+            Stage::Success(WalletOutcome::Imported) => "Wallet imported",
+            Stage::Success(WalletOutcome::BackupVerified | WalletOutcome::BackupSkipped) => {
+                "Wallet created"
+            }
             Stage::Fatal => "Unable to open the wallet",
         }
     }
@@ -288,13 +436,16 @@ impl WalletApp {
         match self.stage {
             Stage::Welcome => self.show_welcome(ui),
             Stage::Wallets => self.wallet_detail(ui),
-            Stage::Settings => self.show_settings(ui),
+            Stage::Signers => self.signer_detail(ui),
+            Stage::NewSigner => self.show_new_signer(ui),
+            Stage::DeleteSigner => self.show_delete_signer(ui, focused),
+            Stage::Settings => self.show_settings(ui, ctx),
             Stage::Details => self.show_details(ui),
             Stage::Secrets => self.show_secrets(ui, ctx, focused),
-            Stage::Reveal => self.show_reveal(ui),
+            Stage::Reveal => self.show_reveal(ui, focused),
             Stage::Backup => self.show_backup(ui, ctx, focused),
             Stage::Confirm => self.show_confirm(ui, focused),
-            Stage::Success => self.show_success(ui, ctx),
+            Stage::Success(outcome) => self.show_success(ui, ctx, outcome),
             Stage::ViewPhrase => self.show_view_phrase(ui, ctx, focused),
             Stage::Delete => self.show_delete(ui, ctx, focused),
             Stage::Fatal => {
@@ -304,50 +455,69 @@ impl WalletApp {
                 }
             }
         }
-        if !matches!(self.stage, Stage::Fatal | Stage::Wallets) && !self.message.is_empty() {
+        if !matches!(
+            self.stage,
+            Stage::Fatal | Stage::Wallets | Stage::Signers | Stage::ViewPhrase
+        ) && !self.message.is_empty()
+        {
+            let p = theme::palette(ui);
             ui.add_space(12.0);
             egui::Frame::new()
-                .fill(theme::DANGER_SOFT)
+                .fill(p.danger_soft)
                 .corner_radius(8)
                 .inner_margin(12)
                 .show(ui, |ui| {
-                    ui.colored_label(theme::DANGER_INK, &self.message);
+                    ui.colored_label(p.danger_ink, &self.message);
                 });
         }
     }
 
     fn page_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        if self.stage == Stage::Wallets && !self.message.is_empty() {
-            ui.colored_label(theme::DANGER_INK, &self.message);
+        let p = theme::palette(ui);
+        if matches!(self.stage, Stage::Wallets | Stage::Signers) && !self.message.is_empty() {
+            ui.colored_label(p.danger_ink, &self.message);
             ui.add_space(8.0);
         }
-        page_scroll(self.stage).show(ui, |ui| {
-            let max_width = match self.stage {
-                Stage::Wallets | Stage::ViewPhrase => 760.0,
-                Stage::Delete => 520.0,
-                Stage::Reveal | Stage::Backup => 560.0,
-                _ => 420.0,
-            };
-            let width = ui.available_width().min(max_width);
-            ui.vertical_centered(|ui| {
-                ui.set_width(width);
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    // Wallet pages draw their own header with the wallet's icon.
-                    if !matches!(
-                        self.stage,
-                        Stage::Wallets | Stage::ViewPhrase | Stage::Delete
-                    ) {
-                        let wallet = match self.stage {
-                            Stage::Success => Some(self.name.as_str()),
-                            Stage::Secrets if self.session == Session::Import => {
-                                Some(self.name.as_str())
-                            }
-                            _ => None,
-                        };
-                        theme::page_header(ui, self.title(), wallet);
-                    }
-                    self.content(ui, ctx, focused && self.pending_wallet_selection.is_none());
-                });
+        // The phrase page scrolls only its word grid. Its header and controls
+        // must stay anchored even when an error is displayed.
+        if self.stage == Stage::ViewPhrase {
+            self.page_body(ui, ctx, focused);
+        } else {
+            page_scroll(self.stage).show(ui, |ui| self.page_body(ui, ctx, focused));
+        }
+    }
+
+    fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let max_width = match self.stage {
+            Stage::Wallets | Stage::Signers | Stage::ViewPhrase => 720.0,
+            Stage::Delete | Stage::DeleteSigner | Stage::Settings | Stage::NewSigner => 540.0,
+            Stage::Reveal | Stage::Backup => 560.0,
+            _ => 460.0,
+        };
+        let width = ui.available_width().min(max_width);
+        ui.vertical_centered(|ui| {
+            ui.set_width(width);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                // Wallet and signer pages draw their own header with an icon.
+                if !matches!(
+                    self.stage,
+                    Stage::Wallets
+                        | Stage::Signers
+                        | Stage::ViewPhrase
+                        | Stage::Delete
+                        | Stage::DeleteSigner
+                ) {
+                    let wallet = match self.stage {
+                        Stage::Success(_) => Some(self.name.as_str()),
+                        Stage::Secrets if self.session == Session::Import => {
+                            Some(self.name.as_str())
+                        }
+                        _ => None,
+                    };
+                    theme::page_header(ui, self.title(), wallet);
+                }
+                let has_pending = self.pending_navigation.is_some();
+                self.content(ui, ctx, focused && !has_pending);
             });
         });
     }
@@ -355,7 +525,9 @@ impl WalletApp {
 
 impl eframe::App for WalletApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::CANVAS.to_normalized_gamma_f32()
+        theme::palette_for(self.applied_dark.unwrap_or(false))
+            .canvas
+            .to_normalized_gamma_f32()
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -367,11 +539,20 @@ impl eframe::App for WalletApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_appearance(ctx);
         let focused = ctx.input(|i| i.focused);
+        let now = Instant::now();
+        if self
+            .status_toast
+            .as_ref()
+            .is_some_and(|(_, deadline)| now >= *deadline)
+        {
+            self.status_toast = None;
+        }
         if self.stage != Stage::ViewPhrase {
             self.revealed.clear();
         }
-        let phrase_visible = self.revealed.visible(Instant::now(), focused).is_some();
+        let phrase_visible = self.revealed.visible(now, focused).is_some();
         let contains_secrets = phrase_visible
             || matches!(
                 self.stage,
@@ -383,16 +564,19 @@ impl eframe::App for WalletApp {
             self.message = error.user_message().into();
             self.stage = Stage::Fatal;
         }
-        self.clipboard.tick(Instant::now());
+        self.clipboard.tick(now);
         ctx.request_repaint_after(Duration::from_millis(250));
+        let p = theme::palette_for(self.applied_dark.unwrap_or(false));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::CANVAS).inner_margin(
-                if self.session.command_line() {
-                    theme::PAGE_MARGIN
-                } else {
-                    egui::Margin::ZERO
-                },
-            ))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.canvas)
+                    .inner_margin(if self.session.command_line() {
+                        theme::PAGE_MARGIN
+                    } else {
+                        egui::Margin::ZERO
+                    }),
+            )
             .show(ctx, |ui| {
                 if self.session.command_line() {
                     self.page_content(ui, ctx, focused);
@@ -400,15 +584,16 @@ impl eframe::App for WalletApp {
                     self.wallet_browser(ui, ctx, focused);
                 }
             });
-        if self.pending_wallet_selection.is_some() {
+        if self.pending_navigation.is_some() {
             match discard_wallet_dialog(ctx, self.setup) {
                 Some(true) => {
-                    if let Some(name) = self.pending_wallet_selection.take() {
-                        self.return_to_wallets();
-                        self.selected_wallet = Some(name);
+                    if let Some(target) = self.pending_navigation.take() {
+                        self.execute_navigation(target);
                     }
                 }
-                Some(false) => self.pending_wallet_selection = None,
+                Some(false) => {
+                    self.pending_navigation = None;
+                }
                 None => {}
             }
         }
@@ -436,10 +621,15 @@ pub fn run(
     };
     let cli_mode = session.command_line();
     let outcome = Rc::new(Cell::new(None));
+    let saved_appearance = PreferencesStore::for_group(&vault.group)
+        .map_or(Appearance::System, |prefs| prefs.load_appearance());
     let mut app = WalletApp {
         vault,
         stage: Stage::Welcome,
+        appearance: saved_appearance,
+        applied_dark: None,
         setup: WalletSetup::Import,
+        advanced_details: false,
         name: String::new(),
         path: ETH_DERIVATION_PATH.into(),
         curve: Curve::Secp256k1,
@@ -451,23 +641,29 @@ pub fn run(
         no_passphrase: false,
         pending: None,
         revealed: PhraseReveal::default(),
-        recovery_card_height: MIN_RECOVERY_CARD_HEIGHT,
         public_key: String::new(),
         identifier: String::new(),
         message: String::new(),
         authentication_minutes: String::new(),
         signer_authentication_minutes: String::new(),
+        cached_node_ttl: None,
+        cached_signer_ttl: None,
         clipboard: Clipboard::new(),
         clipboard_gate: gate,
         secure_input: SecureInput::new(),
         session,
         wallets: Vec::new(),
+        signers: Vec::new(),
         search: String::new(),
+        reset_search_editor: false,
         selected_wallet: None,
+        selected_signer: None,
         account_view: accounts::AccountView::default(),
+        signer_view: signers::SignerView::default(),
         sidebar_visible: true,
         copied: None,
-        pending_wallet_selection: None,
+        status_toast: None,
+        pending_navigation: None,
         deletion: None,
         cli_result: Rc::clone(&outcome),
     };
@@ -491,12 +687,12 @@ pub fn run(
             .with_inner_size(if cli_mode {
                 [640.0, 440.0]
             } else {
-                [860.0, 600.0]
+                [920.0, 640.0]
             })
             .with_min_inner_size(if cli_mode {
                 [640.0, 400.0]
             } else {
-                [640.0, 420.0]
+                [660.0, 440.0]
             })
             // The sidebar runs under the transparent title bar, as in Passwords.
             .with_fullsize_content_view(!cli_mode)
@@ -512,9 +708,11 @@ pub fn run(
         options,
         Box::new(move |cc| {
             theme::configure(&cc.egui_ctx);
-            cc.egui_ctx
-                .send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Light));
-            let color = theme::CANVAS;
+            let system_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+            theme::apply_appearance(&cc.egui_ctx, app.appearance, system_dark);
+            let want_dark = app.appearance.resolve_dark(system_dark);
+            app.applied_dark = Some(want_dark);
+            let color = theme::palette_for(want_dark).canvas;
             let _ = macos::configure_window_background([color.r(), color.g(), color.b()]);
             Ok(Box::new(app))
         }),
@@ -535,7 +733,7 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
-    use super::phrase::{SEED_CLIPBOARD_NOTICE, backup_fields, phrase_actions, recovery_words};
+    use super::phrase::{backup_fields, phrase_actions, recovery_words};
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
@@ -550,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_settings_does_not_inherit_seed_phrase_scroll() {
+    fn opening_settings_does_not_inherit_backup_scroll() {
         let ctx = test_ui::context();
         let render_page = |stage, scroll| {
             let mut input = test_ui::screen(304.0, 344.0);
@@ -568,7 +766,7 @@ mod tests {
             test_ui::panel(&ctx, input, |ui| {
                 page_scroll(stage).show(ui, |ui| {
                     top = ui.label("Page heading").rect.top();
-                    if stage == Stage::ViewPhrase {
+                    if stage == Stage::Backup {
                         ui.allocate_space(egui::vec2(1.0, 600.0));
                     }
                 });
@@ -576,11 +774,11 @@ mod tests {
             top
         };
         let settings_top = render_page(Stage::Settings, false);
-        let phrase_top = render_page(Stage::ViewPhrase, false);
+        let backup_top = render_page(Stage::Backup, false);
         for _ in 0..8 {
-            render_page(Stage::ViewPhrase, true);
+            render_page(Stage::Backup, true);
         }
-        assert!(render_page(Stage::ViewPhrase, false) < phrase_top);
+        assert!(render_page(Stage::Backup, false) < backup_top);
         // The same page must lay out at exactly the same offset.
         assert_eq!(
             render_page(Stage::Settings, false).to_bits(),
@@ -702,7 +900,7 @@ mod tests {
             (Stage::Settings, Stage::Wallets),
             (Stage::Delete, Stage::Wallets),
         ] {
-            assert!(from.previous() == Some(to));
+            assert_eq!(from.previous(), Some(to));
         }
         assert!(Stage::Wallets.previous().is_none());
         assert!(Stage::Fatal.previous().is_none());
@@ -730,6 +928,37 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn success_page_only_suggests_backing_up_later_when_skipped() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.name = "demo".into();
+        for (outcome, title) in [
+            (WalletOutcome::BackupSkipped, "Wallet created"),
+            (WalletOutcome::BackupVerified, "Wallet created"),
+            (WalletOutcome::Imported, "Wallet imported"),
+        ] {
+            app.stage = Stage::Success(outcome);
+            let output = test_ui::panel(&ctx, test_ui::screen(440.0, 480.0), |ui| {
+                app.page_content(ui, &ctx, true);
+            });
+            test_ui::text_rect(&output, title);
+            let contains = |text: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(text))
+                })
+            };
+            assert_eq!(
+                contains("Backup complete."),
+                outcome == WalletOutcome::BackupVerified
+            );
+            assert_eq!(
+                contains("To back up later"),
+                outcome == WalletOutcome::BackupSkipped
+            );
+        }
+    }
+
+    #[test]
     fn only_unfinished_wallet_setup_requires_discard_confirmation() {
         for stage in [
             Stage::Details,
@@ -744,7 +973,9 @@ mod tests {
             Stage::Welcome,
             Stage::Wallets,
             Stage::Settings,
-            Stage::Success,
+            Stage::Success(WalletOutcome::BackupVerified),
+            Stage::Success(WalletOutcome::BackupSkipped),
+            Stage::Success(WalletOutcome::Imported),
             Stage::ViewPhrase,
             Stage::Delete,
             Stage::Fatal,
@@ -881,6 +1112,67 @@ mod tests {
     }
 
     #[test]
+    fn masked_backup_offers_save_later_without_revealing_words() {
+        let mut app = test_app();
+        app.stage = Stage::Reveal;
+        app.setup = WalletSetup::Create;
+        let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum buyer";
+        app.pending = Some(PendingWallet::new(
+            StoredWallet {
+                version: 1,
+                mnemonic: phrase.into(),
+                passphrase: String::new(),
+            },
+            app.setup,
+        ));
+        for width in [332.0, 392.0, 560.0] {
+            let ctx = test_ui::context();
+            let draw = |app: &mut WalletApp, input, focused| {
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.show_reveal(ui, focused))
+            };
+            let screen = || test_ui::screen(width + 32.0, 500.0);
+            let output = draw(&mut app, screen(), true);
+            let later = test_ui::text_rect(&output, "Skip");
+            let cancel = test_ui::text_rect(&output, "Cancel");
+            let show = test_ui::text_rect(&output, "Show");
+            assert!(
+                later.right() < cancel.left() && show.right() <= width + 16.0,
+                "{width}"
+            );
+            assert!(!output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("abandon"))
+            ));
+            let mut input = screen();
+            test_ui::click(&mut input, later.center());
+            draw(&mut app, input, false);
+            assert_eq!(app.stage, Stage::Reveal);
+            assert!(app.pending.as_ref().unwrap().for_save().is_err());
+            let mut input = screen();
+            test_ui::click(&mut input, show.center());
+            draw(&mut app, input, true);
+            assert_eq!(app.stage, Stage::Backup);
+            let visible = test_ui::padded_panel(&ctx, screen(), 16, |ui| {
+                app.show_backup(ui, &ctx, true);
+            });
+            assert!(
+                test_ui::text_rect(&visible, "Hide")
+                    .center()
+                    .distance(show.center())
+                    < 0.5
+            );
+            assert_eq!(test_ui::text_rect(&visible, "Cancel"), cancel);
+            let next = test_ui::text_rect(&visible, "Continue");
+            assert!((next.center().y - show.center().y).abs() < 0.5);
+            assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            let mut input = screen();
+            test_ui::click(&mut input, show.center());
+            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
+            assert_eq!(app.stage, Stage::Reveal);
+            assert!(!app.clipboard.has_copy());
+        }
+    }
+
+    #[test]
     fn backup_buttons_stay_on_one_row() {
         for width in [392.0, 420.0, 560.0] {
             let ctx = test_ui::context();
@@ -916,53 +1208,141 @@ mod tests {
     }
 
     #[test]
-    fn copied_seed_phrase_notice_is_visible_at_supported_sizes() {
-        for (width, height, words, scroll) in [
-            (392.0, 420.0, 12, true),
-            (560.0, 560.0, 12, false),
-            (760.0, 560.0, 12, false),
-            (560.0, 420.0, 24, true),
+    fn phrase_controls_stay_visible_through_reveal_scroll_copy_and_hide() {
+        for (w, h, sidebar) in [
+            (660.0, 440.0, 214.0),
+            (660.0, 440.0, 280.0),
+            (920.0, 640.0, 300.0),
         ] {
-            let ctx = test_ui::context();
-            let mut visible = false;
-            for frame in 0..if scroll { 24 } else { 1 } {
-                test_ui::padded_panel(
-                    &ctx,
-                    test_ui::screen(width + 48.0, height),
-                    theme::PAGE_MARGIN,
-                    |ui| {
-                        let page = page_scroll(Stage::ViewPhrase).show(ui, |ui| {
-                            theme::detail_header(ui, &"wallet-name-".repeat(5), "Seed phrase");
-                            ui.add_space(14.0);
-                            theme::group(ui, |ui| {
-                                phrase_card(
-                                    ui,
-                                    Some(&"abstract ".repeat(words)),
-                                    MIN_RECOVERY_CARD_HEIGHT,
-                                )
-                            });
-                            theme::footnote(ui, "Keep your screen private.");
-                            ui.add_space(14.0);
-                            phrase_actions(ui, true, true);
-                            let notice = theme::footnote(ui, SEED_CLIPBOARD_NOTICE);
-                            if scroll && frame == 0 {
-                                notice.scroll_to_me(None);
-                            }
-                            notice.rect
-                        });
-                        assert!(page.content_size.x <= width + 0.5);
-                        visible = page.inner_rect.contains_rect(page.inner);
-                    },
-                );
-                if visible {
-                    break;
+            for count in [12, 24] {
+                let ctx = test_ui::context();
+                ctx.data_mut(|data| {
+                    data.insert_persisted(
+                        Id::new("wallet-sidebar"),
+                        egui::containers::panel::PanelState {
+                            rect: egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(sidebar, h),
+                            ),
+                        },
+                    );
+                });
+                let mut app = test_app();
+                app.stage = Stage::ViewPhrase;
+                app.name = "W".repeat(64);
+                let draw = |app: &mut WalletApp, input| {
+                    test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+                };
+                let screen = || test_ui::screen(w, h);
+                app.show_toast("Settings saved");
+                let masked = draw(&mut app, screen());
+                let toggle = test_ui::text_rect(&masked, "Show").center();
+                app.status_toast = None;
+                app.message = "Seed phrase not shown (AUTHENTICATION_FAILED).".into();
+                let error = draw(&mut app, screen());
+                assert!(test_ui::text_rect(&error, &app.message).bottom() <= h);
+                assert!(test_ui::text_rect(&error, "Show").contains(toggle));
+                app.message.clear();
+                app.revealed.show("example ".repeat(count), Instant::now());
+                let mut out = draw(&mut app, screen());
+                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                if count == 24 {
+                    let mut scroll = screen();
+                    scroll.events.extend([
+                        Event::PointerMoved(egui::pos2(400.0, 220.0)),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -400.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    draw(&mut app, scroll);
+                    for _ in 0..24 {
+                        out = draw(&mut app, screen());
+                    }
+                    assert!(test_ui::text_rect(&out, "24").bottom() < toggle.y);
                 }
+                let mut click = screen();
+                test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
+                draw(&mut app, click);
+                out = draw(&mut app, screen());
+                let clear = test_ui::text_rect(&out, "Clear clipboard");
+                assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
+                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                assert!(
+                    out.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.text().starts_with("Clipboard clears")
+                            && t.pos.y + t.galley.size().y <= h)
+                    }),
+                    "clipboard notice must fit at {w} × {h}"
+                );
+                let mut hide = screen();
+                test_ui::click(&mut hide, toggle);
+                draw(&mut app, hide);
+                assert!(test_ui::text_rect(&draw(&mut app, screen()), "Show").contains(toggle));
+                app.clipboard.clear();
             }
-            assert!(
-                visible,
-                "{words} words at {width} × {height}: notice outside the viewport"
-            );
         }
+    }
+
+    #[test]
+    fn search_shows_matching_category_without_leaving_forms() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.wallets.push(WalletSummary {
+            name: "trading".into(),
+            ..Default::default()
+        });
+        app.signers.push(SignerSummary {
+            name: "bot".into(),
+            curve: None,
+            public_key: None,
+            address: None,
+            origin: None,
+        });
+        let mut first = app.signers[0].clone();
+        "alpha".clone_into(&mut first.name);
+        app.signers.insert(0, first);
+        for (query, stage) in [
+            ("t", Stage::Wallets),
+            ("bot", Stage::Signers),
+            ("", Stage::Signers),
+            ("t", Stage::Signers),
+            ("missing", Stage::Signers),
+            ("", Stage::Signers),
+            ("trading", Stage::Wallets),
+            ("missing", Stage::Wallets),
+            ("bot", Stage::Signers),
+        ] {
+            query.clone_into(&mut app.search);
+            let out = test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+                app.wallet_browser(ui, &ctx, true);
+            });
+            assert_eq!(app.stage, stage, "{query}");
+            if query == "missing" {
+                test_ui::text_rect(&out, "No Results");
+            } else if stage == Stage::Signers {
+                assert_eq!(
+                    app.selected_signer_entry().map(|s| s.name.as_str()),
+                    Some("bot")
+                );
+            }
+        }
+        app.stage = Stage::Settings;
+        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+            app.wallet_browser(ui, &ctx, true);
+        });
+        assert_eq!(app.stage, Stage::Settings);
+        app.navigate_back();
+        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
+            app.wallet_browser(ui, &ctx, true);
+        });
+        assert_eq!(app.stage, Stage::Wallets);
+        assert!(
+            app.search.is_empty(),
+            "leaving Settings should keep the wallet homepage visible"
+        );
     }
 
     #[test]
@@ -992,6 +1372,16 @@ mod tests {
         reveal.clear();
         assert!(reveal.phrase.is_empty());
         assert!(reveal.visible(now, true).is_none());
+    }
+
+    #[test]
+    fn wide_backup_keeps_three_compact_rows() {
+        let ctx = test_ui::context();
+        test_ui::padded_panel(&ctx, test_ui::screen(560.0, 440.0), 0, |ui| {
+            let card = phrase_card(ui, Some(&"example ".repeat(12)), MIN_RECOVERY_CARD_HEIGHT);
+            // Three 32-point rows, two 6-point gaps and 14 points of padding per side.
+            assert!(card.rect.height() <= 136.5, "{:?}", card.rect);
+        });
     }
 
     #[test]
@@ -1026,7 +1416,9 @@ mod tests {
             (Stage::Reveal, true),
             (Stage::Backup, true),
             (Stage::Confirm, true),
-            (Stage::Success, false),
+            (Stage::Success(WalletOutcome::BackupVerified), false),
+            (Stage::Success(WalletOutcome::BackupSkipped), false),
+            (Stage::Success(WalletOutcome::Imported), false),
             (Stage::ViewPhrase, true),
             (Stage::Delete, false),
             (Stage::Fatal, false),
@@ -1075,5 +1467,346 @@ mod tests {
             });
             assert_eq!(text, if blocked { "t" } else { "public sentinelt" });
         }
+    }
+
+    #[test]
+    fn seed_phrase_page_with_progress_hairline_keeps_actions_stationary() {
+        let ctx = test_ui::context();
+        let mut toggle_centers = Vec::new();
+        for (phrase, remaining) in [
+            (None, None),
+            (
+                Some("abandon amount liar amount expire adjust cage candy arch gather drum buyer"),
+                Some(52_u64),
+            ),
+            (None, None),
+        ] {
+            let output = test_ui::padded_panel(
+                &ctx,
+                test_ui::screen(560.0, 480.0),
+                theme::PAGE_MARGIN,
+                |ui| {
+                    theme::detail_header(ui, "trading", "Seed Phrase");
+                    ui.add_space(14.0);
+                    theme::group(ui, |ui| {
+                        phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 14,
+                                right: 14,
+                                top: 0,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                theme::progress_hairline(ui, remaining, 60);
+                            });
+                    });
+                    theme::footnote(ui, "Anyone with these words can take your funds.");
+                    ui.add_space(14.0);
+                    phrase_actions(ui, phrase.is_some(), false);
+                },
+            );
+            let label = if phrase.is_some() { "Hide" } else { "Show" };
+            toggle_centers.push(test_ui::text_rect(&output, label).center());
+        }
+        assert!(
+            toggle_centers
+                .iter()
+                .all(|pos| pos.distance(toggle_centers[0]) < 0.5),
+            "{toggle_centers:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_show_again_hides_instead_of_copying() {
+        use super::phrase::PhraseAction;
+        for width in [332.0, 560.0, 720.0] {
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(width + 32.0, 90.0);
+            let draw = |input, shown, copied| {
+                let mut action = None;
+                let output = test_ui::padded_panel(&ctx, input, 16, |ui| {
+                    action = phrase_actions(ui, shown, copied);
+                });
+                (output, action)
+            };
+            let (masked, _) = draw(screen(), false, false);
+            let toggle = test_ui::text_rect(&masked, "Show").center();
+            for copied in [false, true] {
+                let (shown, _) = draw(screen(), true, copied);
+                let copy = test_ui::text_rect(&shown, if copied { "Copied" } else { "Copy" });
+                assert!(copy.right() < toggle.x);
+                for (pos, expected) in [
+                    (toggle, PhraseAction::Hide),
+                    (copy.center(), PhraseAction::Copy),
+                ] {
+                    let mut input = screen();
+                    test_ui::click(&mut input, pos);
+                    assert_eq!(draw(input, true, copied).1, Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_auth_labels_fit_narrow_window_without_truncation() {
+        let ctx = test_ui::context();
+        let mut node = String::from("5");
+        let mut signer = String::from("0");
+        let output = test_ui::padded_panel(&ctx, test_ui::screen(400.0, 240.0), 16, |ui| {
+            theme::group(ui, |ui| {
+                theme::form_row(ui, "Node.js", |ui| {
+                    theme::text_field(ui, &mut node, 20, 56.0);
+                });
+                theme::group_separator(ui);
+                theme::form_row(ui, "Local Signer", |ui| {
+                    theme::text_field(ui, &mut signer, 20, 56.0);
+                });
+            });
+        });
+        test_ui::text_rect(&output, "Node.js");
+        test_ui::text_rect(&output, "Local Signer");
+    }
+
+    fn test_app() -> WalletApp {
+        WalletApp {
+            vault: Vault {
+                group: "test.keylet.ui".into(),
+            },
+            stage: Stage::Wallets,
+            appearance: Appearance::Light,
+            applied_dark: Some(false),
+            setup: WalletSetup::Import,
+            advanced_details: false,
+            name: String::new(),
+            path: ETH_DERIVATION_PATH.into(),
+            curve: Curve::Secp256k1,
+            expected: String::new(),
+            mnemonic: Zeroizing::new(String::new()),
+            passphrase: Zeroizing::new(String::new()),
+            repeated_passphrase: Zeroizing::new(String::new()),
+            backup_confirmation: BackupConfirmation::default(),
+            no_passphrase: false,
+            pending: None,
+            revealed: PhraseReveal::default(),
+            public_key: String::new(),
+            identifier: String::new(),
+            message: String::new(),
+            authentication_minutes: String::new(),
+            signer_authentication_minutes: String::new(),
+            cached_node_ttl: None,
+            cached_signer_ttl: None,
+            clipboard: Clipboard::isolated(),
+            clipboard_gate: ClipboardGate::noop(),
+            secure_input: SecureInput::new(),
+            session: Session::Browse,
+            wallets: Vec::new(),
+            signers: Vec::new(),
+            search: String::new(),
+            reset_search_editor: false,
+            selected_wallet: None,
+            selected_signer: None,
+            account_view: accounts::AccountView::default(),
+            signer_view: signers::SignerView::default(),
+            sidebar_visible: true,
+            copied: None,
+            status_toast: None,
+            pending_navigation: None,
+            deletion: None,
+            cli_result: Rc::new(Cell::new(None)),
+        }
+    }
+
+    #[test]
+    fn returning_from_settings_resets_search_preedit() {
+        for escape in [false, true] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.signers.push(SignerSummary {
+                name: "peng".into(),
+                curve: None,
+                public_key: None,
+                address: None,
+                origin: None,
+            });
+            let screen = || test_ui::screen(920.0, 640.0);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true));
+            };
+            let search = Id::new("wallet-search");
+            let compose = |app: &mut WalletApp, text: &str| {
+                ctx.memory_mut(|memory| memory.request_focus(search));
+                draw(app, screen());
+                let mut input = screen();
+                input.events.extend([
+                    Event::Ime(egui::ImeEvent::Enabled),
+                    Event::Ime(egui::ImeEvent::Preedit(text.into())),
+                ]);
+                draw(app, input);
+                assert_eq!(app.search, text);
+            };
+            draw(&mut app, screen());
+            compose(&mut app, "pe");
+            assert_eq!(app.stage, Stage::Signers);
+            ctx.memory_mut(|memory| memory.surrender_focus(search));
+            app.open_settings();
+            draw(&mut app, screen());
+            let mut back = screen();
+            if escape {
+                test_ui::press(&mut back, egui::Key::Escape);
+            } else {
+                test_ui::click(&mut back, egui::pos2(239.0, 19.0));
+            }
+            draw(&mut app, back);
+            draw(&mut app, screen());
+            assert_eq!(app.stage, Stage::Wallets);
+            assert_eq!(app.search, "");
+            let state = egui::text_edit::TextEditState::load(&ctx, search).unwrap();
+            assert!(state.cursor.char_range().is_none(), "stale search cursor");
+            compose(&mut app, "z");
+        }
+    }
+
+    #[test]
+    fn settings_returns_to_wallets_from_either_section() {
+        for source in [Stage::Wallets, Stage::Signers] {
+            let mut app = test_app();
+            app.stage = source;
+            app.selected_signer = Some("bot".into());
+            app.open_settings();
+            assert_eq!(app.stage, Stage::Settings);
+            app.navigate_back();
+            assert_eq!(app.stage, Stage::Wallets);
+
+            app.stage = source;
+            app.request_navigation(PendingNavigation::OpenSettings);
+            let ctx = test_ui::context();
+            let mut input = test_ui::screen(920.0, 640.0);
+            test_ui::press(&mut input, egui::Key::Escape);
+            test_ui::panel(&ctx, input, |ui| app.wallet_browser(ui, &ctx, true));
+            assert_eq!(app.stage, Stage::Wallets);
+        }
+    }
+
+    #[test]
+    fn signer_delete_requires_cached_public_key_before_confirmation() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Signers;
+        app.signers = vec![SignerSummary {
+            name: "unverified-bot".into(),
+            curve: None,
+            public_key: None,
+            address: None,
+            origin: None,
+        }];
+        app.selected_signer = Some("unverified-bot".into());
+
+        let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
+            app.signer_detail(ui);
+        });
+        let delete_rect = test_ui::text_rect(&first, "Delete Local Signer…");
+        let mut click = test_ui::screen(560.0, 560.0);
+        test_ui::click(&mut click, delete_rect.center());
+        test_ui::padded_panel(&ctx, click, 16, |ui| {
+            app.signer_detail(ui);
+        });
+
+        assert_eq!(app.stage, Stage::Signers);
+        assert!(app.signer_view.delete_target.is_none());
+        assert!(app.message.contains("Verify"));
+
+        // Even if DeleteSigner were reached directly without a public key, it refuses.
+        app.signer_view.delete_target = app.signers.first().cloned();
+        app.stage = Stage::DeleteSigner;
+        test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
+            app.show_delete_signer(ui, true);
+        });
+        assert_eq!(app.stage, Stage::Signers);
+        assert!(app.signer_view.delete_target.is_none());
+    }
+
+    #[test]
+    fn opening_source_wallet_clears_mismatched_search_query() {
+        use crate::model::SignerOrigin;
+
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.wallets = vec![WalletSummary::named("trading".into())];
+        app.signers = vec![SignerSummary {
+            name: "bot".into(),
+            curve: Some(Curve::Ed25519),
+            public_key: Some(format!("0x{}", "11".repeat(32))),
+            address: Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into()),
+            origin: Some(SignerOrigin::Derived {
+                wallet: "trading".into(),
+                path: "m/44'/501'/0'/0'".into(),
+            }),
+        }];
+        app.search = "bot".into();
+        app.stage = Stage::Signers;
+        app.selected_signer = Some("bot".into());
+
+        let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
+            app.signer_detail(ui);
+        });
+        let open_rect = test_ui::text_rect(&first, "Open");
+        let mut click = test_ui::screen(560.0, 560.0);
+        test_ui::click(&mut click, open_rect.center());
+        test_ui::padded_panel(&ctx, click, 16, |ui| {
+            app.signer_detail(ui);
+        });
+
+        assert_eq!(app.stage, Stage::Wallets);
+        assert_eq!(app.search, "");
+        assert_eq!(
+            app.selected_entry().map(|entry| entry.name.as_str()),
+            Some("trading")
+        );
+
+        // Selecting a matching wallet preserves an active search filter.
+        app.search = "trad".into();
+        app.select_wallet("trading".into());
+        assert_eq!(app.search, "trad");
+        assert_eq!(
+            app.selected_entry().map(|entry| entry.name.as_str()),
+            Some("trading")
+        );
+    }
+
+    #[test]
+    fn selecting_newly_created_signer_clears_mismatched_search_query() {
+        use crate::model::SignerOrigin;
+
+        let mut app = test_app();
+        app.signers = vec![
+            SignerSummary {
+                name: "alpha".into(),
+                curve: Some(Curve::Ed25519),
+                public_key: Some(format!("0x{}", "22".repeat(32))),
+                address: Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into()),
+                origin: Some(SignerOrigin::Random),
+            },
+            SignerSummary {
+                name: "bot".into(),
+                curve: Some(Curve::Ed25519),
+                public_key: Some(format!("0x{}", "11".repeat(32))),
+                address: Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into()),
+                origin: Some(SignerOrigin::Random),
+            },
+        ];
+        app.search = "bot".into();
+        app.stage = Stage::NewSigner;
+        app.selected_signer = Some("bot".into());
+
+        app.select_signer("alpha".into());
+
+        assert!(app.pending_navigation.is_none());
+        assert_eq!(app.stage, Stage::Signers);
+        assert_eq!(app.search, "");
+        assert_eq!(
+            app.selected_signer_entry().map(|entry| entry.name.as_str()),
+            Some("alpha")
+        );
     }
 }

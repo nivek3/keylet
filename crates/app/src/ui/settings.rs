@@ -1,7 +1,7 @@
 use super::WalletApp;
 use crate::{
     model::{Result, WalletError},
-    theme,
+    theme::{self, Appearance, RowValue},
 };
 use eframe::egui;
 
@@ -32,24 +32,91 @@ pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
         .ok_or(WalletError::Input)
 }
 
-impl WalletApp {
-    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui) {
-        theme::group(ui, |ui| {
-            for (label, minutes) in [
-                ("Reuse Node auth", &mut self.authentication_minutes),
-                ("Reuse signer auth", &mut self.signer_authentication_minutes),
-            ] {
-                theme::form_row(ui, label, |ui| {
-                    theme::text_field(ui, minutes, 20, 64.0);
-                    ui.label(egui::RichText::new("minutes").color(theme::MUTED));
-                });
-            }
-        });
-        theme::footnote(
-            ui,
-            "How long a Node.js process or signer session may reuse your authentication. A signer session signs any payload during this time. 0 asks every time.",
+fn ttl_preset_chips(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
+    let p = theme::palette(ui);
+    let current = value.trim().parse::<u64>().ok();
+    for &minutes in presets {
+        let selected = current == Some(minutes);
+        let label = format!("{minutes}m");
+        let chip = ui.add(
+            egui::Button::new(egui::RichText::new(label).size(11.5).color(if selected {
+                p.accent_ink
+            } else {
+                p.ink
+            }))
+            .fill(if selected { p.accent } else { p.soft })
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(6)
+            .min_size(egui::vec2(30.0, 24.0)),
         );
-        ui.add_space(14.0);
+        if chip.clicked() {
+            *value = minutes.to_string();
+        }
+    }
+}
+
+impl WalletApp {
+    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+
+        // Appearance card
+        theme::section(ui, "Appearance");
+        let mut next_appearance = self.appearance;
+        theme::group(ui, |ui| {
+            theme::form_row(ui, "Theme", |ui| {
+                theme::segmented(
+                    ui,
+                    &[
+                        (Appearance::System, "System"),
+                        (Appearance::Light, "Light"),
+                        (Appearance::Dark, "Dark"),
+                    ],
+                    &mut next_appearance,
+                    64.0,
+                );
+            });
+        });
+        if next_appearance != self.appearance {
+            self.set_appearance(ctx, next_appearance);
+        }
+
+        // Authentication reuse card
+        theme::section(ui, "Authentication reuse");
+        theme::group(ui, |ui| {
+            theme::form_row(ui, "Node.js", |ui| {
+                ttl_preset_chips(ui, &mut self.authentication_minutes, &[0, 5, 15]);
+                theme::text_field(ui, &mut self.authentication_minutes, 20, 56.0);
+                ui.label(egui::RichText::new("min").color(p.muted));
+            });
+            theme::group_separator(ui);
+            theme::form_row(ui, "Local Signer", |ui| {
+                ttl_preset_chips(ui, &mut self.signer_authentication_minutes, &[0, 1, 5]);
+                theme::text_field(ui, &mut self.signer_authentication_minutes, 20, 56.0);
+                ui.label(egui::RichText::new("min").color(p.muted));
+            });
+        });
+
+        let signer_min = self
+            .signer_authentication_minutes
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        if signer_min > 0 {
+            theme::footnote_tinted(
+                ui,
+                &format!(
+                    "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
+                ),
+                p.amber,
+            );
+        } else {
+            theme::footnote(
+                ui,
+                "How long a Node.js process or signer session may reuse your authentication. 0 asks every time. Timers do not extend on use.",
+            );
+        }
+
+        ui.add_space(12.0);
         if theme::button_bar(ui, None, None, theme::Action::primary("Save")).default {
             match (
                 authentication_seconds(&self.authentication_minutes),
@@ -61,8 +128,11 @@ impl WalletApp {
                         .is_ok()
                         .then(|| self.vault.set_signer_authentication_ttl(signer));
                     if signer_result == Some(Ok(())) {
+                        self.cached_node_ttl = Some(node);
+                        self.cached_signer_ttl = Some(signer);
                         self.message.clear();
                         self.show_wallets();
+                        self.show_toast("Settings saved");
                     } else {
                         let node = reload_setting(
                             &mut self.authentication_minutes,
@@ -80,6 +150,43 @@ impl WalletApp {
                 _ => self.message = "Enter whole minutes, 0 or more.".into(),
             }
         }
+
+        // Keychain & catalog card
+        theme::section(ui, "Keychain & catalog");
+        let group = self.vault.group.clone();
+        let has_wallets = !self.wallets.is_empty();
+        let (sync_clicked, delete_all_clicked) = theme::group(ui, |ui| {
+            theme::field_row(ui, "Access group", RowValue::Mono(&group), None);
+            theme::group_separator(ui);
+            let sync = theme::field_row(
+                ui,
+                "Catalog",
+                RowValue::Text("Rebuild wallets and signers from Keychain"),
+                Some("Sync now"),
+            )
+            .clicked();
+            theme::group_separator(ui);
+            let delete_all = ui
+                .add_enabled_ui(has_wallets, |ui| {
+                    theme::destructive_row(ui, "Delete all wallets…")
+                })
+                .inner
+                .clicked();
+            (sync, delete_all)
+        })
+        .inner;
+        if sync_clicked {
+            self.sync_wallets();
+        }
+        if delete_all_clicked {
+            self.confirm_delete(
+                self.wallets
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect(),
+            );
+        }
+        ui.add_space(12.0);
     }
 }
 

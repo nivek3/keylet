@@ -4,51 +4,173 @@ use eframe::egui::{
     TextStyle, Ui,
 };
 
-// Layout and palette follow macOS Passwords: a full-height gray sidebar, a light content
-// area, white grouped cards, Apple's system gray scale and systemBlue accent. Purple
-// tones stay excluded.
-pub const SIDEBAR: Color32 = Color32::from_rgb(236, 236, 238);
-pub const CANVAS: Color32 = Color32::from_rgb(245, 245, 247);
-pub const SURFACE: Color32 = Color32::from_rgb(255, 255, 255);
-pub const CONTENT: Color32 = CANVAS;
-pub const PAGE_MARGIN: Margin = Margin::symmetric(24, 16);
+/// Visual theme mode for the Keylet window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// Resolves whether dark mode should be active given the OS system theme.
+    pub const fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+/// Complete semantic color palette for a theme mode (Light or Dark).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub sidebar: Color32,
+    pub canvas: Color32,
+    pub surface: Color32,
+    pub soft: Color32,
+    pub selected: Color32,
+    pub border: Color32,
+    pub field_border: Color32,
+    pub hover: Color32,
+    pub active_overlay: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    pub sidebar_ink: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_pressed: Color32,
+    pub accent_ink: Color32,
+    pub accent_text: Color32,
+    pub accent_subtle_ink: Color32,
+    pub focus: Color32,
+    pub emerald: Color32,
+    pub amber: Color32,
+    pub danger: Color32,
+    pub danger_ink: Color32,
+    pub danger_hover: Color32,
+    pub danger_pressed: Color32,
+    pub danger_soft: Color32,
+    pub secondary: Color32,
+    pub secondary_hover: Color32,
+    pub secondary_pressed: Color32,
+    pub control_hover: Color32,
+    pub selection_bg: Color32,
+    pub toast_bg: Color32,
+    pub toast_ink: Color32,
+    pub toast_action: Color32,
+    pub shadow: Color32,
+}
+
+// Pure macOS Sequoia / Apple Passwords palette: pure neutral grays in both Light and Dark
+// modes, delicate hairlines, Apple systemBlue primary accent, and WCAG AA contrast throughout.
+pub const LIGHT: Palette = Palette {
+    sidebar: Color32::from_rgb(237, 237, 239),
+    canvas: Color32::from_rgb(245, 245, 247),
+    surface: Color32::from_rgb(255, 255, 255),
+    soft: Color32::from_rgb(238, 238, 240),
+    selected: Color32::from_rgb(228, 228, 232),
+    border: Color32::from_rgb(230, 230, 234),
+    field_border: Color32::from_rgb(134, 134, 140),
+    hover: Color32::from_black_alpha(10),
+    active_overlay: Color32::from_black_alpha(18),
+    ink: Color32::from_rgb(29, 29, 31),
+    muted: Color32::from_rgb(92, 92, 97),
+    sidebar_ink: Color32::from_rgb(72, 72, 77),
+    accent: Color32::from_rgb(0, 122, 255),
+    accent_hover: Color32::from_rgb(0, 108, 230),
+    accent_pressed: Color32::from_rgb(0, 95, 205),
+    accent_ink: Color32::from_rgb(255, 255, 255),
+    accent_text: Color32::from_rgb(0, 102, 214),
+    accent_subtle_ink: Color32::from_rgb(224, 238, 255),
+    focus: Color32::from_rgb(0, 122, 255),
+    emerald: Color32::from_rgb(25, 119, 53),
+    amber: Color32::from_rgb(142, 72, 0),
+    danger: Color32::from_rgb(215, 0, 21),
+    danger_ink: Color32::from_rgb(215, 0, 21),
+    danger_hover: Color32::from_rgb(195, 0, 19),
+    danger_pressed: Color32::from_rgb(170, 0, 16),
+    danger_soft: Color32::from_rgb(255, 236, 236),
+    secondary: Color32::from_rgb(229, 229, 234),
+    secondary_hover: Color32::from_rgb(220, 220, 226),
+    secondary_pressed: Color32::from_rgb(209, 209, 214),
+    control_hover: Color32::from_rgb(242, 242, 245),
+    selection_bg: Color32::from_rgb(179, 215, 255),
+    toast_bg: Color32::from_rgb(44, 44, 46),
+    toast_ink: Color32::from_rgb(255, 255, 255),
+    toast_action: Color32::from_rgb(100, 210, 255),
+    shadow: Color32::from_black_alpha(26),
+};
+
+pub const DARK: Palette = Palette {
+    sidebar: Color32::from_rgb(38, 38, 38),
+    canvas: Color32::from_rgb(30, 30, 30),
+    surface: Color32::from_rgb(42, 42, 42),
+    soft: Color32::from_rgb(52, 52, 54),
+    selected: Color32::from_rgb(62, 62, 66),
+    border: Color32::from_rgb(58, 58, 60),
+    field_border: Color32::from_rgb(122, 122, 128),
+    hover: Color32::from_rgba_premultiplied(14, 14, 14, 14),
+    active_overlay: Color32::from_rgba_premultiplied(24, 24, 24, 24),
+    ink: Color32::from_rgb(245, 245, 247),
+    muted: Color32::from_rgb(178, 178, 184),
+    sidebar_ink: Color32::from_rgb(198, 198, 204),
+    accent: Color32::from_rgb(0, 113, 227),
+    accent_hover: Color32::from_rgb(0, 102, 209),
+    accent_pressed: Color32::from_rgb(0, 88, 184),
+    accent_ink: Color32::from_rgb(255, 255, 255),
+    accent_text: Color32::from_rgb(90, 174, 255),
+    accent_subtle_ink: Color32::from_rgb(220, 236, 255),
+    focus: Color32::from_rgb(90, 174, 255),
+    emerald: Color32::from_rgb(48, 209, 88),
+    amber: Color32::from_rgb(255, 179, 64),
+    danger: Color32::from_rgb(217, 38, 38),
+    danger_ink: Color32::from_rgb(255, 105, 97),
+    danger_hover: Color32::from_rgb(200, 30, 30),
+    danger_pressed: Color32::from_rgb(175, 24, 24),
+    danger_soft: Color32::from_rgb(54, 26, 26),
+    secondary: Color32::from_rgb(58, 58, 60),
+    secondary_hover: Color32::from_rgb(70, 70, 74),
+    secondary_pressed: Color32::from_rgb(82, 82, 86),
+    control_hover: Color32::from_rgb(52, 52, 54),
+    selection_bg: Color32::from_rgb(35, 84, 140),
+    toast_bg: Color32::from_rgb(56, 56, 58),
+    toast_ink: Color32::from_rgb(245, 245, 247),
+    toast_action: Color32::from_rgb(100, 210, 255),
+    shadow: Color32::from_black_alpha(88),
+};
+
+/// Returns the active color palette for the current `Ui`.
+pub fn palette(ui: &Ui) -> Palette {
+    palette_for(ui.visuals().dark_mode)
+}
+
+/// Returns the color palette for a dark-mode boolean.
+pub const fn palette_for(dark: bool) -> Palette {
+    if dark { DARK } else { LIGHT }
+}
+
+pub const PAGE_MARGIN: Margin = Margin::symmetric(24, 14);
 /// Width kept clear for the window's traffic-light buttons.
 pub const TRAFFIC_LIGHTS: f32 = 78.0;
-pub const TOOLBAR_HEIGHT: f32 = 32.0;
+pub const TOOLBAR_HEIGHT: f32 = 38.0;
 pub const WALLET_ROW_HEIGHT: f32 = 44.0;
 /// Line weight shared by the toolbar glyphs so they read as one set.
 const TOOLBAR_STROKE: f32 = 1.5;
-pub const INK: Color32 = Color32::from_rgb(29, 29, 31);
-pub const MUTED: Color32 = Color32::from_rgb(92, 92, 97);
-pub const SIDEBAR_INK: Color32 = Color32::from_rgb(72, 72, 77);
-pub const BORDER: Color32 = Color32::from_rgb(229, 229, 234); // systemGray5
-pub const FIELD_BORDER: Color32 = Color32::from_rgb(134, 134, 140);
-pub const ACCENT: Color32 = Color32::from_rgb(0, 122, 255); // systemBlue
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0, 108, 230);
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0, 95, 205);
-pub const ACCENT_INK: Color32 = Color32::from_rgb(255, 255, 255);
-const ACCENT_SUBTLE_INK: Color32 = Color32::from_rgb(222, 236, 255);
-pub const FOCUS: Color32 = ACCENT;
-pub const SOFT: Color32 = Color32::from_rgb(242, 242, 247); // systemGray6
-pub const SEARCH: Color32 = SURFACE;
-pub const SELECTED: Color32 = Color32::from_rgb(229, 229, 234); // systemGray5
-pub const DANGER: Color32 = Color32::from_rgb(215, 0, 21);
-pub const DANGER_INK: Color32 = DANGER;
-pub const DANGER_HOVER: Color32 = Color32::from_rgb(195, 0, 19);
-pub const DANGER_PRESSED: Color32 = Color32::from_rgb(170, 0, 16);
-pub const DANGER_SOFT: Color32 = Color32::from_rgb(255, 236, 236);
-pub const WARNING_INK: Color32 = Color32::from_rgb(133, 79, 0);
-pub const CONTROL: Color32 = SURFACE;
-pub const SECONDARY: Color32 = SELECTED;
-const SECONDARY_HOVER: Color32 = Color32::from_rgb(220, 220, 226);
-const SECONDARY_PRESSED: Color32 = Color32::from_rgb(209, 209, 214); // systemGray4
-pub const CONTROL_HOVER: Color32 = SOFT;
+#[cfg(test)]
+pub const INK: Color32 = LIGHT.ink;
+pub const ACCENT_INK: Color32 = LIGHT.accent_ink;
+#[cfg(test)]
+pub const DANGER: Color32 = LIGHT.danger;
+#[cfg(test)]
+pub const SECONDARY: Color32 = LIGHT.secondary;
 pub const TRANSPARENT: Color32 = Color32::TRANSPARENT;
-const HOVER: Color32 = Color32::from_black_alpha(10);
-const SHADOW: Color32 = Color32::from_black_alpha(28);
 const CARD_RADIUS: u8 = 10;
 const ROW_PADDING: egui::Vec2 = egui::vec2(14.0, 10.0);
 const MEDIUM: &str = "medium";
+
 /// A tile's vertical gradient, lighter at the top like the generated icons in
 /// Passwords. A solid color has equal ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,8 +196,7 @@ const fn tile(top: [u8; 3], bottom: [u8; 3]) -> Tile {
 }
 
 /// Monogram tile colors, picked per wallet name like Passwords' generated icons:
-/// Apple's system colors at the bottom, each lifted 18% toward white at the top. As
-/// in Passwords the letter is decorative, since the wallet name sits beside it.
+/// Apple's system colors at the bottom, each lifted 18% toward white at the top.
 const TILES: [Tile; 8] = [
     tile([46, 146, 255], [0, 122, 255]),   // blue
     tile([85, 190, 209], [48, 176, 199]),  // teal
@@ -87,6 +208,9 @@ const TILES: [Tile; 8] = [
     tile([87, 188, 234], [50, 173, 230]),  // cyan
 ];
 const CREATE_TILE: Tile = tile([46, 146, 255], [0, 122, 255]); // systemBlue
+/// Apple systemTeal gradient for device-local signing keys, echoing Passkeys in Passwords.
+pub const SIGNER_TILE: Tile = tile([90, 200, 250], [48, 176, 199]);
+
 /// Fills a rounded rect with a tile's vertical gradient. egui fills shapes with one
 /// color, so the rect is tessellated and each vertex recolored by its height; the
 /// anti-aliasing fringe keeps its coverage through the vertex alpha.
@@ -115,10 +239,16 @@ fn paint_tile(painter: &egui::Painter, rect: egui::Rect, radius: f32, tile: Tile
             .gamma_multiply(coverage);
     }
     painter.add(egui::Shape::mesh(mesh));
+    // Whisper-soft inner specular rim like macOS Passwords app icons.
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub fn configure(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Light);
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
         fonts.font_data.insert(
@@ -148,40 +278,56 @@ pub fn configure(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name(MEDIUM.into()), medium);
     ctx.set_fonts(fonts);
+    apply_appearance(ctx, Appearance::Light, false);
+}
+
+/// Applies System, Light, or Dark visuals and typography to the egui context.
+pub fn apply_appearance(ctx: &egui::Context, appearance: Appearance, system_dark: bool) {
+    let dark = appearance.resolve_dark(system_dark);
+    ctx.set_theme(match appearance {
+        Appearance::System => egui::ThemePreference::System,
+        Appearance::Light => egui::ThemePreference::Light,
+        Appearance::Dark => egui::ThemePreference::Dark,
+    });
+    let p = palette_for(dark);
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::light();
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.weak_text_color = Some(MUTED);
-    style.visuals.panel_fill = CANVAS;
-    style.visuals.extreme_bg_color = SURFACE;
-    style.visuals.text_edit_bg_color = Some(SURFACE);
-    style.visuals.faint_bg_color = SOFT;
-    style.visuals.code_bg_color = SOFT;
-    style.visuals.window_fill = SURFACE;
-    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.window_shadow.color = SHADOW;
-    style.visuals.popup_shadow.color = SHADOW;
-    style.visuals.menu_corner_radius = 8.into();
+    style.visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    style.visuals.override_text_color = Some(p.ink);
+    style.visuals.weak_text_color = Some(p.muted);
+    style.visuals.panel_fill = p.canvas;
+    style.visuals.extreme_bg_color = p.surface;
+    style.visuals.text_edit_bg_color = Some(p.surface);
+    style.visuals.faint_bg_color = p.soft;
+    style.visuals.code_bg_color = p.soft;
+    style.visuals.window_fill = p.surface;
+    style.visuals.window_stroke = Stroke::new(1.0_f32, p.border);
+    style.visuals.window_shadow.color = p.shadow;
+    style.visuals.popup_shadow.color = p.shadow;
+    style.visuals.menu_corner_radius = 9.into();
     style.visuals.window_corner_radius = 12.into();
-    style.visuals.hyperlink_color = ACCENT;
-    style.visuals.warn_fg_color = WARNING_INK;
-    style.visuals.error_fg_color = DANGER_INK;
-    style.visuals.text_cursor.stroke.color = ACCENT;
-    style.visuals.selection.bg_fill = Color32::from_rgb(179, 215, 255);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, INK);
-    style.visuals.widgets.noninteractive.fg_stroke.color = INK;
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    style.visuals.hyperlink_color = p.accent_text;
+    style.visuals.warn_fg_color = p.amber;
+    style.visuals.error_fg_color = p.danger_ink;
+    style.visuals.text_cursor.stroke.color = p.focus;
+    style.visuals.selection.bg_fill = p.selection_bg;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, p.ink);
+    style.visuals.widgets.noninteractive.fg_stroke.color = p.ink;
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     let widgets = &mut style.visuals.widgets;
     for (widget, fill, border) in [
-        (&mut widgets.inactive, CONTROL, FIELD_BORDER),
-        (&mut widgets.hovered, CONTROL_HOVER, MUTED),
-        (&mut widgets.active, SELECTED, FOCUS),
-        (&mut widgets.open, SELECTED, BORDER),
+        (&mut widgets.inactive, p.surface, p.field_border),
+        (&mut widgets.hovered, p.control_hover, p.muted),
+        (&mut widgets.active, p.selected, p.focus),
+        (&mut widgets.open, p.selected, p.border),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0_f32, border);
-        widget.fg_stroke.color = INK;
+        widget.fg_stroke.color = p.ink;
         widget.corner_radius = 6.into();
         widget.expansion = 0.0;
     }
@@ -194,7 +340,7 @@ pub fn configure(ctx: &egui::Context) {
         (TextStyle::Heading, medium_font(20.0)),
         (TextStyle::Body, FontId::proportional(13.0)),
         (TextStyle::Button, FontId::proportional(13.0)),
-        (TextStyle::Small, FontId::proportional(11.0)),
+        (TextStyle::Small, FontId::proportional(11.5)),
         (TextStyle::Monospace, FontId::monospace(12.0)),
     ]);
     ctx.set_style(style);
@@ -205,10 +351,11 @@ pub fn medium_font(size: f32) -> FontId {
 }
 
 fn button(ui: &mut Ui, label: &str, tone: Tone) -> egui::Response {
+    let p = palette(ui);
     let (fills, ink) = match tone {
-        Tone::Primary => ([ACCENT, ACCENT_HOVER, ACCENT_PRESSED], ACCENT_INK),
-        Tone::Secondary => ([SECONDARY, SECONDARY_HOVER, SECONDARY_PRESSED], INK),
-        Tone::Danger => ([DANGER, DANGER_HOVER, DANGER_PRESSED], ACCENT_INK),
+        Tone::Primary => ([p.accent, p.accent_hover, p.accent_pressed], p.accent_ink),
+        Tone::Secondary => ([p.secondary, p.secondary_hover, p.secondary_pressed], p.ink),
+        Tone::Danger => ([p.danger, p.danger_hover, p.danger_pressed], p.accent_ink),
     };
     let response = ui
         .scope(|ui| {
@@ -243,6 +390,298 @@ pub fn primary(ui: &mut Ui, label: &str) -> egui::Response {
     button(ui, label, Tone::Primary)
 }
 
+pub fn secondary_compact(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = palette(ui);
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            for (visual, fill) in [
+                (&mut widgets.inactive, p.secondary),
+                (&mut widgets.hovered, p.secondary_hover),
+                (&mut widgets.active, p.secondary_pressed),
+            ] {
+                visual.weak_bg_fill = fill;
+                visual.bg_stroke = Stroke::NONE;
+                visual.corner_radius = 7.into();
+                visual.expansion = 0.0;
+            }
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            ui.add(
+                egui::Button::new(RichText::new(label).font(medium_font(12.0)).color(p.ink))
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+        })
+        .inner;
+    focus_ring(ui, response.rect, response.has_focus());
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// macOS-style segmented control shared across curve, appearance, and setup selectors.
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    items: &[(T, &str)],
+    current: &mut T,
+    min_width: f32,
+) -> egui::Response {
+    let p = palette(ui);
+    let previous = *current;
+    let thumb_fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(82, 82, 86)
+    } else {
+        p.surface
+    };
+    let mut response = Frame::new()
+        .fill(p.selected)
+        .corner_radius(7)
+        .inner_margin(2)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // Keep the row compact and preserve visual order in trailing toolbars.
+            ui.horizontal(|ui| {
+                let rtl = ui.layout().prefer_right_to_left();
+                for i in 0..items.len() {
+                    let (value, label) = items[if rtl { items.len() - 1 - i } else { i }];
+                    let selected = *current == value;
+                    let item = ui.add(
+                        egui::Button::new(if selected {
+                            RichText::new(label).font(medium_font(12.5)).color(p.ink)
+                        } else {
+                            RichText::new(label).size(12.5).color(p.muted)
+                        })
+                        .selected(selected)
+                        .min_size(egui::vec2(min_width, 22.0))
+                        .fill(if selected { thumb_fill } else { TRANSPARENT })
+                        .stroke(if selected && !ui.visuals().dark_mode {
+                            Stroke::new(0.75_f32, p.border)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(5),
+                    );
+                    if selected && !ui.visuals().dark_mode {
+                        // Subtle bottom bevel under the active segment thumb like macOS Sequoia.
+                        ui.painter().hline(
+                            (item.rect.left() + 4.0)..=(item.rect.right() - 4.0),
+                            item.rect.bottom() + 0.5,
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(16)),
+                        );
+                    }
+                    item.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            ui.is_enabled(),
+                            selected,
+                            label,
+                        )
+                    });
+                    focus_ring(ui, item.rect, item.has_focus());
+                    if item.clicked() {
+                        *current = value;
+                    }
+                }
+            });
+        })
+        .response;
+    if *current != previous {
+        response.mark_changed();
+    }
+    response
+}
+
+/// Quiet horizontal step indicator for multi-step setup wizards.
+pub fn stepper(ui: &mut Ui, steps: &[&str], current: usize) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (index, title) in steps.iter().enumerate() {
+            let done = index < current;
+            let active = index == current;
+            let (fill, ink) = if done || active {
+                (p.accent, p.accent_ink)
+            } else {
+                (p.selected, p.muted)
+            };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(17.0, 17.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 8.5, fill);
+            let badge_text = if done {
+                "✓".to_owned()
+            } else {
+                (index + 1).to_string()
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_text,
+                medium_font(10.0),
+                ink,
+            );
+            let label = if active {
+                RichText::new(*title).font(medium_font(12.0)).color(p.ink)
+            } else {
+                RichText::new(*title).size(12.0).color(p.muted)
+            };
+            ui.add(egui::Label::new(label).selectable(false));
+            if index + 1 < steps.len() {
+                let (sep, _) = ui.allocate_exact_size(egui::vec2(14.0, 17.0), Sense::hover());
+                ui.painter().hline(
+                    sep.x_range(),
+                    sep.center().y,
+                    Stroke::new(1.0_f32, if done { p.accent } else { p.border }),
+                );
+            }
+        }
+    });
+    ui.add_space(6.0);
+}
+
+/// Whisper-thin 2.5pt progress hairline used inside the revealed seed phrase card.
+/// Reserves identical vertical height when `remaining_secs` is `None` so buttons stay in place.
+pub fn progress_hairline(ui: &mut Ui, remaining_secs: Option<u64>, total_secs: u64) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.5), Sense::hover());
+    let Some(remaining_secs) = remaining_secs else {
+        return;
+    };
+    let p = palette(ui);
+    let ratio = if total_secs == 0 {
+        0.0
+    } else {
+        (remaining_secs.min(total_secs) as f32) / (total_secs as f32)
+    };
+    ui.painter().rect_filled(rect, 1.25, p.soft);
+    let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * ratio, rect.height()));
+    ui.painter().rect_filled(fill, 1.25, p.accent);
+}
+
+/// macOS floating capsule toast shown at the bottom center (with optional trailing action).
+pub fn floating_toast(ui: &mut Ui, text: &str, action_label: Option<&str>) -> bool {
+    let p = palette(ui);
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let action_extra = action_label.map_or(0.0, |a| a.len() as f32 * 7.5 + 18.0);
+        let content_width =
+            (text.len() as f32 * 6.8 + action_extra + 30.0).min(ui.available_width() - 16.0);
+        let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
+        ui.add_space(pad);
+        Frame::new()
+            .fill(p.toast_bg)
+            .stroke(if ui.visuals().dark_mode {
+                Stroke::new(1.0_f32, p.border)
+            } else {
+                Stroke::NONE
+            })
+            .shadow(egui::Shadow {
+                offset: [0, 3],
+                blur: 10,
+                spread: 0,
+                color: Color32::from_black_alpha(38),
+            })
+            .corner_radius(15)
+            .inner_margin(Margin::symmetric(14, 6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.0).color(p.toast_ink))
+                        .selectable(false),
+                );
+                if let Some(action_label) = action_label {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("·")
+                                .size(12.0)
+                                .color(p.toast_ink.gamma_multiply(0.55)),
+                        )
+                        .selectable(false),
+                    );
+                    let action = ui.add(
+                        egui::Button::new(
+                            RichText::new(action_label)
+                                .font(medium_font(12.0))
+                                .color(p.toast_action),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(0.0, 0.0)),
+                    );
+                    if action
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                }
+            });
+    });
+    clicked
+}
+
+/// Section header with a custom right-aligned control (such as a segmented switcher).
+pub fn section_with_trailing<R>(ui: &mut Ui, text: &str, trailing: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui);
+    ui.add_space(16.0);
+    let inner = ui
+        .horizontal(|ui| {
+            ui.add_space(ROW_PADDING.x);
+            ui.add(
+                egui::Label::new(RichText::new(text).font(medium_font(13.0)).color(p.ink))
+                    .selectable(false),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| trailing(ui))
+                .inner
+        })
+        .inner;
+    ui.add_space(6.0);
+    inner
+}
+
+/// macOS System Settings disclosure row with an optional right-side value and `›` chevron.
+pub fn disclosure_row(
+    ui: &mut Ui,
+    label: &str,
+    value: Option<&str>,
+    accent_label: bool,
+) -> egui::Response {
+    let p = palette(ui);
+    let width = ui.available_width();
+    let height = 18.0 + 2.0 * ROW_PADDING.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let painter = ui.painter();
+    if response.is_pointer_button_down_on() {
+        painter.rect_filled(rect.shrink(3.0), 7, p.active_overlay);
+    } else if response.hovered() {
+        painter.rect_filled(rect.shrink(3.0), 7, p.hover);
+    }
+    let label_color = if accent_label { p.accent_text } else { p.ink };
+    painter.text(
+        egui::pos2(rect.left() + ROW_PADDING.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        label_color,
+    );
+    let chevron_x = rect.right() - ROW_PADDING.x - 4.0;
+    let stroke = Stroke::new(1.5_f32, p.muted.gamma_multiply(0.75));
+    let mid = egui::pos2(chevron_x, rect.center().y);
+    painter.line_segment(
+        [mid + egui::vec2(-3.5, -4.0), mid + egui::vec2(1.0, 0.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [mid + egui::vec2(-3.5, 4.0), mid + egui::vec2(1.0, 0.0)],
+        stroke,
+    );
+    if let Some(value) = value {
+        painter.text(
+            egui::pos2(chevron_x - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            value,
+            FontId::proportional(13.0),
+            p.muted,
+        );
+    }
+    focus_ring(ui, rect.shrink(1.0), response.has_focus());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The icon tile for creating or importing, shared by the choice cards and alerts.
 pub(crate) fn choice_tile(choice: WalletSetup) -> Tile {
     match choice {
@@ -252,6 +691,7 @@ pub(crate) fn choice_tile(choice: WalletSetup) -> Tile {
 }
 
 pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egui::Response {
+    let p = palette(ui);
     let swatch = choice_tile(choice);
     let (title, detail) = match choice {
         WalletSetup::Create => ("Create wallet", "New seed phrase"),
@@ -264,16 +704,16 @@ pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egu
         rect,
         CARD_RADIUS,
         if response.is_pointer_button_down_on() {
-            SOFT
+            p.soft
         } else {
-            SURFACE
+            p.surface
         },
         Stroke::new(
             1.0_f32,
             if response.hovered() {
-                FIELD_BORDER
+                p.field_border
             } else {
-                BORDER
+                p.border
             },
         ),
         egui::StrokeKind::Inside,
@@ -285,7 +725,7 @@ pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egu
     paint_tile(painter, icon, 9.0, swatch);
     let center = icon.center();
     let point = |x, y| center + egui::vec2(x, y);
-    let stroke = Stroke::new(2.0_f32, ACCENT_INK);
+    let stroke = Stroke::new(2.0_f32, p.accent_ink);
     if matches!(choice, WalletSetup::Create) {
         painter.line_segment([point(-7.0, 0.0), point(7.0, 0.0)], stroke);
         painter.line_segment([point(0.0, -7.0), point(0.0, 7.0)], stroke);
@@ -310,16 +750,67 @@ pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egu
         egui::Align2::CENTER_CENTER,
         title,
         medium_font(13.0),
-        INK,
+        p.ink,
     );
     painter.text(
         egui::pos2(rect.center().x, rect.top() + 86.0),
         egui::Align2::CENTER_CENTER,
         detail,
-        FontId::proportional(11.0),
-        MUTED,
+        FontId::proportional(11.5),
+        p.muted,
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    focus_ring(ui, rect, response.has_focus());
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Full-width card for creating a device-local signing key on the Add screen.
+pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
+    let p = palette(ui);
+    let size = egui::vec2(width, 64.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CARD_RADIUS,
+        if response.is_pointer_button_down_on() {
+            p.soft
+        } else {
+            p.surface
+        },
+        Stroke::new(
+            1.0_f32,
+            if response.hovered() {
+                p.field_border
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let icon = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y - 18.0),
+        egui::vec2(36.0, 36.0),
+    );
+    paint_signer_tile(painter, icon);
+    let text_left = icon.right() + 12.0;
+    painter.text(
+        egui::pos2(text_left, rect.center().y - 8.0),
+        egui::Align2::LEFT_CENTER,
+        "New local signer",
+        medium_font(13.0),
+        p.ink,
+    );
+    painter.text(
+        egui::pos2(text_left, rect.center().y + 9.0),
+        egui::Align2::LEFT_CENTER,
+        "Device-bound signing key · signatures only",
+        FontId::proportional(11.5),
+        p.muted,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New local signer")
+    });
     focus_ring(ui, rect, response.has_focus());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -403,7 +894,8 @@ pub fn backup_buttons(ui: &mut Ui, leading: Option<Action<'_>>, primary: &str) -
 }
 
 pub fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.0).color(MUTED));
+    let p = palette(ui);
+    ui.label(RichText::new(text).size(11.5).color(p.muted));
 }
 
 pub fn label(ui: &mut Ui, text: &str) -> egui::Response {
@@ -421,29 +913,35 @@ pub fn section(ui: &mut Ui, text: &str) {
 }
 
 pub fn footnote(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add_space(4.0);
+    let p = palette(ui);
+    footnote_tinted(ui, text, p.muted)
+}
+
+pub fn footnote_tinted(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.add_space(ROW_PADDING.x);
-        ui.add(egui::Label::new(RichText::new(text).size(11.0).color(MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
     })
     .response
 }
 
 /// A footnote with a trailing text action, such as "Hide". Returns its click.
 pub fn footnote_action(ui: &mut Ui, text: &str, action: &str) -> egui::Response {
-    ui.add_space(4.0);
+    let p = palette(ui);
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.add_space(ROW_PADDING.x);
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             ui.add_space(ROW_PADDING.x);
             let link = ui.add(
-                egui::Button::new(RichText::new(action).size(12.0).color(ACCENT))
+                egui::Button::new(RichText::new(action).size(12.0).color(p.accent_text))
                     .frame(false)
                     .min_size(egui::vec2(0.0, 0.0)),
             );
             focus_ring(ui, link.rect, link.has_focus());
             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                ui.add(egui::Label::new(RichText::new(text).size(11.0).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.muted)).wrap());
             });
             link.on_hover_cursor(egui::CursorIcon::PointingHand)
         })
@@ -453,13 +951,14 @@ pub fn footnote_action(ui: &mut Ui, text: &str, action: &str) -> egui::Response 
 }
 
 pub fn page_header(ui: &mut Ui, title: &str, wallet: Option<&str>) -> egui::Response {
+    let p = palette(ui);
     let response = ui
         .horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(title).heading()).wrap());
             if let Some(wallet) = wallet {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     Frame::new()
-                        .fill(SELECTED)
+                        .fill(p.selected)
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -473,31 +972,52 @@ pub fn page_header(ui: &mut Ui, title: &str, wallet: Option<&str>) -> egui::Resp
     response
 }
 
-/// Large icon and title at the top of a wallet's details, as in Passwords.
+/// Pure Apple Passwords hero header: 54pt icon, medium title, quiet secondary subtitle.
 pub fn detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Response {
+    let p = palette(ui);
     ui.horizontal(|ui| {
-        monogram(ui, name, 56.0);
+        monogram(ui, name, 54.0);
         ui.add_space(6.0);
         ui.vertical(|ui| {
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).wrap());
-            ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
+            ui.add_space(5.0);
+            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
+            ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
         });
     })
     .response
 }
 
-pub fn input_frame() -> Frame {
+/// Pure Apple Passwords hero header for a local signer: systemTeal key icon + quiet subtitle.
+pub fn signer_detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Response {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        signer_tile(ui, 54.0);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.add_space(5.0);
+            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
+            ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
+        });
+    })
+    .response
+}
+
+pub fn input_frame_ui(ui: &Ui) -> Frame {
+    input_frame_for(ui.visuals().dark_mode)
+}
+
+fn input_frame_for(dark: bool) -> Frame {
+    let p = palette_for(dark);
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, FIELD_BORDER))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.field_border))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(9, 6))
 }
 
 pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) {
     let label = label(ui, title);
-    let field = input_frame().show(ui, |ui| {
+    let field = input_frame_ui(ui).show(ui, |ui| {
         ui.add(
             egui::TextEdit::singleline(text)
                 .char_limit(limit)
@@ -514,6 +1034,7 @@ pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) {
 /// A 64pt rounded tile with a glyph and an optional corner badge, like the app icon
 /// with an overlay that macOS alerts show.
 pub fn alert_icon(ui: &mut Ui, tile: impl Into<Tile>, glyph: &str, badge: Option<Color32>) {
+    let p = palette(ui);
     let size = 64.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     let painter = ui.painter();
@@ -523,16 +1044,38 @@ pub fn alert_icon(ui: &mut Ui, tile: impl Into<Tile>, glyph: &str, badge: Option
         egui::Align2::CENTER_CENTER,
         glyph,
         medium_font(30.0),
-        ACCENT_INK,
+        p.accent_ink,
     );
     if let Some(badge) = badge {
-        let center = rect.right_bottom() - egui::vec2(6.0, 6.0);
-        painter.circle(center, 12.0, badge, Stroke::new(2.5_f32, CANVAS));
-        painter.line_segment(
-            [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
-            Stroke::new(2.5_f32, ACCENT_INK),
-        );
+        paint_alert_badge(painter, rect, badge, p.canvas, p.accent_ink);
     }
+}
+
+/// Alert icon for a local signer with an Apple systemTeal key tile.
+pub fn signer_alert_icon(ui: &mut Ui, badge: Option<Color32>) {
+    let p = palette(ui);
+    let size = 64.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    paint_signer_tile(painter, rect);
+    if let Some(badge) = badge {
+        paint_alert_badge(painter, rect, badge, p.canvas, p.accent_ink);
+    }
+}
+
+fn paint_alert_badge(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    badge: Color32,
+    ring: Color32,
+    ink: Color32,
+) {
+    let center = rect.right_bottom() - egui::vec2(6.0, 6.0);
+    painter.circle(center, 12.0, badge, Stroke::new(2.5_f32, ring));
+    painter.line_segment(
+        [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+        Stroke::new(2.5_f32, ink),
+    );
 }
 
 /// Icon for a wallet: its monogram tile and letter.
@@ -582,7 +1125,7 @@ pub fn destructive_buttons(
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
 pub fn text_field(ui: &mut Ui, value: &mut String, limit: usize, width: f32) -> egui::Response {
-    let frame = input_frame();
+    let frame = input_frame_ui(ui);
     let chrome = frame.total_margin().sum().x;
     let width = width.min(ui.available_width() - chrome).max(40.0);
     let field = frame.show(ui, |ui| {
@@ -599,11 +1142,19 @@ pub fn text_field(ui: &mut Ui, value: &mut String, limit: usize, width: f32) -> 
     field.inner
 }
 
-/// White rounded card holding rows, like a grouped form section.
+/// Rounded card holding rows, like a grouped form section.
 pub fn group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let p = palette(ui);
+    let shadow_alpha = if ui.visuals().dark_mode { 28 } else { 10 };
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .shadow(egui::Shadow {
+            offset: [0, 1],
+            blur: 3,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        })
         .corner_radius(CARD_RADIUS)
         .inner_margin(Margin::same(1))
         .show(ui, |ui| {
@@ -614,11 +1165,12 @@ pub fn group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespo
 }
 
 pub fn group_separator(ui: &mut Ui) {
+    let p = palette(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(
         (rect.left() + ROW_PADDING.x)..=rect.right(),
         rect.center().y,
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(0.75_f32, p.border),
     );
 }
 
@@ -627,6 +1179,7 @@ pub enum RowValue<'a> {
     Mono(&'a str),
     Text(&'a str),
     Muted(&'a str),
+    Warning(&'a str),
 }
 
 /// One row of a grouped card: a caption on the left, a wrapping value, and an optional
@@ -637,8 +1190,10 @@ pub fn field_row(
     value: RowValue<'_>,
     trailing: Option<&str>,
 ) -> egui::Response {
+    let p = palette(ui);
     let width = ui.available_width();
-    let label_width = (width * 0.26).clamp(72.0, 104.0);
+    let label_width = (width * 0.26).clamp(72.0, 108.0);
+    let trailing_is_copied = trailing == Some("Copied");
     let trailing = trailing.map(|text| {
         ui.painter().layout_no_wrap(
             text.to_owned(),
@@ -649,16 +1204,17 @@ pub fn field_row(
     let trailing_width = trailing.as_ref().map_or(0.0, |g| g.size().x + 12.0);
     let value_width = (width - 2.0 * ROW_PADDING.x - label_width - trailing_width).max(40.0);
     let (text, font, color) = match value {
-        RowValue::Mono(text) => (text, FontId::monospace(12.0), INK),
-        RowValue::Text(text) => (text, FontId::proportional(13.0), INK),
-        RowValue::Muted(text) => (text, FontId::proportional(13.0), MUTED),
+        RowValue::Mono(text) => (text, FontId::monospace(12.0), p.ink),
+        RowValue::Text(text) => (text, FontId::proportional(13.0), p.ink),
+        RowValue::Muted(text) => (text, FontId::proportional(13.0), p.muted),
+        RowValue::Warning(text) => (text, FontId::proportional(13.0), p.amber),
     };
     let value = ui
         .painter()
         .layout(text.to_owned(), font, color, value_width);
-    let caption = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), MUTED);
+    let caption =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), p.muted);
     // Center the caption on the value's first line so mixed fonts share a midline.
     let first_line = value
         .rows
@@ -676,15 +1232,17 @@ pub fn field_row(
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     let painter = ui.painter();
-    if interactive && response.hovered() {
-        painter.rect_filled(rect.shrink(3.0), 7, HOVER);
+    if interactive && response.is_pointer_button_down_on() {
+        painter.rect_filled(rect.shrink(3.0), 7, p.active_overlay);
+    } else if interactive && response.hovered() {
+        painter.rect_filled(rect.shrink(3.0), 7, p.hover);
     }
     let top = rect.top() + ROW_PADDING.y;
     let caption_y = top + (line - caption.size().y) / 2.0;
     painter.galley(
         egui::pos2(rect.left() + ROW_PADDING.x, caption_y),
         caption,
-        MUTED,
+        p.muted,
     );
     painter.galley(
         egui::pos2(
@@ -699,10 +1257,12 @@ pub fn field_row(
             rect.right() - ROW_PADDING.x - trailing.size().x,
             top + (line - trailing.size().y) / 2.0,
         );
-        let tint = if response.hovered() || response.has_focus() {
-            ACCENT
+        let tint = if trailing_is_copied {
+            p.emerald
+        } else if response.hovered() || response.has_focus() {
+            p.accent_text
         } else {
-            MUTED
+            p.muted
         };
         painter.galley(pos, trailing, tint);
     }
@@ -731,6 +1291,7 @@ pub fn address_row(ui: &mut Ui, label: &str, address: &str, copied: bool) -> egu
 
 /// A full-width text action row, like "Delete Password" in Passwords.
 pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = palette(ui);
     let width = ui.available_width();
     let sense = if ui.is_enabled() {
         Sense::click()
@@ -739,8 +1300,11 @@ pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
     };
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 18.0 + 2.0 * ROW_PADDING.y), sense);
-    if response.hovered() && ui.is_enabled() {
-        ui.painter().rect_filled(rect.shrink(3.0), 7, HOVER);
+    if ui.is_enabled() && response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect.shrink(3.0), 7, p.active_overlay);
+    } else if response.hovered() && ui.is_enabled() {
+        ui.painter().rect_filled(rect.shrink(3.0), 7, p.hover);
     }
     ui.painter().text(
         egui::pos2(rect.left() + ROW_PADDING.x, rect.center().y),
@@ -748,9 +1312,9 @@ pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
         label,
         FontId::proportional(13.0),
         if ui.is_enabled() {
-            DANGER_INK
+            p.danger_ink
         } else {
-            DANGER_INK.gamma_multiply(0.45)
+            p.danger_ink.gamma_multiply(0.45)
         },
     );
     focus_ring(ui, rect.shrink(1.0), response.has_focus());
@@ -762,7 +1326,8 @@ pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
 
 /// Caption column on the left and a control on the right, aligned with `field_row`.
 pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let label_width = (ui.available_width() * 0.26).clamp(72.0, 104.0);
+    let p = palette(ui);
+    let label_width = (ui.available_width() * 0.26).clamp(72.0, 108.0);
     Frame::new()
         .inner_margin(Margin::symmetric(ROW_PADDING.x as i8, 4))
         .show(ui, |ui| {
@@ -781,7 +1346,7 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
                             height,
                         ));
                         ui.add(
-                            egui::Label::new(RichText::new(label).size(13.0).color(MUTED))
+                            egui::Label::new(RichText::new(label).size(13.0).color(p.muted))
                                 .selectable(false)
                                 .truncate(),
                         );
@@ -795,16 +1360,17 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
 }
 
 fn toolbar_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
     let response = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
             let widgets = &mut ui.visuals_mut().widgets;
-            widgets.hovered.weak_bg_fill = HOVER;
-            widgets.active.weak_bg_fill = Color32::from_black_alpha(20);
+            widgets.hovered.weak_bg_fill = p.hover;
+            widgets.active.weak_bg_fill = p.active_overlay;
             widgets.hovered.bg_stroke = Stroke::NONE;
             widgets.active.bg_stroke = Stroke::NONE;
             ui.add(
-                egui::Button::new(RichText::new("").size(17.0).color(SIDEBAR_INK))
+                egui::Button::new(RichText::new("").size(17.0).color(p.sidebar_ink))
                     .min_size(egui::vec2(28.0, 28.0))
                     .frame_when_inactive(false),
             )
@@ -822,9 +1388,10 @@ fn labeled(ui: &Ui, response: egui::Response, label: &str) -> egui::Response {
 }
 
 pub fn add_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
     let response = toolbar_button(ui);
     let center = response.rect.center();
-    let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
+    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
     ui.painter().line_segment(
         [center - egui::vec2(6.5, 0.0), center + egui::vec2(6.5, 0.0)],
         stroke,
@@ -833,27 +1400,87 @@ pub fn add_button(ui: &mut Ui) -> egui::Response {
         [center - egui::vec2(0.0, 6.5), center + egui::vec2(0.0, 6.5)],
         stroke,
     );
-    labeled(ui, response, "Add wallet")
+    labeled(ui, response, "Add wallet or signer")
+}
+
+/// Quiet `</>` toolbar icon for copying Node.js / Python / CLI snippets.
+pub fn code_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
+    let response = toolbar_button(ui);
+    let center = response.rect.center();
+    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
+    let painter = ui.painter();
+    painter.line(
+        vec![
+            center + egui::vec2(-3.0, -4.5),
+            center + egui::vec2(-7.0, 0.0),
+            center + egui::vec2(-3.0, 4.5),
+        ],
+        stroke,
+    );
+    painter.line(
+        vec![
+            center + egui::vec2(3.0, -4.5),
+            center + egui::vec2(7.0, 0.0),
+            center + egui::vec2(3.0, 4.5),
+        ],
+        stroke,
+    );
+    labeled(ui, response, "Copy SDK snippet")
 }
 
 pub fn more_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
     let response = toolbar_button(ui);
     let center = response.rect.center();
-    let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
+    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
     ui.painter().circle_stroke(center, 8.0, stroke);
     for x in [-3.75, 0.0, 3.75] {
         ui.painter()
-            .circle_filled(center + egui::vec2(x, 0.0), 1.3, SIDEBAR_INK);
+            .circle_filled(center + egui::vec2(x, 0.0), 1.3, p.sidebar_ink);
     }
     labeled(ui, response, "More actions")
 }
 
+/// Compact circular `×` clear button inside the macOS search bar.
+pub fn clear_search_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::click());
+    let center = rect.center();
+    let fill = if response.hovered() {
+        p.muted
+    } else {
+        p.muted.gamma_multiply(0.65)
+    };
+    ui.painter().circle_filled(center, 6.5, fill);
+    let stroke = Stroke::new(1.3_f32, p.surface);
+    ui.painter().line_segment(
+        [
+            center + egui::vec2(-2.5, -2.5),
+            center + egui::vec2(2.5, 2.5),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            center + egui::vec2(2.5, -2.5),
+            center + egui::vec2(-2.5, 2.5),
+        ],
+        stroke,
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search"));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn search_icon(ui: &mut Ui) {
+    let p = palette(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-    paint_search_icon(ui, rect, MUTED);
+    paint_search_icon(ui, rect, p.muted);
 }
 
 pub fn search_button(ui: &mut Ui) -> egui::Response {
+    let p = palette(ui);
     let response = toolbar_button(ui);
     paint_search_icon(
         ui,
@@ -861,9 +1488,9 @@ pub fn search_button(ui: &mut Ui) -> egui::Response {
             response.rect.center() + egui::vec2(1.0, 1.0),
             egui::vec2(16.0, 16.0),
         ),
-        SIDEBAR_INK,
+        p.sidebar_ink,
     );
-    labeled(ui, response, "Search wallets")
+    labeled(ui, response, "Search")
 }
 
 fn paint_search_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
@@ -880,8 +1507,9 @@ fn paint_search_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
 }
 
 pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egui::Response {
+    let p = palette(ui);
     let response = toolbar_button(ui);
-    let stroke = Stroke::new(TOOLBAR_STROKE, SIDEBAR_INK);
+    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
     let painter = ui.painter();
     if sidebar.is_some() {
         let rect = egui::Rect::from_center_size(response.rect.center(), egui::vec2(19.0, 15.0));
@@ -895,9 +1523,9 @@ pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egu
         );
     } else {
         let tint = if ui.is_enabled() {
-            SIDEBAR_INK
+            p.sidebar_ink
         } else {
-            Color32::from_rgb(190, 190, 195)
+            p.muted.gamma_multiply(0.5)
         };
         let stroke = Stroke::new(1.8_f32, tint);
         let left = egui::pos2(response.rect.center().x - 3.0, response.rect.center().y);
@@ -940,30 +1568,70 @@ fn paint_monogram(ui: &Ui, rect: egui::Rect, name: &str) {
     );
 }
 
+/// Apple systemTeal rounded-square icon with a clean SF-Symbol-style key silhouette.
+pub fn signer_tile(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    paint_signer_tile(ui.painter(), rect);
+}
+
+fn paint_signer_tile(painter: &egui::Painter, rect: egui::Rect) {
+    paint_tile(painter, rect, rect.width() * 0.225, SIGNER_TILE);
+    let center = rect.center();
+    let s = rect.width();
+    let stroke = Stroke::new((s * 0.075).clamp(1.6, 3.0), ACCENT_INK);
+    let bow = center + egui::vec2(-s * 0.14, 0.0);
+    let r = s * 0.14;
+    painter.circle_stroke(bow, r, stroke);
+    let shaft_start = bow + egui::vec2(r, 0.0);
+    let shaft_end = center + egui::vec2(s * 0.30, 0.0);
+    painter.line_segment([shaft_start, shaft_end], stroke);
+    let tooth = center + egui::vec2(s * 0.20, 0.0);
+    painter.line_segment([tooth, tooth + egui::vec2(0.0, s * 0.13)], stroke);
+}
+
 pub fn wallet_row(ui: &mut Ui, name: &str, subtitle: &str, selected: bool) -> egui::Response {
+    sidebar_item_row(ui, name, subtitle, selected, |ui, icon| {
+        paint_monogram(ui, icon, name);
+    })
+}
+
+pub fn signer_row(ui: &mut Ui, name: &str, subtitle: &str, selected: bool) -> egui::Response {
+    sidebar_item_row(ui, name, subtitle, selected, |ui, icon| {
+        paint_signer_tile(ui.painter(), icon);
+    })
+}
+
+fn sidebar_item_row(
+    ui: &mut Ui,
+    name: &str,
+    subtitle: &str,
+    selected: bool,
+    paint_icon: impl FnOnce(&Ui, egui::Rect),
+) -> egui::Response {
+    let p = palette(ui);
     let width = ui.available_width();
     let (rect, row) = ui.allocate_exact_size(egui::vec2(width, WALLET_ROW_HEIGHT), Sense::click());
     let painter = ui.painter();
     // Like macOS lists, the selection is blue only while the window is active.
     let active = selected && ui.ctx().input(|input| input.focused);
     if active {
-        painter.rect_filled(rect, 7, ACCENT);
+        painter.rect_filled(rect, 7, p.accent);
     } else if selected {
-        painter.rect_filled(rect, 7, SELECTED);
+        painter.rect_filled(rect, 7, p.selected);
     } else if row.hovered() {
-        painter.rect_filled(rect, 7, HOVER);
+        painter.rect_filled(rect, 7, p.hover);
     }
     let icon = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 8.0, rect.center().y - 14.0),
         egui::vec2(28.0, 28.0),
     );
-    paint_monogram(ui, icon, name);
+    paint_icon(ui, icon);
     let text_left = icon.right() + 9.0;
     let text_width = (rect.right() - 8.0 - text_left).max(0.0);
     let (title_ink, subtitle_ink) = if active {
-        (ACCENT_INK, ACCENT_SUBTLE_INK)
+        (p.accent_ink, p.accent_subtle_ink)
     } else {
-        (INK, MUTED)
+        (p.ink, p.muted)
     };
     let truncated = |text: &str, font: FontId, color| {
         let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -1012,10 +1680,11 @@ pub fn abbreviate_address(address: &str) -> String {
 
 pub fn focus_ring(ui: &Ui, rect: egui::Rect, focused: bool) {
     if focused {
+        let p = palette(ui);
         ui.painter().rect_stroke(
             rect,
             6,
-            Stroke::new(2.0_f32, FOCUS.gamma_multiply(0.7)),
+            Stroke::new(2.0_f32, p.focus.gamma_multiply(0.7)),
             egui::StrokeKind::Outside,
         );
     }
@@ -1063,41 +1732,43 @@ mod tests {
             let (a, b) = (luminance(a), luminance(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
-        for surface in [
-            SIDEBAR,
-            CANVAS,
-            SURFACE,
-            CONTENT,
-            SOFT,
-            SELECTED,
-            CONTROL,
-            CONTROL_HOVER,
-        ] {
-            assert!(contrast(INK, surface) >= 4.5);
-            assert!(contrast(MUTED, surface) >= 4.5);
-            assert!(contrast(FOCUS, surface) >= 3.0);
-        }
-        // systemBlue itself measures 4.0:1 under white, as on Apple's own buttons.
-        for fill in [ACCENT, ACCENT_HOVER, ACCENT_PRESSED] {
-            assert!(contrast(ACCENT_INK, fill) >= 4.0);
-        }
-        for fill in [DANGER, DANGER_HOVER, DANGER_PRESSED] {
-            assert!(contrast(ACCENT_INK, fill) >= 4.5);
+        for p in [LIGHT, DARK] {
+            for surface in [
+                p.sidebar,
+                p.canvas,
+                p.surface,
+                p.soft,
+                p.selected,
+                p.control_hover,
+            ] {
+                assert!(contrast(p.ink, surface) >= 4.5);
+                assert!(contrast(p.muted, surface) >= 4.5);
+                assert!(contrast(p.focus, surface) >= 3.0);
+            }
+            // systemBlue itself measures 4.0:1 under white, as on Apple's own buttons.
+            for fill in [p.accent, p.accent_hover, p.accent_pressed] {
+                assert!(contrast(p.accent_ink, fill) >= 4.0);
+            }
+            for fill in [p.danger, p.danger_hover, p.danger_pressed] {
+                assert!(contrast(p.accent_ink, fill) >= 4.5);
+            }
+            assert!(contrast(p.accent_subtle_ink, p.accent) >= 3.0);
+            assert!(contrast(p.danger_ink, p.danger_soft) >= 4.5);
+            assert!(contrast(p.toast_ink, p.toast_bg) >= 4.5);
+            assert!(contrast(p.toast_action, p.toast_bg) >= 4.5);
+            for surface in [p.canvas, p.surface] {
+                assert!(contrast(p.field_border, surface) >= 3.0);
+            }
+            assert!(contrast(p.amber, p.surface) >= 4.5);
+            assert!(contrast(p.danger_ink, p.surface) >= 4.5);
+            assert!(contrast(p.focus, p.surface) >= 3.0);
         }
         // Monogram letters are decorative, as on Apple's system-color tiles; the floor
         // only stops a tile from washing out the white letter entirely.
-        for tile in TILES.iter().chain([&CREATE_TILE]) {
+        for tile in TILES.iter().chain([&CREATE_TILE, &SIGNER_TILE]) {
             assert!(contrast(ACCENT_INK, tile.top) >= 1.8);
             assert!(contrast(ACCENT_INK, tile.bottom) >= 2.0);
         }
-        assert!(contrast(ACCENT_SUBTLE_INK, ACCENT) >= 3.0);
-        assert!(contrast(DANGER_INK, DANGER_SOFT) >= 4.5);
-        for surface in [CANVAS, SEARCH] {
-            assert!(contrast(FIELD_BORDER, surface) >= 3.0);
-        }
-        assert!(contrast(WARNING_INK, SURFACE) >= 4.5);
-        assert!(contrast(DANGER_INK, SURFACE) >= 4.5);
-        assert!(contrast(FOCUS, SURFACE) >= 3.0);
     }
 
     #[test]
@@ -1132,6 +1803,9 @@ mod tests {
                 assert!(bounds.contains_rect(row.rect));
                 assert!(row.rect.width() <= width + 1.0);
                 assert!((row.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
+                let signer = signer_row(ui, &"long-signer-".repeat(5), "Ed25519 · Random", false);
+                assert!(bounds.contains_rect(signer.rect));
+                assert!((signer.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
             });
         }
     }
@@ -1234,5 +1908,54 @@ mod tests {
             assert!(button.rect.width() <= 200.0);
             assert!(button.rect.height() <= 36.0);
         });
+    }
+
+    #[test]
+    fn dark_theme_and_apple_components_render_without_overflow() {
+        let ctx = test_ui::context();
+        apply_appearance(&ctx, Appearance::Dark, true);
+        let raw = test_ui::screen(520.0, 560.0);
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            let bounds = ui.max_rect();
+            stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 1);
+            progress_hairline(ui, Some(42), 60);
+            progress_hairline(ui, None, 60);
+            let choice = signer_choice(ui, ui.available_width());
+            assert!(bounds.contains_rect(choice.rect));
+            let row = disclosure_row(ui, "Signing Session", Some("Ask every time"), false);
+            assert!(bounds.contains_rect(row.rect));
+            let _ = floating_toast(ui, "Copied Ethereum · Clears in 54s", Some("Clear"));
+            let _ = floating_toast(ui, "Synced from Keychain", None);
+            let clear = clear_search_button(ui);
+            assert!(bounds.contains_rect(clear.rect));
+        });
+    }
+
+    #[test]
+    fn segmented_leaves_room_for_the_next_form_field() {
+        let ctx = test_ui::context();
+        for height in [440.0, 640.0] {
+            let mut choice = 0_u8;
+            test_ui::padded_panel(&ctx, test_ui::screen(400.0, height), 16, |ui| {
+                let top = ui.cursor().top();
+                segmented(ui, &[(0, "Ethereum"), (1, "Solana")], &mut choice, 110.0);
+                let field = ui.label("Wallet name");
+                assert!(field.rect.top() - top < 50.0, "field={:?}", field.rect);
+            });
+        }
+    }
+
+    #[test]
+    fn segmented_keeps_left_to_right_order_inside_right_to_left_layout() {
+        let ctx = test_ui::context();
+        let mut choice = 0_u8;
+        let output = test_ui::padded_panel(&ctx, test_ui::screen(440.0, 120.0), 16, |ui| {
+            section_with_trailing(ui, "Derived Accounts", |ui| {
+                segmented(ui, &[(0, "Ethereum"), (1, "Solana")], &mut choice, 72.0);
+            });
+        });
+        let eth = test_ui::text_rect(&output, "Ethereum");
+        let sol = test_ui::text_rect(&output, "Solana");
+        assert!(eth.left() < sol.left(), "eth={eth:?}, sol={sol:?}");
     }
 }

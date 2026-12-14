@@ -2,7 +2,7 @@ use super::phrase::{
     MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR, backup_fields, phrase_card,
     secret_field,
 };
-use super::{Session, Stage, WalletApp};
+use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
     catalog::Catalog,
     macos,
@@ -129,13 +129,13 @@ impl WalletApp {
             Ok(())
         } else {
             // Keep the form inputs for retry and drop the extra prepared copy.
-            let result = self.save();
+            let result = self.save(WalletOutcome::Imported);
             self.pending = None;
             result
         }
     }
 
-    fn save(&mut self) -> Result<()> {
+    fn save(&mut self, outcome: WalletOutcome) -> Result<()> {
         self.prepare_authentication();
         let wallet = self
             .pending
@@ -162,7 +162,7 @@ impl WalletApp {
             Ok(())
         };
         self.message = saved_message(indexed, output);
-        self.stage = Stage::Success;
+        self.stage = Stage::Success(outcome);
         self.clear_search();
         self.selected_wallet = Some(self.name.clone());
         self.cli_result.set(Some(output));
@@ -335,7 +335,7 @@ impl WalletApp {
             return;
         };
         pending.skip_backup();
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save(WalletOutcome::BackupSkipped) {
             self.message = error.user_message().into();
         }
     }
@@ -448,7 +448,7 @@ impl WalletApp {
                     .ok_or(WalletError::Input)?
                     .confirm(&phrase)
             });
-            match confirmation.and_then(|()| self.save()) {
+            match confirmation.and_then(|()| self.save(WalletOutcome::BackupVerified)) {
                 Err(WalletError::Input) => {
                     self.message = "Check each word against its number. Nothing was saved.".into();
                 }
@@ -458,12 +458,23 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_success(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.setup == WalletSetup::Create {
-            theme::footnote(
-                ui,
-                "To back up later, open Seed Phrase in wallet details and authenticate with macOS.",
-            );
+    pub(super) fn show_success(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        outcome: WalletOutcome,
+    ) {
+        match outcome {
+            WalletOutcome::BackupVerified => {
+                theme::footnote(ui, "Backup complete.");
+            }
+            WalletOutcome::BackupSkipped => {
+                theme::footnote(
+                    ui,
+                    "To back up later, open Seed Phrase in wallet details and authenticate with macOS.",
+                );
+            }
+            WalletOutcome::Imported => {}
         }
         theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         theme::label(ui, "Public key");

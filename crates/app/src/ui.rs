@@ -28,6 +28,13 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WalletOutcome {
+    BackupVerified,
+    BackupSkipped,
+    Imported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Stage {
     Welcome,
     Wallets,
@@ -40,7 +47,7 @@ enum Stage {
     Reveal,
     Backup,
     Confirm,
-    Success,
+    Success(WalletOutcome),
     ViewPhrase,
     Delete,
     Fatal,
@@ -417,10 +424,10 @@ impl WalletApp {
             },
             Stage::Reveal | Stage::Backup | Stage::ViewPhrase => "Seed phrase",
             Stage::Confirm => "Verify backup",
-            Stage::Success => match self.setup {
-                WalletSetup::Create => "Wallet created",
-                WalletSetup::Import => "Wallet imported",
-            },
+            Stage::Success(WalletOutcome::Imported) => "Wallet imported",
+            Stage::Success(WalletOutcome::BackupVerified | WalletOutcome::BackupSkipped) => {
+                "Wallet created"
+            }
             Stage::Fatal => "Unable to open the wallet",
         }
     }
@@ -438,7 +445,7 @@ impl WalletApp {
             Stage::Reveal => self.show_reveal(ui, focused),
             Stage::Backup => self.show_backup(ui, ctx, focused),
             Stage::Confirm => self.show_confirm(ui, focused),
-            Stage::Success => self.show_success(ui, ctx),
+            Stage::Success(outcome) => self.show_success(ui, ctx, outcome),
             Stage::ViewPhrase => self.show_view_phrase(ui, ctx, focused),
             Stage::Delete => self.show_delete(ui, ctx, focused),
             Stage::Fatal => {
@@ -501,7 +508,7 @@ impl WalletApp {
                         | Stage::DeleteSigner
                 ) {
                     let wallet = match self.stage {
-                        Stage::Success => Some(self.name.as_str()),
+                        Stage::Success(_) => Some(self.name.as_str()),
                         Stage::Secrets if self.session == Session::Import => {
                             Some(self.name.as_str())
                         }
@@ -921,6 +928,37 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn success_page_only_suggests_backing_up_later_when_skipped() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.name = "demo".into();
+        for (outcome, title) in [
+            (WalletOutcome::BackupSkipped, "Wallet created"),
+            (WalletOutcome::BackupVerified, "Wallet created"),
+            (WalletOutcome::Imported, "Wallet imported"),
+        ] {
+            app.stage = Stage::Success(outcome);
+            let output = test_ui::panel(&ctx, test_ui::screen(440.0, 480.0), |ui| {
+                app.page_content(ui, &ctx, true);
+            });
+            test_ui::text_rect(&output, title);
+            let contains = |text: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(text))
+                })
+            };
+            assert_eq!(
+                contains("Backup complete."),
+                outcome == WalletOutcome::BackupVerified
+            );
+            assert_eq!(
+                contains("To back up later"),
+                outcome == WalletOutcome::BackupSkipped
+            );
+        }
+    }
+
+    #[test]
     fn only_unfinished_wallet_setup_requires_discard_confirmation() {
         for stage in [
             Stage::Details,
@@ -935,7 +973,9 @@ mod tests {
             Stage::Welcome,
             Stage::Wallets,
             Stage::Settings,
-            Stage::Success,
+            Stage::Success(WalletOutcome::BackupVerified),
+            Stage::Success(WalletOutcome::BackupSkipped),
+            Stage::Success(WalletOutcome::Imported),
             Stage::ViewPhrase,
             Stage::Delete,
             Stage::Fatal,
@@ -1376,7 +1416,9 @@ mod tests {
             (Stage::Reveal, true),
             (Stage::Backup, true),
             (Stage::Confirm, true),
-            (Stage::Success, false),
+            (Stage::Success(WalletOutcome::BackupVerified), false),
+            (Stage::Success(WalletOutcome::BackupSkipped), false),
+            (Stage::Success(WalletOutcome::Imported), false),
             (Stage::ViewPhrase, true),
             (Stage::Delete, false),
             (Stage::Fatal, false),

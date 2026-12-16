@@ -535,10 +535,7 @@ impl eframe::App for WalletApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        filter_input(
-            raw,
-            crate::lab::ENABLED || self.export.is_some() || self.stage.blocks_clipboard(),
-        );
+        filter_input(raw, self.export.is_some() || self.stage.blocks_clipboard());
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -1440,10 +1437,81 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_editor_copies_cuts_and_pastes_only_on_public_pages() {
+        let mut app = test_app();
+        let ctx = test_ui::context();
+        let mut text = String::from("public fixture");
+        let mut frame = |stage, events: Vec<Event>| {
+            app.stage = stage;
+            let mut raw = test_ui::screen(600., 440.);
+            raw.events = events;
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            let output = test_ui::panel(&ctx, raw, |ui| {
+                ui.add(TextEdit::singleline(&mut text)).request_focus();
+            });
+            let copy = output
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(value) => Some(value),
+                    _ => None,
+                });
+            (text.clone(), copy)
+        };
+        let select_all = || Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(Stage::Wallets, vec![]);
+        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Copy]);
+        assert_eq!(value, "public fixture");
+        assert_eq!(copy.as_deref(), Some("public fixture"));
+        let (value, copy) = frame(
+            Stage::ViewPhrase,
+            vec![Event::Cut, Event::Paste("blocked".into())],
+        );
+        assert_eq!(value, "public fixture");
+        assert!(copy.is_none());
+        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Cut]);
+        assert_eq!(value, "");
+        assert_eq!(copy.as_deref(), Some("public fixture"));
+        let (value, _) = frame(Stage::Wallets, vec![Event::Paste(copy.unwrap())]);
+        assert_eq!(value, "public fixture");
+    }
+
+    #[test]
+    fn clipboard_shortcuts_resume_after_export() {
+        let mut app = test_app();
+        app.stage = Stage::Signers;
+        let ctx = egui::Context::default();
+        for exporting in [false, true, false] {
+            app.export =
+                exporting.then(|| crate::export::ExportController::new("fixture".into(), None));
+            let mut raw = egui::RawInput {
+                events: vec![
+                    Event::Copy,
+                    Event::Cut,
+                    Event::Paste("public fixture".into()),
+                ],
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert_eq!(raw.events.len(), if exporting { 0 } else { 3 });
+        }
+    }
+
+    #[test]
     fn clipboard_is_allowed_on_public_pages_and_blocked_on_secret_pages() {
         for (stage, blocked) in [
             (Stage::Welcome, false),
             (Stage::Wallets, false),
+            (Stage::Signers, false),
+            (Stage::NewSigner, false),
+            (Stage::DeleteSigner, false),
             (Stage::Settings, false),
             (Stage::Details, false),
             (Stage::Secrets, true),
@@ -1470,7 +1538,9 @@ mod tests {
                 hovered_files: vec![egui::HoveredFile::default()],
                 ..Default::default()
             };
-            filter_input(&mut raw, stage.blocks_clipboard());
+            let mut app = test_app();
+            app.stage = stage;
+            eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut raw);
             assert_eq!(
                 raw.events,
                 if blocked {

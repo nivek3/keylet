@@ -373,7 +373,7 @@ impl WalletApp {
             self.clipboard.clear();
         }
         if copy && let Some(phrase) = self.revealed.visible(Instant::now(), focused) {
-            match self.clipboard.copy(phrase) {
+            match self.clipboard.copy_phrase(phrase) {
                 Ok(()) => {
                     self.copied = Some("Seed phrase");
                     self.message.clear();

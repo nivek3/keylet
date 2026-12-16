@@ -855,43 +855,70 @@ pub fn discard_marked_text() {
     }
 }
 
+struct ClipboardCopy {
+    board: Retained<NSPasteboard>,
+    deadline: Instant,
+    change_count: isize,
+}
+
+impl ClipboardCopy {
+    fn current(&self) -> bool {
+        self.board.changeCount() == self.change_count
+    }
+}
+
 pub struct Clipboard {
     board: Retained<NSPasteboard>,
-    expiry: Option<(Instant, isize)>,
+    phrase_board: Retained<NSPasteboard>,
+    expiry: Option<ClipboardCopy>,
 }
 
 impl Clipboard {
     #[cfg(test)]
     pub fn isolated() -> Self {
-        Self {
-            board: NSPasteboard::pasteboardWithUniqueName(),
-            expiry: None,
-        }
+        Self::with_board(NSPasteboard::pasteboardWithUniqueName())
     }
 
     pub fn new() -> Self {
+        Self::with_board(NSPasteboard::generalPasteboard())
+    }
+
+    fn with_board(board: Retained<NSPasteboard>) -> Self {
+        // Preview phrases stay isolated. Public fields use the system pasteboard.
+        let phrase_board = if crate::lab::ENABLED {
+            NSPasteboard::pasteboardWithUniqueName()
+        } else {
+            board.clone()
+        };
         Self {
-            board: if crate::lab::ENABLED {
-                NSPasteboard::pasteboardWithUniqueName()
-            } else {
-                NSPasteboard::generalPasteboard()
-            },
+            board,
+            phrase_board,
             expiry: None,
         }
     }
 
-    pub fn copy(&mut self, words: &str) -> Result<()> {
-        self.board.clearContents();
-        if !self.board.setString_forType(
-            &NSString::from_str(words),
+    pub fn copy(&mut self, value: &str) -> Result<()> {
+        self.write(self.board.clone(), value)
+    }
+
+    pub fn copy_phrase(&mut self, words: &str) -> Result<()> {
+        self.write(self.phrase_board.clone(), words)
+    }
+
+    fn write(&mut self, board: Retained<NSPasteboard>, value: &str) -> Result<()> {
+        self.clear();
+        board.clearContents();
+        if !board.setString_forType(
+            &NSString::from_str(value),
             &NSString::from_str("public.utf8-plain-text"),
         ) {
             return Err(WalletError::Transport);
         }
-        self.expiry = Some((
-            Instant::now() + Duration::from_secs(60),
-            self.board.changeCount(),
-        ));
+        self.expiry = Some(ClipboardCopy {
+            deadline: Instant::now() + Duration::from_secs(60),
+            change_count: board.changeCount(),
+            board,
+        });
         Ok(())
     }
 
@@ -912,34 +939,35 @@ impl Clipboard {
     }
 
     pub fn tick(&mut self, now: Instant) {
-        if let Some((deadline, count)) = self.expiry {
-            if now >= deadline {
+        if let Some(copy) = &self.expiry {
+            if now >= copy.deadline {
                 self.clear();
-            } else if self.board.changeCount() != count {
+            } else if !copy.current() {
                 self.expiry = None;
             }
         }
     }
 
     pub fn has_copy(&self) -> bool {
-        self.expiry
-            .is_some_and(|(_, count)| self.board.changeCount() == count)
+        self.expiry.as_ref().is_some_and(ClipboardCopy::current)
     }
 
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
-        self.expiry.and_then(|(deadline, count)| {
-            (self.board.changeCount() == count).then(|| deadline.saturating_duration_since(now))
-        })
+        self.expiry
+            .as_ref()
+            .filter(|copy| copy.current())
+            .map(|copy| copy.deadline.saturating_duration_since(now))
     }
 
     pub fn clear(&mut self) {
-        if let Some((_, count)) = self.expiry.take()
-            && self.board.changeCount() == count
+        if let Some(copy) = self.expiry.take()
+            && copy.current()
         {
-            self.board.clearContents();
+            copy.board.clearContents();
         }
     }
 }
+
 // Intercept before winit can read the system clipboard; egui's input hook is too late.
 pub struct ClipboardGate {
     monitor: Option<Retained<AnyObject>>,
@@ -987,7 +1015,7 @@ impl ClipboardGate {
     }
 
     pub fn set_blocked(&self, blocked: bool) {
-        self.blocked.set(blocked || crate::lab::ENABLED);
+        self.blocked.set(blocked);
     }
 }
 
@@ -1064,12 +1092,60 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_gate_tracks_current_page_in_every_build() {
+        let gate = ClipboardGate::noop();
+        for blocked in [false, true, false] {
+            gate.set_blocked(blocked);
+            assert_eq!(gate.blocked.get(), blocked);
+        }
+    }
+
+    #[test]
+    fn clipboard_public_and_phrase_destinations_follow_build_policy() {
+        // Only compare names on the system board. All writes use disposable boards.
+        let system = Clipboard::new();
+        assert_eq!(
+            system.board.name(),
+            NSPasteboard::generalPasteboard().name()
+        );
+        assert_eq!(
+            system.board.name() != system.phrase_board.name(),
+            crate::lab::ENABLED
+        );
+        let mut clipboard = Clipboard::isolated();
+        clipboard.copy("public field").unwrap();
+        assert_eq!(
+            clipboard.paste_confirmation().unwrap().as_str(),
+            "public field"
+        );
+        clipboard.copy_phrase("synthetic phrase fixture").unwrap();
+        assert!(clipboard.has_copy());
+        if crate::lab::ENABLED {
+            assert!(clipboard.paste_confirmation().is_err());
+        }
+        let kind = NSString::from_str("public.utf8-plain-text");
+        assert_eq!(
+            clipboard
+                .phrase_board
+                .stringForType(&kind)
+                .unwrap()
+                .to_string(),
+            "synthetic phrase fixture"
+        );
+        clipboard.tick(Instant::now() + Duration::from_secs(61));
+        assert!(clipboard.phrase_board.stringForType(&kind).is_none());
+        clipboard.copy("public again").unwrap();
+        assert_eq!(
+            clipboard.paste_confirmation().unwrap().as_str(),
+            "public again"
+        );
+        clipboard.clear();
+    }
+
+    #[test]
     fn clipboard_expiry_preserves_new_content_and_resets_timer() {
         let board = NSPasteboard::pasteboardWithUniqueName();
-        let mut clipboard = Clipboard {
-            board: board.clone(),
-            expiry: None,
-        };
+        let mut clipboard = Clipboard::with_board(board.clone());
         assert!(!clipboard.has_copy());
         board.setString_forType(
             &NSString::from_str("unrelated initial content"),
@@ -1097,9 +1173,9 @@ mod tests {
             "new unrelated content"
         );
         clipboard.copy("public test again").unwrap();
-        let previous = clipboard.expiry.unwrap().0;
+        let previous = clipboard.expiry.as_ref().unwrap().deadline;
         clipboard.copy("public test again").unwrap();
-        assert!(clipboard.expiry.unwrap().0 >= previous);
+        assert!(clipboard.expiry.as_ref().unwrap().deadline >= previous);
         clipboard.clear();
         assert!(!clipboard.has_copy());
         assert!(clipboard.paste_confirmation().is_err());

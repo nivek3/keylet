@@ -406,7 +406,7 @@ impl WalletApp {
             && focused
             && let Some(pending) = &self.pending
         {
-            match self.clipboard.copy(pending.phrase()) {
+            match self.clipboard.copy_phrase(pending.phrase()) {
                 Ok(()) => {
                     self.copied = Some("Seed phrase");
                     self.message.clear();

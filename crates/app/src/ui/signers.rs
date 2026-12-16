@@ -203,7 +203,7 @@ impl WalletApp {
             return;
         };
         if entry.state == State::Unavailable {
-            theme::signer_detail_header(ui, &entry.name, "Unavailable / 不可用");
+            theme::signer_detail_header(ui, &entry.name, "Unavailable");
             theme::footnote(
                 ui,
                 "This record could not be verified. The original item and cache were left untouched.",
@@ -217,9 +217,9 @@ impl WalletApp {
         if ui
             .add_enabled(
                 !self.clipboard.has_copy(),
-                egui::Button::new("Back up private key / 备份私钥"),
+                egui::Button::new("Export Private Key"),
             )
-            .on_disabled_hover_text("Finish the previous clipboard task first / 请先结束上次复制")
+            .on_disabled_hover_text("Finish the previous clipboard task first")
             .clicked()
         {
             self.clipboard_gate.set_blocked(true);
@@ -246,7 +246,7 @@ impl WalletApp {
         theme::group(ui, |ui| {
             let access = match entry.state {
                 State::Verified(id) if id.policy == Policy::Exportable => {
-                    "Export allowed at creation"
+                    "Private key export allowed"
                 }
                 State::Verified(_) => "Signing only",
                 State::Cached | State::Unavailable => "Verify to check permissions",
@@ -553,20 +553,15 @@ impl WalletApp {
             self.signer_view.exportable = false;
         }
         ui.add_enabled_ui(crate::lab::ENABLED, |ui| {
-            ui.checkbox(
-                &mut self.signer_view.exportable,
-                "Allow future private key export / 允许今后导出私钥",
-            );
+            ui.checkbox(&mut self.signer_view.exportable, "Allow private key export");
         });
-        if !crate::lab::ENABLED {
-            theme::hint(
-                ui,
-                "Export unavailable pending device verification / 待设备验证，暂不可导出",
-            );
-        }
         theme::hint(
             ui,
-            "Signing only by default. The same seed, curve and equivalent path may produce the same key. Wallet bridge access is independent. 默认只签，创建后不可更改。同种子、曲线和等价路径可产生同一密钥。Wallet bridge 权限独立。",
+            if crate::lab::ENABLED {
+                "Enable private key export with authentication. This setting cannot be changed after creation."
+            } else {
+                "Private key export is unavailable in this build."
+            },
         );
         let can_submit = self.signer_view.mode == NewSignerMode::Random || !self.wallets.is_empty();
         let primary_label = if self.signer_view.mode == NewSignerMode::Derive {
@@ -600,7 +595,7 @@ impl WalletApp {
                 }
             }
             Err(WalletError::Cancelled) => {
-                self.message = "Cancelled. No signer created. / 已取消，未创建签名条目。".into();
+                self.message = "Cancelled. No signer created.".into();
             }
             Err(WalletError::Duplicate) => {
                 self.message = "That signer already exists. Nothing was overwritten.".into();

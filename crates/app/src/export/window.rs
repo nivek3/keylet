@@ -77,7 +77,7 @@ impl ExportController {
         self.lock = Some(catalog::export_lock(&vault.group)?);
         self.native = Some(Native::start(self.id, ctx)?);
         let current = SignerCatalog::for_group(&vault.group)?.selection(&self.name)?;
-        let reason = format!("Verify local signer / 核验本地签名条目 · {}", self.name);
+        let reason = format!("Verify local signer · {}", self.name);
         let checked = vault.read_signer(&self.name, &AuthContext::new(&reason, false))?;
         if let Some(previous) = self.cached.take()
             && previous.conflicts_with(&checked.record.summary(&self.name, None)?)
@@ -312,29 +312,29 @@ impl ExportController {
     }
 
     fn draw(&self, ui: &mut egui::Ui) -> Option<Command> {
-        ui.heading("Private key backup / 私钥备份");
+        ui.heading("Export Private Key");
         if crate::lab::ENABLED {
-            ui.label("Use only disposable test keys with no funds. 仅限无资产的一次性测试密钥。");
+            ui.label("Use only disposable test keys with no funds.");
         }
         ui.label(&self.name);
         ui.add_space(8.);
         if let Some(native) = &self.native {
             if let Some(lease) = native.lease.borrow().as_ref() {
                 if lease.outcome == Err(Error::Unconfirmed) {
-                    ui.label("Cleanup could not be verified. Replace the clipboard with harmless text and check history. 无法确认清除。请用无敏感内容替换剪贴板并检查历史。");
-                    if ui.button("Retry cleanup / 重试清除").clicked() {
+                    ui.label("Cleanup could not be verified. Replace the clipboard with harmless text and check history.");
+                    if ui.button("Retry Cleanup").clicked() {
                         return Some(Command::Clear);
                     }
-                    if ui.button("Accept risk and exit / 知悉风险并退出").clicked() {
+                    if ui.button("Accept Risk and Exit").clicked() {
                         return Some(Command::Acknowledge);
                     }
                 } else {
                     remaining(ui, lease.deadline);
-                    ui.label("Keep this window open and paste into a trusted app on this Mac. Copying does not verify a backup. Check the full public key. 保持窗口打开，粘贴到本机可信应用。已复制不代表已备份，请核对完整公钥。");
-                    if ui.button("Clear now / 立即清除").clicked() {
+                    ui.label("Keep this window open and paste into a trusted app on this Mac. Copying does not verify a backup. Check the full public key.");
+                    if ui.button("Clear Now").clicked() {
                         return Some(Command::Clear);
                     }
-                    if ui.button("Finish and clear / 完成并清除").clicked() {
+                    if ui.button("Finish and Clear").clicked() {
                         return Some(Command::Finish);
                     }
                 }
@@ -342,7 +342,7 @@ impl ExportController {
             }
             if let Some((text, deadline)) = native.shown.borrow().as_ref() {
                 remaining(ui, *deadline);
-                if ui.button("Finish and hide / 完成并清屏").clicked() {
+                if ui.button("Finish and Hide").clicked() {
                     return Some(Command::Finish);
                 }
                 paint(ui, text.bytes());
@@ -374,28 +374,24 @@ impl ExportController {
                     }
                 }
                 _ => {
-                    ui.label("Waiting for system authentication / 正在等待系统认证");
+                    ui.label("Waiting for system authentication");
                 }
             }
         } else {
-            ui.label("Authenticate separately for each action. You may see two prompts. 每次显示或复制都需重新认证，可能出现两次提示。");
+            ui.label("Each time you show or copy the key, you must authenticate again. You may see two prompts.");
             if crate::lab::ENABLED {
-                if ui.button("Verify signer / 核验条目").clicked() {
+                if ui.button("Verify Signer").clicked() {
                     return Some(Command::Verify);
                 }
             } else {
-                ui.label(
-                    "Export unavailable pending device verification / 尚未通过设备验证，暂不可导出",
-                );
-                if ui.button("Close / 关闭").clicked() {
+                ui.label("Private key export is unavailable in this build.");
+                if ui.button("Close").clicked() {
                     return Some(Command::Cancel);
                 }
                 return None;
             }
         }
-        ui.button("Cancel / 取消")
-            .clicked()
-            .then_some(Command::Cancel)
+        ui.button("Cancel").clicked().then_some(Command::Cancel)
     }
 }
 
@@ -407,14 +403,14 @@ fn confirmation(ui: &mut egui::Ui, target: &Target) {
     ui.monospace(wallet_crypto::encode_hex(&target.public));
     match target.curve {
         Curve::Ed25519 => {
-            ui.label("Base58(seed32 ‖ public key32)");
+            ui.label("Base58 encoding of the 32-byte seed followed by the 32-byte public key.");
         }
         Curve::Secp256k1 => {
-            ui.label("0x + 64 lowercase hex digits. A non-hardened child private key plus its parent extended public key may expose the entire subtree. 非硬化子私钥与对应父扩展公钥可能危及整棵子树。");
+            ui.label("0x + 64 lowercase hex digits. A non-hardened child private key plus its parent extended public key may expose the entire subtree.");
         }
     }
-    ui.label("Show for up to 60 s. Losing focus hides the key. 最多显示 60 秒，失焦清屏。");
-    ui.label("Copying replaces the clipboard even if it later fails. Paste within 30 s. Other apps may retain the key. Cleanup may fail after sleep or a crash. 复制会替换剪贴板，失败也可能丢失原内容。请在 30 秒内粘贴。其他应用可能留存私钥，睡眠或崩溃可导致清除失败。");
+    ui.label("The key stays visible for up to 60 seconds and hides when you switch windows.");
+    ui.label("Copying can replace the clipboard even if it fails. Paste within 30 seconds. Other apps may retain the key. Cleanup may fail after sleep or a crash.");
 }
 
 fn remaining(ui: &mut egui::Ui, deadline: Duration) {
@@ -422,7 +418,7 @@ fn remaining(ui: &mut egui::Ui, deadline: Duration) {
         .saturating_sub(now().unwrap_or(Duration::MAX))
         .as_secs_f64()
         .ceil();
-    ui.label(format!("Remaining / 剩余 {seconds:.0} s"));
+    ui.label(format!("Remaining {seconds:.0} s"));
 }
 
 // Only public one-character strings enter the font cache. No Label, TextEdit,

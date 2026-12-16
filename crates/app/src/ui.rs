@@ -1743,11 +1743,7 @@ mod tests {
             let mut input = screen();
             test_ui::click(
                 &mut input,
-                test_ui::text_rect(
-                    &output,
-                    "Allow future private key export / 允许今后导出私钥",
-                )
-                .center(),
+                test_ui::text_rect(&output, "Allow private key export").center(),
             );
             let output = draw(&mut app, input);
             assert_eq!(

@@ -31,11 +31,7 @@ impl CreationVault for Vault {
         if !crate::lab::ENABLED {
             return Err(WalletError::Configuration);
         }
-        macos::confirm(
-            "Allow future private key export? / 允许今后导出私钥？",
-            warning,
-            "Allow export / 允许导出",
-        )
+        macos::confirm("Allow private key export?", warning, "Allow Export")
     }
 
     fn make_key(&self, request: &Create) -> Result<SignerKey> {
@@ -85,15 +81,15 @@ impl Create {
 
     fn warning(&self) -> String {
         let source = match &self.origin {
-            SignerOrigin::Random => "Random / 随机生成".to_owned(),
+            SignerOrigin::Random => "Random".to_owned(),
             SignerOrigin::Derived { wallet, path } => format!("Wallet {wallet} · {path}"),
         };
         let mut text = format!(
-            "{} · {} · {source}\n\nAnyone with the private key can sign. This choice is permanent for this entry. The same seed, curve and equivalent path can produce the same key. Wallet bridge access is independent.\n持有私钥即可签名。本条目的选择无法更改。同种子、曲线及等价路径可产生同一密钥。Wallet bridge 的派生权限独立。",
+            "{} · {} · {source}\n\nAnyone with the private key can sign. This choice is permanent for this entry. The same seed, curve and equivalent path can produce the same key. Wallet bridge access is independent.",
             self.name, self.curve
         );
         if self.curve == Curve::Secp256k1 {
-            text.push_str("\n\nA non-hardened child private key with its parent extended public key can compromise the entire subtree.\n非硬化子私钥与对应父扩展公钥组合可能危及整棵子树。");
+            text.push_str("\n\nA non-hardened child private key with its parent extended public key can compromise the entire subtree.");
         }
         text
     }

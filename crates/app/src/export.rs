@@ -63,8 +63,8 @@ enum Action {
 impl Action {
     fn label(self) -> &'static str {
         match self {
-            Self::Show => "Show private key / 显示私钥",
-            Self::Copy => "Copy private key / 复制私钥",
+            Self::Show => "Show Private Key",
+            Self::Copy => "Copy Private Key",
         }
     }
 }

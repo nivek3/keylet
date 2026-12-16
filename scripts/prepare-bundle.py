@@ -58,8 +58,6 @@ info = {
     "LSUIElement": False,
     "WalletAccessGroup": app_id,
 }
-if lab:
-    info["CFBundleName"] = info["CFBundleDisplayName"] = "Keylet Signer Lab"
 signed_entitlements = {
     "com.apple.application-identifier": app_id,
     "com.apple.developer.team-identifier": teams[0],

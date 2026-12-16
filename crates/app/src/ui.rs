@@ -735,11 +735,7 @@ pub fn run(
         ..Default::default()
     };
     eframe::run_native(
-        if crate::lab::ENABLED {
-            "Keylet Signer Lab"
-        } else {
-            "Keylet"
-        },
+        "Keylet",
         options,
         Box::new(move |cc| {
             theme::configure(&cc.egui_ctx);

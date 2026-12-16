@@ -10,7 +10,7 @@ usage='signer-lab.sh build OUTPUT | sign OUTPUT IDENTITY_SHA1 PROFILE | check OU
 mode=$1
 out=$2
 [[ "$out" = /* && ! -L "$out" ]] || fail 'Use an absolute, non-symlink lab directory.'
-app="$out/Keylet Signer Lab.app"
+app="$out/Keylet.app"
 if [[ "$mode" = build ]]; then
   [[ $# = 2 && ! -e "$out" ]] || fail 'Build requires a fresh output directory.'
   : "${CARGO_TARGET_DIR:?Set an isolated absolute CARGO_TARGET_DIR}"
@@ -47,7 +47,7 @@ if [[ "$mode" = sign ]]; then
   /usr/bin/security find-identity -v -p codesigning | grep -iF "$identity" >/dev/null || fail 'Matching development identity unavailable.'
   stage=$(mktemp -d "$out/.sign.XXXXXXXX")
   trap 'rm -rf "$stage"' EXIT
-  draft="$stage/Keylet Signer Lab.app"
+  draft="$stage/Keylet.app"
   mkdir -p "$draft/Contents/MacOS"
   /usr/bin/security cms -D -i "$profile" -o "$stage/profile.plist"
   /usr/bin/python3 "$out/prepare-bundle.py" "$stage/profile.plist" "$bundle" "$draft" "$(cat "$out/version")" "$identity"

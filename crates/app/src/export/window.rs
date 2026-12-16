@@ -314,7 +314,7 @@ impl ExportController {
     fn draw(&self, ui: &mut egui::Ui) -> Option<Command> {
         ui.heading("Private key backup / 私钥备份");
         if crate::lab::ENABLED {
-            ui.label("SIGNER LAB • Unfunded tests only. Only use disposable keys. 仅限无资产的一次性测试密钥。");
+            ui.label("Use only disposable test keys with no funds. 仅限无资产的一次性测试密钥。");
         }
         ui.label(&self.name);
         ui.add_space(8.);
@@ -505,7 +505,7 @@ pub(crate) fn run(vault: Vault, name: String) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Keylet Signer Lab",
+        "Keylet",
         options,
         Box::new(move |cc| {
             crate::theme::configure(&cc.egui_ctx);

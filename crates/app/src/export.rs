@@ -67,10 +67,6 @@ impl Action {
             Self::Copy => "Copy private key / 复制私钥",
         }
     }
-
-    fn available(self) -> bool {
-        crate::lab::ENABLED
-    }
 }
 
 fn authorization(success: bool, no_error: bool, code: isize) -> Result<()> {

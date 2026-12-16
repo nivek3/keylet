@@ -27,7 +27,7 @@ pub(super) struct PrivateKeyClipboard(Retained<NSPasteboard>);
 
 impl PrivateKeyClipboard {
     pub fn open() -> Result<Self> {
-        if !super::Action::Copy.available() {
+        if !crate::lab::ENABLED {
             return Err(Error::Copy);
         }
         // Only reached on explicit post-authentication delivery or cleanup.
@@ -110,6 +110,15 @@ impl Lease {
         let Some(entries) = board.metadata() else {
             return Owner::Unknown;
         };
+        // A confirmed copy can also be replaced by an explicit clear.
+        // Never infer success from an empty board while publishing.
+        if entries.is_empty()
+            && self.confirmed
+            && before != self.generation
+            && board.count() == before
+        {
+            return Owner::Replaced;
+        }
         let [types] = entries.as_slice() else {
             return Owner::Unknown;
         };
@@ -231,4 +240,46 @@ pub(super) fn publish<B: Board>(
     } else {
         Publication::Warning(lease)
     })
+}
+
+#[cfg(test)]
+#[test]
+fn appkit_publication_and_cleanup_on_an_isolated_board() {
+    objc2::rc::autoreleasepool(|_| {
+        let board = PrivateKeyClipboard(NSPasteboard::pasteboardWithUniqueName());
+        let deadline = Duration::from_secs(10);
+        let send = || {
+            let result = publish(
+                &board,
+                1,
+                b"public sentinel",
+                deadline,
+                || Ok(Duration::ZERO),
+                |_| Ok(()),
+            )
+            .unwrap();
+            let Publication::Live(lease) = result else {
+                panic!("missing publication")
+            };
+            lease
+        };
+        let mut first = send();
+        assert!(first.clean(&board, 1, Ok(())));
+        assert_eq!(board.metadata(), Some(Vec::new()));
+        let mut second = send();
+        let cleared = board.clear();
+        assert!(second.clean(&board, 1, Ok(())));
+        assert_eq!(second.outcome, Ok(()));
+        assert_eq!(board.count(), cleared);
+        let mut third = send();
+        let mut fourth = send();
+        assert!(third.clean(&board, 1, Ok(())));
+        assert!(matches!(fourth.owner(&board), Owner::Ours));
+        assert!(fourth.clean(&board, 1, Ok(())));
+        // SAFETY: This test owns its private pasteboard. AppKit's oneway
+        // releaseGlobally takes no arguments and returns void.
+        unsafe {
+            let _: () = objc2::msg_send![&*board.0, releaseGlobally];
+        }
+    });
 }

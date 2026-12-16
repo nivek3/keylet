@@ -1139,7 +1139,11 @@ mod tests {
             );
             assert_eq!(
                 string(value(&query, &symbol(kSecAttrService).to_string())).as_deref(),
-                Some("local.keylet.mnemonic.v1")
+                Some(if cfg!(feature = "signer-lab") {
+                    "local.keylet.signerlab.mnemonic.v1"
+                } else {
+                    "local.keylet.mnemonic.v1"
+                })
             );
             assert_eq!(
                 string(value(&query, &symbol(kSecAttrAccessGroup).to_string())).as_deref(),

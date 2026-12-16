@@ -71,11 +71,7 @@ impl ExportController {
     }
 
     fn verify(&mut self, ctx: &egui::Context, vault: &Vault) -> Result<()> {
-        if self.lock.is_some()
-            || ![Action::Show, Action::Copy]
-                .into_iter()
-                .any(Action::available)
-        {
+        if self.lock.is_some() || !crate::lab::ENABLED {
             return Err(Error::Denied);
         }
         self.lock = Some(catalog::export_lock(&vault.group)?);
@@ -94,7 +90,7 @@ impl ExportController {
     }
 
     fn authorize(&mut self, action: Action) -> Result<()> {
-        if !action.available() {
+        if !crate::lab::ENABLED {
             return Err(Error::Denied);
         }
         let flow = self.flow.as_mut().ok_or(Error::Denied)?;
@@ -122,7 +118,7 @@ impl ExportController {
         let native = self.native.as_ref().ok_or(Error::Denied)?;
         let flow = self.flow.as_mut().ok_or(Error::Denied)?;
         let guard = || native.guard(self.epoch, gate, input);
-        let text = flow.take(action, guard()?, action.available(), |target, context| {
+        let text = flow.take(action, guard()?, crate::lab::ENABLED, |target, context| {
             Ok(vault.read_export(&target.name, &target.reference, context)?)
         })?;
         if guard()? >= flow.deadline {
@@ -360,7 +356,7 @@ impl ExportController {
                     confirmation(ui, &flow.target);
                     for action in [Action::Show, Action::Copy] {
                         if ui
-                            .add_enabled(action.available(), egui::Button::new(action.label()))
+                            .add_enabled(crate::lab::ENABLED, egui::Button::new(action.label()))
                             .clicked()
                         {
                             return Some(Command::Authorize(action));
@@ -383,10 +379,7 @@ impl ExportController {
             }
         } else {
             ui.label("Authenticate separately for each action. You may see two prompts. 每次显示或复制都需重新认证，可能出现两次提示。");
-            if [Action::Show, Action::Copy]
-                .into_iter()
-                .any(Action::available)
-            {
+            if crate::lab::ENABLED {
                 if ui.button("Verify signer / 核验条目").clicked() {
                     return Some(Command::Verify);
                 }
@@ -395,7 +388,7 @@ impl ExportController {
                     "Export unavailable pending device verification / 尚未通过设备验证，暂不可导出",
                 );
                 if ui.button("Close / 关闭").clicked() {
-                    return Some(Command::Verify);
+                    return Some(Command::Cancel);
                 }
                 return None;
             }

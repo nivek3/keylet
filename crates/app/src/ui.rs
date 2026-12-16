@@ -1754,7 +1754,14 @@ mod tests {
                 .center(),
             );
             let output = draw(&mut app, input);
-            assert_eq!(app.signer_view.request().policy, Policy::Exportable);
+            assert_eq!(
+                app.signer_view.request().policy,
+                if cfg!(feature = "signer-lab") {
+                    Policy::Exportable
+                } else {
+                    Policy::SignOnly
+                }
+            );
             let mut input = screen();
             test_ui::click(&mut input, test_ui::text_rect(&output, target).center());
             draw(&mut app, input);

@@ -1,5 +1,5 @@
 use zeroize::Zeroizing;
-fn matches_public(bytes: &[u8], public: &[u8]) -> bool {
+pub(super) fn matches_public(bytes: &[u8], public: &[u8]) -> bool {
     let mut raw = Zeroizing::new([0u8; 64]);
     match public.len() {
         32 => {

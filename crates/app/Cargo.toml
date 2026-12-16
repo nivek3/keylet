@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [features]
 signer-lab = []
+signer-lab-local = ["signer-lab"]
 
 [dependencies]
 wallet-crypto = { workspace = true }

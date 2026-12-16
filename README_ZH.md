@@ -166,7 +166,9 @@ Keylet 不为 secp256k1 signer 生成链上地址，请由公钥自行计算。�
 
 [Node.js](node/README_ZH.md#使用本地签名密钥) 和 [Python](python/README.md#sign-with-a-local-signer) SDK 把签名会话封装为 `signWithSigner()` 和 `sign_with_signer()`，返回前会校验每个签名。
 
-signer 密钥绑定本机，没有导出命令。执行 `"$keylet" signer delete <名称>` 并认证会永久删除该密钥。
+默认构建中的 signer 密钥绑定本机，仅用于签名。执行 `"$keylet" signer delete <名称>` 并认证会永久删除该密钥。
+
+**仅限 Signer Lab 开发版**。在已正确签名的开发包中，创建或派生时勾选「允许今后导出私钥」，或给 `signer create`、`signer derive` 添加 `--exportable yes`。已有条目无法改为可导出。用开发包的可执行文件运行 `signer export <名称>` 会打开核验窗口，终端不会输出私钥。显示和复制每次都要单独认证。显示最长 60 秒，复制后 30 秒尝试清除本次写入的内容。其他应用可能保留副本，请只用测试密钥。
 
 ## 开发与文档
 

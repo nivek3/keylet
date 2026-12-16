@@ -404,7 +404,10 @@ impl WalletApp {
 
         // Quiet `</>` toolbar menu for developer SDK snippets (keeps detail canvas uncluttered).
         let can_snippet = (self.stage == Stage::Wallets && self.selected_entry().is_some())
-            || (self.stage == Stage::Signers && self.selected_signer_entry().is_some());
+            || (self.stage == Stage::Signers
+                && self
+                    .selected_signer_entry()
+                    .is_some_and(|entry| entry.state != crate::model::record::State::Unavailable));
         if can_snippet {
             let code = theme::code_button(ui);
             theme::focus_ring(ui, code.rect, code.has_focus());

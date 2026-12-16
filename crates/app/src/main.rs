@@ -1,6 +1,8 @@
 //! Keylet: the macOS wallet app and its `keylet` command-line helper.
 mod catalog;
 mod error;
+mod export;
+mod lab;
 mod macos;
 mod model;
 mod signer;
@@ -139,7 +141,20 @@ fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
     Ok(())
 }
 
-fn main_impl() -> Result<()> {
+fn export_name(args: &[String]) -> Result<Option<&str>> {
+    match args {
+        [command, operation, rest @ ..] if command == "signer" && operation == "export" => {
+            let [name] = rest else {
+                return Err(WalletError::Input);
+            };
+            model::validate_name(name)?;
+            Ok(Some(name))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn main_impl() -> export::Result<()> {
     // SAFETY: `limit` is a valid rlimit for the call, and ignoring SIGPIPE installs no handler code.
     unsafe {
         let limit = libc::rlimit {
@@ -147,7 +162,7 @@ fn main_impl() -> Result<()> {
             rlim_max: 0,
         };
         if libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) != 0 {
-            return Err(WalletError::Configuration);
+            return Err(WalletError::Configuration.into());
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -156,6 +171,13 @@ fn main_impl() -> Result<()> {
         .map(|arg| arg.into_string().map_err(|_| WalletError::Input))
         .collect::<Result<Vec<_>>>()?;
     let vault = macos::Vault::new()?;
+    if let Some(name) = export_name(&args)? {
+        return export::run(vault, name.to_owned());
+    }
+    dispatch(vault, &args).map_err(Into::into)
+}
+
+fn dispatch(vault: macos::Vault, args: &[String]) -> Result<()> {
     if args == ["check-signing"] {
         return emit(
             &serde_json::json!({"status":"SIGNING_CONFIGURATION_OK","accessGroup":vault.group}),
@@ -167,7 +189,7 @@ fn main_impl() -> Result<()> {
     if args.len() == 2 && args[0] == "--bridge" {
         return bridge(&vault, args[1].parse().map_err(|_| WalletError::Input)?);
     }
-    if let [command, operation, name, options @ ..] = args.as_slice()
+    if let [command, operation, name, options @ ..] = args
         && command == "signer"
     {
         return signer::run(&vault, operation, name, options);

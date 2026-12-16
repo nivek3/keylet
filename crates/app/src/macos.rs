@@ -1,6 +1,6 @@
+mod signers;
 use crate::model::{
-    KeyRequest, Result, SignerKey, SignerSummary, StoredWallet, WalletError, WalletSeed,
-    WalletSummary,
+    KeyRequest, Result, SignerSummary, StoredWallet, WalletError, WalletSeed, WalletSummary,
 };
 use core_foundation::{
     array::CFArray,
@@ -34,6 +34,7 @@ use security_framework_sys::{
     keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate},
     random::{SecRandomCopyBytes, kSecRandomDefault},
 };
+pub(crate) use signers::{CheckedSigner, confirm, require_graphics};
 use std::{
     cell::Cell,
     ptr::{self, NonNull},
@@ -42,9 +43,21 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SETTINGS_SERVICE: &str = "local.keylet.settings.v1";
-const WALLET_SERVICE: &str = "local.keylet.mnemonic.v1";
-const SIGNER_SERVICE: &str = "local.keylet.signer.v1";
+const SETTINGS_SERVICE: &str = if crate::lab::ENABLED {
+    "local.keylet.signerlab.settings.v1"
+} else {
+    "local.keylet.settings.v1"
+};
+const WALLET_SERVICE: &str = if crate::lab::ENABLED {
+    "local.keylet.signerlab.mnemonic.v1"
+} else {
+    "local.keylet.mnemonic.v1"
+};
+const SIGNER_SERVICE: &str = if crate::lab::ENABLED {
+    "local.keylet.signerlab.signer.v1"
+} else {
+    "local.keylet.signer.v1"
+};
 const NODE_TTL_ACCOUNT: &str = "node-authentication-ttl";
 const SIGNER_TTL_ACCOUNT: &str = "signer-authentication-ttl";
 const ITEM_NOT_FOUND: i32 = -25300;
@@ -69,6 +82,7 @@ unsafe extern "C" {
 }
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
     fn EnableSecureEventInput() -> i32;
     fn DisableSecureEventInput() -> i32;
 }
@@ -166,6 +180,33 @@ impl AuthContext {
             context.setLocalizedCancelTitle(Some(&NSString::from_str("Cancel")));
             context.setInteractionNotAllowed(no_interaction);
             Self(context)
+        }
+    }
+
+    pub fn evaluate_owner(
+        &self,
+        reason: &str,
+        reply: impl Fn(bool, bool, isize) + Send + Sync + 'static,
+    ) {
+        use objc2::runtime::Bool;
+        use objc2_foundation::NSError;
+        use objc2_local_authentication::LAPolicy;
+        let callback = block2::RcBlock::new(move |success: Bool, error: *mut NSError| {
+            // SAFETY: LocalAuthentication keeps the optional NSError alive for this call.
+            let error = unsafe { error.as_ref() };
+            reply(
+                success.as_bool(),
+                error.is_none(),
+                error.map_or(0, NSError::code),
+            );
+        });
+        // SAFETY: the nonempty reason outlives the call. LA copies the Send block.
+        unsafe {
+            self.0.evaluatePolicy_localizedReason_reply(
+                LAPolicy::DeviceOwnerAuthentication,
+                &NSString::from_str(reason),
+                &callback,
+            );
         }
     }
 
@@ -283,6 +324,7 @@ impl Vault {
             }
             let info = Dict::wrap_under_create_rule(info);
             validate_signing(&info, &id, &group)?;
+            crate::lab::validate(&id, &group)?;
         }
         Ok(Self { group })
     }
@@ -406,37 +448,13 @@ impl Vault {
             WALLET_SERVICE,
             name,
             &format!("Keylet: {name}"),
-            &data,
+            &CFData::from_buffer(&data),
             Some(summary.fingerprint()?),
         )
     }
 
-    pub fn insert_signer(
-        &self,
-        name: &str,
-        key: &SignerKey,
-        fingerprint: Option<[u8; 32]>,
-    ) -> Result<()> {
-        crate::model::validate_name(name)?;
-        key.validate()?;
-        self.insert_protected(
-            SIGNER_SERVICE,
-            name,
-            &format!("Keylet signer: {name}"),
-            &key.encode(),
-            fingerprint,
-        )
-    }
-
-    fn insert_protected(
-        &self,
-        service: &str,
-        name: &str,
-        label: &str,
-        data: &[u8],
-        fingerprint: Option<[u8; 32]>,
-    ) -> Result<()> {
-        // SAFETY: the query and access-control wrappers outlive SecItemAdd; created objects are wrapped under the create rule and released once.
+    fn presence_acl() -> Result<CFType> {
+        // SAFETY: the returned ACL and optional error are owned and released once.
         unsafe {
             let mut error = ptr::null_mut();
             let acl = SecAccessControlCreateWithFlags(
@@ -445,13 +463,32 @@ impl Vault {
                 kSecAccessControlUserPresence,
                 &raw mut error,
             );
-            if !error.is_null() {
+            let failed = !error.is_null();
+            if failed {
                 let _ = CFType::wrap_under_create_rule(error.cast());
             }
             if acl.is_null() {
                 return Err(WalletError::Configuration);
             }
             let acl = CFType::wrap_under_create_rule(acl.cast());
+            if failed {
+                return Err(WalletError::Configuration);
+            }
+            Ok(acl)
+        }
+    }
+
+    fn insert_protected(
+        &self,
+        service: &str,
+        name: &str,
+        label: &str,
+        data: &CFData,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<()> {
+        // SAFETY: the query and access-control wrappers outlive SecItemAdd; created objects are wrapped under the create rule and released once.
+        unsafe {
+            let acl = Self::presence_acl()?;
             let mut q = self.item_query(service, Some(name));
             q.push((symbol(kSecAttrAccessControl), acl));
             if let Some(bytes) = fingerprint {
@@ -461,7 +498,7 @@ impl Vault {
                 ));
             }
             q.push((symbol(kSecAttrLabel), CFString::new(label).as_CFType()));
-            q.push((symbol(kSecValueData), CFData::from_buffer(data).as_CFType()));
+            q.push((symbol(kSecValueData), data.as_CFType()));
             // Never update duplicates or fall back to the file-based Keychain.
             status(SecItemAdd(
                 Dict::from_CFType_pairs(&q).as_concrete_TypeRef(),
@@ -592,83 +629,6 @@ impl Vault {
         Ok((address, summary))
     }
 
-    /// Verifies that the cached local signer summary matches Keychain's stored fingerprint
-    /// without prompting Touch ID.
-    pub fn verified_signer(&self, cached: &SignerSummary) -> bool {
-        let context = AuthContext::new("verify a cached local signer", true);
-        let mut query = self.item_query(SIGNER_SERVICE, Some(&cached.name));
-        // SAFETY: Security exports these constants for the lifetime of the process.
-        unsafe {
-            query.push((
-                symbol(kSecReturnAttributes),
-                CFBoolean::true_value().as_CFType(),
-            ));
-            query.push((symbol(kSecUseAuthenticationContext), context.as_cf()));
-            let Ok(item) = Self::copy_item(&query) else {
-                return false;
-            };
-            let Ok(attributes) = dictionary(&item) else {
-                return false;
-            };
-            let Some(stored) = attributes
-                .find(symbol(kSecAttrGeneric))
-                .and_then(|value| value.downcast::<CFData>())
-            else {
-                return false;
-            };
-            cached.matches_fingerprint(stored.bytes())
-        }
-    }
-
-    /// Reads an authenticated local signer, carries over its origin only if the curve and
-    /// public key still match, and binds the updated fingerprint to that exact Keychain item.
-    pub fn refresh_signer(
-        &self,
-        name: &str,
-        previous: Option<&SignerSummary>,
-        context: &AuthContext,
-    ) -> Result<SignerSummary> {
-        let mut query = self.protected_data_query(SIGNER_SERVICE, name, context)?;
-        // SAFETY: Security exports these constants for the lifetime of the process.
-        unsafe {
-            query.push((
-                symbol(kSecReturnPersistentRef),
-                CFBoolean::true_value().as_CFType(),
-            ));
-        }
-        let item = dictionary(&Self::copy_item(&query)?).map_err(|_| WalletError::Corrupt)?;
-        // SAFETY: the item dictionary owns the returned value.
-        let data = item
-            .find(unsafe { symbol(kSecValueData) })
-            .ok_or(WalletError::Corrupt)?;
-        let key = Self::decode_signer(&data)?;
-        let (public_key, _) = key.public_key_and_address()?;
-        let origin = SignerSummary::carry_origin(previous, key.curve, &public_key);
-        let summary = SignerSummary::from_key(name, &key, origin)?;
-        let target = Self::persistent_item_query(&item, context)?;
-        let digest = CFData::from_buffer(&summary.fingerprint()?);
-        // SAFETY: both dictionaries retain their values for the duration of SecItemUpdate.
-        unsafe {
-            let attributes =
-                Dict::from_CFType_pairs(&[(symbol(kSecAttrGeneric), digest.as_CFType())]);
-            status(SecItemUpdate(
-                target.as_concrete_TypeRef(),
-                attributes.as_concrete_TypeRef(),
-            ))
-        }?;
-        Ok(summary)
-    }
-
-    pub fn read_signer(&self, name: &str, context: &AuthContext) -> Result<SignerKey> {
-        let q = self.protected_data_query(SIGNER_SERVICE, name, context)?;
-        Self::decode_signer(&Self::copy_item(&q)?)
-    }
-
-    fn decode_signer(data: &CFType) -> Result<SignerKey> {
-        let data = data.downcast::<CFData>().ok_or(WalletError::Corrupt)?;
-        SignerKey::decode(data.bytes())
-    }
-
     #[cfg(test)]
     fn names_query(&self, context: &AuthContext) -> Dict {
         self.service_names_query(WALLET_SERVICE, context)
@@ -713,9 +673,14 @@ impl Vault {
                     .map_err(|_| WalletError::Corrupt)?;
                 if let Some(name) = string(value(&row, &symbol(kSecAttrAccount).to_string())) {
                     names.push(name);
+                } else if service == SIGNER_SERVICE {
+                    return Err(WalletError::Keychain);
                 }
             }
             names.sort();
+            if service == SIGNER_SERVICE && names.windows(2).any(|w| w[0] == w[1]) {
+                return Err(WalletError::CatalogChanged);
+            }
             Ok(names)
         }
     }
@@ -740,37 +705,32 @@ impl Vault {
             .collect()
     }
 
-    /// Rebuilds every local signer's display cache from Keychain, preserving remembered origin
-    /// tags only when the curve and public key still match, and updating Keychain fingerprints.
-    pub fn signer_summaries(&self, previous: &[SignerSummary]) -> Result<Vec<SignerSummary>> {
-        let context = AuthContext::new("refresh your local signers and public keys", false);
-        self.names_with_context(SIGNER_SERVICE, &context)?
-            .into_iter()
-            .map(|name| {
-                let old = previous.iter().find(|entry| entry.name == name);
-                self.refresh_signer(&name, old, &context)
-            })
-            .collect()
+    fn persistent_reference(item: &Dict) -> Result<CFData> {
+        // SAFETY: Security exports this constant for the lifetime of the process.
+        item.find(unsafe { symbol(kSecValuePersistentRef) })
+            .and_then(|v| v.downcast::<CFData>())
+            .filter(|data| !data.is_empty())
+            .ok_or(WalletError::Corrupt)
     }
 
     fn persistent_item_query(item: &Dict, context: &AuthContext) -> Result<Dict> {
-        // SAFETY: Security exports these CFString constants for the lifetime of the process.
+        Ok(Self::reference_query(
+            &Self::persistent_reference(item)?,
+            context,
+        ))
+    }
+
+    fn reference_query(reference: &CFData, context: &AuthContext) -> Dict {
+        // SAFETY: these constants live for the process and the dictionary retains its values.
         unsafe {
-            let key = symbol(kSecValuePersistentRef);
-            let persistent_ref = item
-                .find(&key)
-                .and_then(|v| v.downcast::<CFData>())
-                .filter(|data| !data.is_empty())
-                .ok_or(WalletError::Corrupt)?;
-            // The data protection Keychain selects the item directly by persistent reference.
-            Ok(Dict::from_CFType_pairs(&[
-                (key, persistent_ref.as_CFType()),
+            Dict::from_CFType_pairs(&[
+                (symbol(kSecValuePersistentRef), reference.as_CFType()),
                 (
                     symbol(kSecUseDataProtectionKeychain),
                     CFBoolean::true_value().as_CFType(),
                 ),
                 (symbol(kSecUseAuthenticationContext), context.as_cf()),
-            ]))
+            ])
         }
     }
 
@@ -779,37 +739,6 @@ impl Vault {
         self.delete_protected(WALLET_SERVICE, name, &context, |data| {
             Self::decode_wallet(data).map(drop)
         })
-    }
-
-    pub fn delete_signer(&self, name: &str) -> Result<()> {
-        let context = AuthContext::new(
-            &format!("permanently delete local signer \"{name}\""),
-            false,
-        );
-        self.delete_protected(SIGNER_SERVICE, name, &context, |data| {
-            Self::decode_signer(data).map(drop)
-        })
-    }
-
-    /// Deletes a local signer only after authenticating and verifying that its public key
-    /// still matches `expected_public_key`.
-    pub fn delete_signer_matching(&self, name: &str, expected_public_key: &str) -> Result<()> {
-        let context = AuthContext::new(
-            &format!("permanently delete local signer \"{name}\""),
-            false,
-        );
-        self.delete_protected(SIGNER_SERVICE, name, &context, |data| {
-            let key = Self::decode_signer(data)?;
-            Self::verify_signer_for_delete(&key, expected_public_key)
-        })
-    }
-
-    fn verify_signer_for_delete(key: &SignerKey, expected_public_key: &str) -> Result<()> {
-        let (actual, _) = key.public_key_and_address()?;
-        if !actual.eq_ignore_ascii_case(expected_public_key) {
-            return Err(WalletError::PublicKey);
-        }
-        Ok(())
     }
 
     fn delete_protected(
@@ -883,6 +812,11 @@ pub fn random_secret<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
 
 pub struct SecureInput(bool);
 impl SecureInput {
+    pub fn ready(&self) -> bool {
+        // SAFETY: this Carbon getter takes no arguments and returns a Boolean.
+        self.0 && unsafe { IsSecureEventInputEnabled() != 0 }
+    }
+
     pub fn new() -> Self {
         Self(false)
     }
@@ -937,7 +871,11 @@ impl Clipboard {
 
     pub fn new() -> Self {
         Self {
-            board: NSPasteboard::generalPasteboard(),
+            board: if crate::lab::ENABLED {
+                NSPasteboard::pasteboardWithUniqueName()
+            } else {
+                NSPasteboard::generalPasteboard()
+            },
             expiry: None,
         }
     }
@@ -1044,8 +982,12 @@ impl ClipboardGate {
         })
     }
 
+    pub fn ready(&self) -> bool {
+        self.monitor.is_some() && self.blocked.get()
+    }
+
     pub fn set_blocked(&self, blocked: bool) {
-        self.blocked.set(blocked);
+        self.blocked.set(blocked || crate::lab::ENABLED);
     }
 }
 
@@ -1284,28 +1226,6 @@ mod tests {
         assert_eq!(status(-25308), Err(WalletError::Authentication));
         assert_eq!(status(-25299), Err(WalletError::Duplicate));
         assert_eq!(status(-1), Err(WalletError::Keychain));
-    }
-
-    #[test]
-    fn signer_delete_validation_rejects_mismatched_public_key() {
-        let key_a = SignerKey {
-            curve: crate::model::Curve::Ed25519,
-            secret: Zeroizing::new([17; 32]),
-        };
-        let key_b = SignerKey {
-            curve: crate::model::Curve::Ed25519,
-            secret: Zeroizing::new([42; 32]),
-        };
-        let (pk_a, _) = key_a.public_key_and_address().unwrap();
-        assert!(Vault::verify_signer_for_delete(&key_a, &pk_a).is_ok());
-        assert_eq!(
-            Vault::verify_signer_for_delete(&key_a, ""),
-            Err(WalletError::PublicKey)
-        );
-        assert_eq!(
-            Vault::verify_signer_for_delete(&key_b, &pk_a),
-            Err(WalletError::PublicKey)
-        );
     }
 
     #[test]

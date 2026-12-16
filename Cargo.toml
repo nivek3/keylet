@@ -57,6 +57,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 	"std",
 	"NSApplication",
 	"NSPasteboard",
+	"NSPasteboardItem",
 	"NSEvent",
 	"NSResponder",
 	"NSTextInputContext",
@@ -73,8 +74,16 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
 	"std",
+	"NSArray",
 	"NSBundle",
+	"NSData",
+	"NSDate",
+	"NSObjCRuntime",
+	"NSRunLoop",
 	"NSString",
+	"NSTimer",
+	"NSUUID",
+	"block2",
 ] }
 objc2-local-authentication = { version = "=0.3.2", default-features = false, features = [
 	"std",

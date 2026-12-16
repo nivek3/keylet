@@ -102,6 +102,7 @@ pub(super) enum PendingNavigation {
     SelectWallet(String),
     SelectSigner(String),
     AddWallet,
+    StartWallet(WalletSetup),
     NewSigner,
     OpenSettings,
 }
@@ -310,6 +311,7 @@ impl WalletApp {
                 self.stage = Stage::Signers;
             }
             PendingNavigation::AddWallet => self.add_wallet(),
+            PendingNavigation::StartWallet(setup) => self.start_wallet_setup(setup),
             PendingNavigation::NewSigner => self.start_new_signer(),
             PendingNavigation::OpenSettings => self.open_settings(),
         }
@@ -1647,6 +1649,47 @@ mod tests {
             pending_navigation: None,
             deletion: None,
             cli_result: Rc::new(Cell::new(None)),
+        }
+    }
+
+    #[test]
+    fn add_menu_opens_each_form_directly_without_a_sidebar_action() {
+        for (label, setup, title) in [
+            ("New Wallet", Some(WalletSetup::Create), "New wallet"),
+            ("Import Wallet", Some(WalletSetup::Import), "Import wallet"),
+            ("New Local Signer", None, "New local signer"),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            let screen = || test_ui::screen(920.0, 640.0);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+            };
+            let initial = draw(&mut app, screen());
+            assert!(!initial.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add Local Signer…")));
+            let mut click = screen();
+            test_ui::click(&mut click, egui::pos2(864.0, 19.0));
+            draw(&mut app, click);
+            let menu = draw(&mut app, screen());
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&menu, label).center());
+            draw(&mut app, click);
+            if let Some(expected) = setup {
+                assert_eq!(app.stage, Stage::Details);
+                assert_eq!(app.setup, expected);
+            } else {
+                assert_eq!(app.stage, Stage::NewSigner);
+            }
+            test_ui::text_rect(&draw(&mut app, screen()), title);
+            app.navigate_back();
+            assert_eq!(
+                app.stage,
+                if setup.is_some() {
+                    Stage::Welcome
+                } else {
+                    Stage::Wallets
+                }
+            );
         }
     }
 

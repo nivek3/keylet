@@ -186,16 +186,21 @@ impl WalletApp {
             return;
         }
         if let Some(setup) = choice {
-            self.setup = setup;
-            self.no_passphrase = false;
-            self.advanced_details = false;
-            self.name.clear();
-            self.expected.clear();
-            self.curve = Curve::Secp256k1;
-            self.path = ETH_DERIVATION_PATH.into();
-            self.message.clear();
-            self.stage = Stage::Details;
+            self.start_wallet_setup(setup);
         }
+    }
+
+    pub(super) fn start_wallet_setup(&mut self, setup: WalletSetup) {
+        self.wipe_draft();
+        self.setup = setup;
+        self.no_passphrase = false;
+        self.advanced_details = false;
+        self.name.clear();
+        self.expected.clear();
+        self.curve = Curve::Secp256k1;
+        self.path = ETH_DERIVATION_PATH.into();
+        self.message.clear();
+        self.stage = Stage::Details;
     }
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {

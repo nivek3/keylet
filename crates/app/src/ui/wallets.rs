@@ -1,5 +1,5 @@
 use super::{
-    PendingNavigation, Stage, WalletApp,
+    PendingNavigation, Stage, WalletApp, WalletSetup,
     accounts::WalletSnippetLang,
     signers::{SignerSnippetLang, signer_subtitle},
 };
@@ -392,13 +392,21 @@ impl WalletApp {
         theme::focus_ring(ui, add.rect, add.has_focus());
         egui::Popup::menu(&add).show(|ui| {
             ui.set_min_width(185.0);
-            if ui.button("Create or Import Wallet…").clicked() {
-                self.request_navigation(PendingNavigation::AddWallet);
-                ui.close();
-            }
-            if ui.button("New Local Signer…").clicked() {
-                self.request_navigation(PendingNavigation::NewSigner);
-                ui.close();
+            for (label, target) in [
+                (
+                    "New Wallet",
+                    PendingNavigation::StartWallet(WalletSetup::Create),
+                ),
+                (
+                    "Import Wallet",
+                    PendingNavigation::StartWallet(WalletSetup::Import),
+                ),
+                ("New Local Signer", PendingNavigation::NewSigner),
+            ] {
+                if ui.button(label).clicked() {
+                    self.request_navigation(target);
+                    ui.close();
+                }
             }
         });
 
@@ -598,27 +606,7 @@ impl WalletApp {
                     });
                 });
                 ui.add_space(4.0);
-                if self.signers.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        let add = ui.add(
-                            egui::Button::new(
-                                RichText::new("Add Local Signer…")
-                                    .size(12.0)
-                                    .color(p.accent_text),
-                            )
-                            .frame(false),
-                        );
-                        if add
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.request_navigation(PendingNavigation::NewSigner);
-                        }
-                    });
-                } else {
-                    self.signer_rows(ui);
-                }
+                self.signer_rows(ui);
             });
     }
 

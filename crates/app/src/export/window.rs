@@ -41,7 +41,6 @@ pub(crate) struct ExportController {
 
 #[derive(Clone, Copy)]
 enum Command {
-    Verify,
     Authorize(Action),
     Deliver(Action),
     Cancel,
@@ -79,12 +78,14 @@ impl ExportController {
         let current = SignerCatalog::for_group(&vault.group)?.selection(&self.name)?;
         let reason = format!("Verify local signer · {}", self.name);
         let checked = vault.read_signer(&self.name, &AuthContext::new(&reason, false))?;
-        if let Some(previous) = self.cached.take()
-            && previous.conflicts_with(&checked.record.summary(&self.name, None)?)
+        let summary = checked.record.summary(&self.name, None)?;
+        if let Some(previous) = &self.cached
+            && previous.conflicts_with(&summary)
         {
             return Err(Error::Denied);
         }
         let target = Target::verify(&self.name, checked, current.as_ref())?;
+        self.cached = Some(summary);
         self.flow = Some(Flow::new(self.id, target, now()?));
         Ok(())
     }
@@ -206,8 +207,10 @@ impl ExportController {
         input: &mut SecureInput,
     ) -> Result<()> {
         match cmd {
-            Command::Verify => self.verify(ctx, vault),
-            Command::Authorize(action) => self.authorize(action),
+            Command::Authorize(action) => {
+                self.verify(ctx, vault)?;
+                self.authorize(action)
+            }
             Command::Deliver(action) => self.deliver(action, vault, gate, input),
             Command::Cancel => Err(Error::Cancelled),
             Command::Finish => {
@@ -295,14 +298,8 @@ impl ExportController {
             ctx.request_repaint();
             return None;
         }
-        let command = egui::CentralPanel::default()
-            .show(ctx, |ui| {
-                ui.add_space(28.);
-                egui::ScrollArea::vertical()
-                    .show(ui, |ui| self.draw(ui))
-                    .inner
-            })
-            .inner;
+        egui::CentralPanel::default().show(ctx, |_| {});
+        let command = self.modal(ctx);
         if let Some(cmd) = command
             && let Err(error) = self.command(cmd, ctx, vault, gate, input)
         {
@@ -311,114 +308,233 @@ impl ExportController {
         None
     }
 
+    fn modal(&self, ctx: &egui::Context) -> Option<Command> {
+        let area = ctx.content_rect();
+        let frame = egui::Frame::window(&ctx.style())
+            .inner_margin(22)
+            .corner_radius(16);
+        let id = egui::Id::new(("export", self.id));
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).default_size(area.size()))
+            .frame(frame)
+            .backdrop_color(egui::Color32::from_black_alpha(55))
+            .show(ctx, |ui| {
+                ui.set_width((area.width() - 76.).clamp(280., 480.));
+                ui.set_max_height((area.height() - 88.).max(160.));
+                egui::ScrollArea::vertical()
+                    .max_height((area.height() - 88.).max(160.))
+                    .show(ui, |ui| self.draw(ui))
+                    .inner
+            })
+            .inner
+    }
+
     fn draw(&self, ui: &mut egui::Ui) -> Option<Command> {
-        ui.heading("Export Private Key");
-        if crate::lab::ENABLED {
-            ui.label("Use only disposable test keys with no funds.");
-        }
-        ui.label(&self.name);
-        ui.add_space(8.);
+        use crate::theme::{self, RowValue};
+        let p = theme::palette(ui);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("Export Private Key")
+                    .font(theme::medium_font(20.))
+                    .color(p.ink),
+            );
+        });
+        ui.add_space(12.);
+        theme::group(ui, |ui| {
+            theme::field_row(ui, "Signer", RowValue::Text(&self.name), None);
+            if let Some(info) = &self.cached {
+                if let Some(curve) = info.curve {
+                    theme::group_separator(ui);
+                    theme::field_row(
+                        ui,
+                        "Curve",
+                        RowValue::Text(match curve {
+                            Curve::Ed25519 => "Ed25519",
+                            Curve::Secp256k1 => "secp256k1",
+                        }),
+                        None,
+                    );
+                }
+                if let Some(value) = info.address.as_ref().or(info.public_key.as_ref()) {
+                    theme::group_separator(ui);
+                    let label = if info.address.is_some() {
+                        "Address"
+                    } else {
+                        "Public key"
+                    };
+                    theme::field_row(ui, label, RowValue::Mono(value), None);
+                }
+            }
+        });
+        ui.add_space(10.);
         if let Some(native) = &self.native {
             if let Some(lease) = native.lease.borrow().as_ref() {
                 if lease.outcome == Err(Error::Unconfirmed) {
-                    ui.label("Cleanup could not be verified. Replace the clipboard with harmless text and check history.");
-                    if ui.button("Retry Cleanup").clicked() {
-                        return Some(Command::Clear);
-                    }
-                    if ui.button("Accept Risk and Exit").clicked() {
-                        return Some(Command::Acknowledge);
-                    }
-                } else {
-                    remaining(ui, lease.deadline);
-                    ui.label("Keep this window open and paste into a trusted app on this Mac. Copying does not verify a backup. Check the full public key.");
-                    if ui.button("Clear Now").clicked() {
-                        return Some(Command::Clear);
-                    }
-                    if ui.button("Finish and Clear").clicked() {
-                        return Some(Command::Finish);
-                    }
+                    ui.colored_label(p.amber, "Clipboard cleanup failed. Copy harmless text and check your clipboard history.");
+                    ui.add_space(12.);
+                    let buttons = theme::button_bar(
+                        ui,
+                        None,
+                        Some("Accept Risk and Exit"),
+                        theme::Action::primary("Retry Cleanup"),
+                    );
+                    return if buttons.default {
+                        Some(Command::Clear)
+                    } else {
+                        buttons.secondary.then_some(Command::Acknowledge)
+                    };
                 }
-                return None;
+                ui.colored_label(p.emerald, "Private key copied");
+                theme::hint(
+                    ui,
+                    "Paste into a trusted app on this Mac. Keep this window open until the clipboard clears.",
+                );
+                remaining(ui, lease.deadline, "Clearing clipboard in");
+                return theme::button_bar(
+                    ui,
+                    None,
+                    None,
+                    theme::Action::primary("Finish and Clear"),
+                )
+                .default
+                .then_some(Command::Finish);
             }
             if let Some((text, deadline)) = native.shown.borrow().as_ref() {
-                remaining(ui, *deadline);
-                if ui.button("Finish and Hide").clicked() {
-                    return Some(Command::Finish);
-                }
-                paint(ui, text.bytes());
-                return None;
+                theme::hint(ui, "Switching windows hides your private key.");
+                egui::Frame::new()
+                    .fill(p.soft)
+                    .corner_radius(8)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        paint(ui, text.bytes());
+                    });
+                remaining(ui, *deadline, "Hiding key in");
+                return theme::button_bar(
+                    ui,
+                    None,
+                    None,
+                    theme::Action::primary("Finish and Hide"),
+                )
+                .default
+                .then_some(Command::Finish);
             }
         }
-        if let Some(flow) = &self.flow {
-            remaining(ui, flow.deadline);
-            match flow.phase {
-                Phase::Confirm => {
-                    confirmation(ui, &flow.target);
-                    for action in [Action::Show, Action::Copy] {
-                        if ui
-                            .add_enabled(crate::lab::ENABLED, egui::Button::new(action.label()))
-                            .clicked()
-                        {
-                            return Some(Command::Authorize(action));
-                        }
-                    }
+        if !crate::lab::ENABLED {
+            theme::hint(ui, "Private key export is unavailable in this build.");
+            return theme::primary(ui, "Close")
+                .clicked()
+                .then_some(Command::Cancel);
+        }
+        ui.label(egui::RichText::new("Anyone with this key can access your funds.").color(p.amber));
+        theme::hint(
+            ui,
+            "Use test keys only. Authenticate each time you show or copy the key.",
+        );
+        ui.add_space(8.);
+        let pending = self.flow.as_ref();
+        let mut show = false;
+        egui::Frame::new()
+            .fill(p.soft)
+            .stroke(egui::Stroke::new(1.0_f32, p.field_border))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("••••  ••••  ••••  ••••")
+                            .size(17.)
+                            .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        show = ui.add_enabled_ui(pending.is_none(), eye).inner;
+                    });
+                });
+            });
+        ui.add_space(6.);
+        if let Some(flow) = pending {
+            if let Phase::Ready(action, _) = flow.phase {
+                let format = match flow.target.curve {
+                    Curve::Ed25519 => "Base58 · 32-byte seed and 32-byte public key",
+                    Curve::Secp256k1 => "Hex · 32-byte private key with 0x prefix",
+                };
+                theme::hint(ui, format);
+                if flow.target.curve == Curve::Secp256k1 {
+                    theme::hint(
+                        ui,
+                        "A non-hardened child key and its parent extended public key can expose the entire subtree.",
+                    );
                 }
-                Phase::Ready(action, _) => {
-                    confirmation(ui, &flow.target);
-                    if ui
-                        .push_id(("deliver", self.id), |ui| ui.button(action.label()))
-                        .inner
-                        .clicked()
-                    {
-                        return Some(Command::Deliver(action));
-                    }
-                }
-                _ => {
-                    ui.label("Waiting for system authentication");
-                }
+                remaining(ui, flow.deadline, "Confirm within");
+                let buttons = ui
+                    .push_id(("deliver", self.id), |ui| {
+                        theme::backup_buttons(ui, None, action.label())
+                    })
+                    .inner;
+                return if buttons.secondary {
+                    Some(Command::Cancel)
+                } else {
+                    buttons.default.then_some(Command::Deliver(action))
+                };
             }
+            ui.spinner();
+            theme::hint(ui, "Waiting for authentication…");
+            return theme::secondary_compact(ui, "Cancel")
+                .clicked()
+                .then_some(Command::Cancel);
+        }
+        theme::hint(
+            ui,
+            "Hidden after 60 seconds. Copies replace the clipboard and clear after 30 seconds. Other apps may retain copies.",
+        );
+        ui.add_space(12.);
+        let buttons = theme::backup_buttons(ui, None, Action::Copy.label());
+        if buttons.secondary {
+            Some(Command::Cancel)
+        } else if show {
+            Some(Command::Authorize(Action::Show))
         } else {
-            ui.label("Each time you show or copy the key, you must authenticate again. You may see two prompts.");
-            if crate::lab::ENABLED {
-                if ui.button("Verify Signer").clicked() {
-                    return Some(Command::Verify);
-                }
-            } else {
-                ui.label("Private key export is unavailable in this build.");
-                if ui.button("Close").clicked() {
-                    return Some(Command::Cancel);
-                }
-                return None;
-            }
+            buttons.default.then_some(Command::Authorize(Action::Copy))
         }
-        ui.button("Cancel").clicked().then_some(Command::Cancel)
     }
 }
 
-fn confirmation(ui: &mut egui::Ui, target: &Target) {
-    ui.label(format!(
-        "{} · {:?} · {}",
-        target.name, target.identity.source, target.curve
-    ));
-    ui.monospace(wallet_crypto::encode_hex(&target.public));
-    match target.curve {
-        Curve::Ed25519 => {
-            ui.label("Base58 encoding of the 32-byte seed followed by the 32-byte public key.");
-        }
-        Curve::Secp256k1 => {
-            ui.label("0x + 64 lowercase hex digits. A non-hardened child private key plus its parent extended public key may expose the entire subtree.");
-        }
+fn eye(ui: &mut egui::Ui) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(32., 26.), egui::Sense::click());
+    let label = Action::Show.label();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let c = rect.center();
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    for sign in [-1., 1.] {
+        ui.painter()
+            .add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    c + egui::vec2(-10., 0.),
+                    c + egui::vec2(-5., sign * 9.),
+                    c + egui::vec2(5., sign * 9.),
+                    c + egui::vec2(10., 0.),
+                ],
+                false,
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
     }
-    ui.label("The key stays visible for up to 60 seconds and hides when you switch windows.");
-    ui.label("Copying can replace the clipboard even if it fails. Paste within 30 seconds. Other apps may retain the key. Cleanup may fail after sleep or a crash.");
+    ui.painter().circle_filled(c, 3., color);
+    crate::theme::focus_ring(ui, rect, response.has_focus());
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
 }
 
-fn remaining(ui: &mut egui::Ui, deadline: Duration) {
-    let seconds = deadline
-        .saturating_sub(now().unwrap_or(Duration::MAX))
-        .as_secs_f64()
-        .ceil();
-    ui.label(format!("Remaining {seconds:.0} s"));
+fn remaining(ui: &mut egui::Ui, deadline: Duration, label: &str) {
+    let left = deadline.saturating_sub(now().unwrap_or(Duration::MAX));
+    let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+    crate::theme::hint(ui, &format!("{label} {seconds} s"));
+    ui.add_space(8.);
 }
 
 // Only public one-character strings enter the font cache. No Label, TextEdit,
@@ -429,7 +545,7 @@ fn paint(ui: &mut egui::Ui, bytes: &[u8]) {
         .map(|c| {
             ui.painter().layout_no_wrap(
                 char::from(c).to_string(),
-                egui::FontId::monospace(20.),
+                egui::FontId::monospace((ui.available_width() / 22.).clamp(12., 18.)),
                 color,
             )
         })
@@ -486,9 +602,10 @@ pub(crate) fn run(vault: Vault, name: String) -> Result<()> {
     macos::require_graphics().map_err(|_| Error::Gui)?;
     super::install_exit_guard()?;
     let outcome = Rc::new(Cell::new(None));
+    let cached = SignerCatalog::for_group(&vault.group)?.selection(&name)?;
     let app = Standalone {
         vault,
-        controller: ExportController::new(name, None),
+        controller: ExportController::new(name, cached),
         gate: ClipboardGate::new()?,
         input: SecureInput::new(),
         result: Rc::clone(&outcome),
@@ -510,4 +627,84 @@ pub(crate) fn run(vault: Vault, name: String) -> Result<()> {
     )
     .map_err(|_| Error::Gui)?;
     outcome.get().unwrap_or(Err(Error::Cancelled))
+}
+
+#[cfg(all(test, feature = "signer-lab"))]
+mod tests {
+    use super::*;
+    use crate::test_ui;
+
+    #[test]
+    fn export_modal_keeps_actions_visible_and_routes_clicks_to_authentication() {
+        for (w, h) in [(920., 640.), (600., 440.)] {
+            for action in [Some(Action::Show), Some(Action::Copy), None] {
+                let ctx = test_ui::context();
+                let info = SignerSummary {
+                    name: "demo".into(),
+                    curve: Some(Curve::Ed25519),
+                    address: Some("1".repeat(44)),
+                    ..Default::default()
+                };
+                let controller = ExportController::new(info.name.clone(), Some(info));
+                let frame = |click| {
+                    let mut raw = test_ui::screen(w, h);
+                    if let Some(pos) = click {
+                        test_ui::click(&mut raw, pos);
+                    }
+                    let mut cmd = None;
+                    let out = ctx.run(raw, |ctx| {
+                        cmd = controller.modal(ctx);
+                    });
+                    (out, cmd)
+                };
+                for _ in 0..4 {
+                    assert!(frame(None).1.is_none());
+                }
+                let (out, _) = frame(None);
+                let title = out
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == "Export Private Key" => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    (title.center().x - w / 2.).abs() < 3.,
+                    "title {title:?} at {w}x{h}"
+                );
+                let copy = test_ui::text_rect(&out, "Copy Private Key");
+                let cancel = test_ui::text_rect(&out, "Cancel");
+                let mask = test_ui::text_rect(&out, "••••  ••••  ••••  ••••");
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        assert_ne!(t.galley.text(), "Verify Signer");
+                        if matches!(t.galley.text(), "Copy Private Key" | "Cancel") {
+                            assert!(
+                                shape.clip_rect.contains_rect(egui::Rect::from_min_size(
+                                    t.pos,
+                                    t.galley.size()
+                                )),
+                                "clipped at {w}x{h}"
+                            );
+                        }
+                    }
+                }
+                let pos = match action {
+                    Some(Action::Show) => egui::pos2(w / 2. + 216., mask.center().y),
+                    Some(Action::Copy) => copy.center(),
+                    None => cancel.center(),
+                };
+                match (action, frame(Some(pos)).1) {
+                    (None, Some(Command::Cancel)) => {}
+                    (Some(expected), Some(Command::Authorize(actual))) => {
+                        assert_eq!(expected, actual);
+                    }
+                    _ => panic!("wrong button at {w}x{h} for {action:?}"),
+                }
+            }
+        }
+    }
 }

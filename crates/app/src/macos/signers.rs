@@ -91,6 +91,20 @@ impl Vault {
         Ok(q)
     }
 
+    // The stored user-presence ACL can include the system's binding marker.
+    // SecAccessControlSetBound is macOS SPI, not a public SDK contract.
+    // Normalize only a fresh expected ACL. Never mutate the returned object,
+    // an insertion ACL or the item itself. All constraints must still match.
+    fn bound_presence_template() -> Result<CFType> {
+        unsafe extern "C" {
+            fn SecAccessControlSetBound(acl: core_foundation::base::CFTypeRef, bound: bool);
+        }
+        let template = Self::presence_acl()?;
+        // SAFETY: presence_acl owns a newly created SecAccessControlRef.
+        unsafe { SecAccessControlSetBound(template.as_CFTypeRef(), true) };
+        Ok(template)
+    }
+
     fn check_signer(&self, name: &str, item: &Dict) -> Result<CheckedSigner> {
         let acl = Self::presence_acl()?;
         // SAFETY: Security exports these keys for the process lifetime. The returned
@@ -100,12 +114,26 @@ impl Vault {
                 (kSecAttrAccessGroup, CFString::new(&self.group).as_CFType()),
                 (kSecAttrAccount, CFString::new(name).as_CFType()),
                 (kSecAttrService, CFString::new(SIGNER_SERVICE).as_CFType()),
-                (kSecAttrSynchronizable, CFBoolean::false_value().as_CFType()),
-                (kSecAttrAccessControl, acl),
             ] {
                 if *item.find(symbol(key)).ok_or(WalletError::Corrupt)? != expected {
                     return Err(WalletError::Corrupt);
                 }
+            }
+            let sync = item
+                .find(symbol(kSecAttrSynchronizable))
+                .ok_or(WalletError::Corrupt)?;
+            if *sync != CFBoolean::false_value().as_CFType()
+                && sync
+                    .downcast::<core_foundation::number::CFNumber>()
+                    .is_none_or(|value| value != core_foundation::number::CFNumber::from(0i32))
+            {
+                return Err(WalletError::Corrupt);
+            }
+            let actual = item
+                .find(symbol(kSecAttrAccessControl))
+                .ok_or(WalletError::Corrupt)?;
+            if *actual != acl && *actual != Self::bound_presence_template()? {
+                return Err(WalletError::Corrupt);
             }
             // The query fixes the class and the ACL fixes the accessibility.
             for (key, expected) in [
@@ -335,6 +363,40 @@ mod tests {
             ));
         }
         pairs
+    }
+
+    #[test]
+    fn stored_signer_attributes_accept_bound_user_presence_and_numeric_false_only() {
+        use core_foundation::number::CFNumber;
+        let vault = vault();
+        let mut pairs = attributes(&vault);
+        // SAFETY: these are process-lifetime Security keys.
+        let (sync, acl) = unsafe {
+            (
+                symbol(kSecAttrSynchronizable),
+                symbol(kSecAttrAccessControl),
+            )
+        };
+        pairs.retain(|(name, _)| name != &sync && name != &acl);
+        pairs.push((acl, Vault::bound_presence_template().unwrap()));
+        for (value, valid) in [
+            (CFNumber::from(0i32).as_CFType(), true),
+            (CFBoolean::false_value().as_CFType(), true),
+            (CFBoolean::true_value().as_CFType(), false),
+            (CFNumber::from(1i32).as_CFType(), false),
+            (CFNumber::from(-1i32).as_CFType(), false),
+            (CFNumber::from(0.5f64).as_CFType(), false),
+            (CFString::new("0").as_CFType(), false),
+        ] {
+            pairs.push((sync.clone(), value));
+            assert_eq!(
+                vault
+                    .check_signer("bot", &Dict::from_CFType_pairs(&pairs))
+                    .is_ok(),
+                valid
+            );
+            pairs.pop();
+        }
     }
 
     #[test]

@@ -1808,6 +1808,78 @@ mod tests {
     }
 
     #[test]
+    fn backup_row_routes_export_and_keeps_sign_only_read_only() {
+        use crate::model::{
+            SignerOrigin,
+            record::{Identity, Policy, Source, State},
+        };
+        let verified = |policy| {
+            State::Verified(Identity {
+                instance: [1; 16],
+                policy,
+                source: Source::Random,
+            })
+        };
+        for (state, busy) in [
+            (State::Cached, false),
+            (verified(Policy::Exportable), false),
+            (verified(Policy::Exportable), true),
+            (verified(Policy::SignOnly), false),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.stage = Stage::Signers;
+            app.signers.push(SignerSummary {
+                name: "demo".into(),
+                curve: Some(Curve::Ed25519),
+                state,
+                origin: Some(SignerOrigin::Random),
+                public_key: Some(format!("0x{}", "11".repeat(32))),
+                ..Default::default()
+            });
+            if busy {
+                app.clipboard.copy("public fixture").unwrap();
+            }
+            let screen = || test_ui::screen(560., 560.);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.signer_detail(ui))
+            };
+            let first = draw(&mut app, screen());
+            let count = |label: &str| {
+                first
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
+                    .count()
+            };
+            let sign_only = state == verified(Policy::SignOnly);
+            let export = crate::lab::ENABLED && !sign_only;
+            assert_eq!(count("Permission"), 0);
+            assert_eq!(count("Export Private Key"), 0);
+            assert_eq!(count("Backup"), 1);
+            assert_eq!(count("Export"), usize::from(export));
+            assert_eq!(count("Signing only"), usize::from(sign_only));
+            let backup = test_ui::text_rect(&first, "Backup");
+            let status = if export || sign_only {
+                let right =
+                    test_ui::text_rect(&first, if export { "Export" } else { "Signing only" });
+                assert!(
+                    right.left() > test_ui::text_rect(&first, "Device-only random key").right()
+                );
+                assert!((right.center().y - backup.center().y).abs() < 2.);
+                right
+            } else {
+                backup
+            };
+            let mut click = screen();
+            test_ui::click(&mut click, status.center());
+            draw(&mut app, click);
+            assert_eq!(app.export.is_some(), export && !busy);
+            assert_eq!(app.stage, Stage::Signers);
+        }
+    }
+
+    #[test]
     fn signer_delete_requires_cached_public_key_before_confirmation() {
         let ctx = test_ui::context();
         let mut app = test_app();

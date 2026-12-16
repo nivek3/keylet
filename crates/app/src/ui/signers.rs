@@ -214,22 +214,7 @@ impl WalletApp {
         theme::signer_detail_header(ui, &entry.name, &subtitle);
         ui.add_space(14.0);
 
-        if ui
-            .add_enabled(
-                !self.clipboard.has_copy(),
-                egui::Button::new("Export Private Key"),
-            )
-            .on_disabled_hover_text("Finish the previous clipboard task first")
-            .clicked()
-        {
-            self.clipboard_gate.set_blocked(true);
-            self.export = Some(crate::export::ExportController::new(
-                entry.name.clone(),
-                Some(entry),
-            ));
-            ui.ctx().request_repaint();
-            return;
-        }
+        let mut export_clicked = false;
         let copied = self.copied.filter(|_| self.clipboard.has_copy());
         let mut copy_field: Option<SignerCopyField> = None;
         let mut verify_clicked = false;
@@ -244,15 +229,6 @@ impl WalletApp {
         };
 
         theme::group(ui, |ui| {
-            let access = match entry.state {
-                State::Verified(id) if id.policy == Policy::Exportable => {
-                    "Private key export allowed"
-                }
-                State::Verified(_) => "Signing only",
-                State::Cached | State::Unavailable => "Verify to check permissions",
-            };
-            theme::field_row(ui, "Permission", RowValue::Muted(access), None);
-            theme::group_separator(ui);
             if let Some(pk) = &entry.public_key
                 && matches!(entry.state, State::Verified(_))
             {
@@ -280,40 +256,48 @@ impl WalletApp {
                 }
             }
             theme::group_separator(ui);
-            match &entry.origin {
-                Some(SignerOrigin::Random) => {
-                    theme::field_row(
-                        ui,
-                        "Backup",
-                        RowValue::Warning("Device-only random key"),
-                        None,
-                    );
+            let backup = match &entry.origin {
+                Some(SignerOrigin::Random) => RowValue::Warning("Device-only random key"),
+                Some(SignerOrigin::Derived { .. }) => RowValue::Text("Derived from wallet"),
+                None if matches!(entry.state, State::Verified(id) if id.source == Source::Wallet) => {
+                    RowValue::Muted("Derived · path unknown")
                 }
-                Some(SignerOrigin::Derived { wallet, path }) => {
-                    let exists = self.wallets.iter().any(|w| w.name == *wallet);
-                    let desc = format!("{wallet} · {path}");
-                    if theme::field_row(
-                        ui,
-                        "Cached source",
-                        RowValue::Mono(&desc),
-                        exists.then_some("Open"),
-                    )
-                    .clicked()
-                    {
-                        jump_wallet = Some(wallet.clone());
-                    }
-                }
-                None => {
-                    let kind = if matches!(entry.state,State::Verified(id) if id.source == Source::Wallet)
-                    {
-                        "Derived · path unknown"
-                    } else {
-                        "Unknown"
-                    };
-                    theme::field_row(ui, "Origin", RowValue::Muted(kind), None);
-                }
+                None => RowValue::Muted("Unknown"),
+            };
+            // A cached row may open the dialog, but only the authenticated
+            // Keychain record can authorize an export.
+            if matches!(entry.state, State::Verified(id) if id.policy == Policy::SignOnly) {
+                theme::status_row(ui, "Backup", backup, "Signing only");
+            } else if crate::lab::ENABLED {
+                let busy = self.clipboard.has_copy();
+                let response = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        theme::field_row(ui, "Backup", backup, Some("Export"))
+                    })
+                    .inner;
+                export_clicked = !busy
+                    && response
+                        .on_disabled_hover_text("Finish the previous clipboard task first")
+                        .clicked();
+            } else {
+                theme::field_row(ui, "Backup", backup, None);
             }
             theme::group_separator(ui);
+            if let Some(SignerOrigin::Derived { wallet, path }) = &entry.origin {
+                let exists = self.wallets.iter().any(|w| w.name == *wallet);
+                let desc = format!("{wallet} · {path}");
+                if theme::field_row(
+                    ui,
+                    "Cached source",
+                    RowValue::Mono(&desc),
+                    exists.then_some("Open"),
+                )
+                .clicked()
+                {
+                    jump_wallet = Some(wallet.clone());
+                }
+                theme::group_separator(ui);
+            }
             if theme::disclosure_row(ui, "Signing Session", Some(&session_value), false).clicked() {
                 open_settings = true;
             }
@@ -337,6 +321,15 @@ impl WalletApp {
         };
         theme::footnote(ui, footnote);
 
+        if export_clicked {
+            self.clipboard_gate.set_blocked(true);
+            self.export = Some(crate::export::ExportController::new(
+                entry.name.clone(),
+                Some(entry),
+            ));
+            ui.ctx().request_repaint();
+            return;
+        }
         if let Some(field) = copy_field {
             self.copy_signer_field(&entry, field);
         }

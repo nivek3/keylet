@@ -35,17 +35,20 @@ fn signer(curve: Curve) -> CheckedSigner {
     }
 }
 
-fn start(curve: Curve, action: Action) -> Flow<()> {
-    let target = Target::verify("test", signer(curve), None).unwrap();
-    let mut flow = Flow::new(1, target, NOW);
+fn start(action: Action) -> Flow<()> {
+    let mut flow = Flow::new(1, NOW);
     flow.start(action, NOW, ()).unwrap();
     flow
 }
 
 fn ready(curve: Curve, action: Action) -> Flow<()> {
-    let mut flow = start(curve, action);
+    let mut flow = start(action);
     flow.reply(1, action, Ok(()), NOW).unwrap();
-    flow.arm(NOW, true).unwrap();
+    assert_eq!(
+        flow.arm(NOW, |()| Target::verify("test", signer(curve), None))
+            .unwrap(),
+        action
+    );
     flow
 }
 
@@ -53,19 +56,23 @@ fn ready(curve: Curve, action: Action) -> Flow<()> {
 fn both_actions_require_a_fresh_matching_approval_and_consume_it_once() {
     for curve in [Curve::Ed25519, Curve::Secp256k1] {
         for action in [Action::Show, Action::Copy] {
-            let mut flow = start(curve, action);
+            let mut flow = start(action);
             assert!(flow.start(action, NOW, ()).is_err());
             flow.reply(2, action, Ok(()), NOW).unwrap();
             assert!(matches!(flow.phase, Phase::Authenticating(..)));
             flow.reply(1, action, authorization(true, true, 0), NOW)
                 .unwrap();
-            flow.arm(NOW, true).unwrap();
+            assert_eq!(
+                flow.arm(NOW, |()| Target::verify("test", signer(curve), None))
+                    .unwrap(),
+                action
+            );
             let text = flow
                 .take(action, NOW, true, |_, ()| Ok(signer(curve)))
                 .unwrap();
             assert!(super::recipient_tests::matches_public(
                 text.bytes(),
-                &flow.target.public
+                &signer(curve).record.key.public_bytes().unwrap()
             ));
             flow.reply(1, action, Ok(()), NOW).unwrap();
             assert!(
@@ -79,7 +86,7 @@ fn both_actions_require_a_fresh_matching_approval_and_consume_it_once() {
 #[test]
 fn cancel_timeout_blur_and_action_switch_never_read_a_secret() {
     let show = Action::Show;
-    let mut flow = start(Curve::Ed25519, show);
+    let mut flow = start(show);
     flow.reply(1, Action::Copy, Ok(()), NOW).unwrap();
     assert!(matches!(flow.phase, Phase::Authenticating(..)));
     assert_eq!(
@@ -88,7 +95,7 @@ fn cancel_timeout_blur_and_action_switch_never_read_a_secret() {
     );
     flow.reply(1, show, Ok(()), NOW).unwrap();
     assert!(matches!(flow.phase, Phase::Consumed));
-    let mut late = start(Curve::Ed25519, show);
+    let mut late = start(show);
     assert_eq!(
         late.reply(1, show, Ok(()), Duration::from_secs(60)),
         Err(Error::Timeout)
@@ -343,4 +350,24 @@ fn timer_failure_preserves_existing_clipboard() {
     assert!(matches!(result, Err(Error::Copy)));
     assert_eq!(board.writes.get(), 0);
     assert_eq!(board.types.borrow()[0][0], "existing");
+}
+
+#[test]
+fn approval_expires_before_a_delayed_focus_return_and_cannot_be_reused() {
+    for action in [Action::Show, Action::Copy] {
+        let mut flow = start(action);
+        flow.reply(1, action, Ok(()), NOW).unwrap();
+        assert_eq!(
+            flow.arm(Duration::from_secs(2), |()| panic!("late verification")),
+            Err(Error::Timeout)
+        );
+        assert!(matches!(flow.phase, Phase::Consumed));
+        let mut flow = start(action);
+        flow.reply(1, action, Ok(()), NOW).unwrap();
+        assert_eq!(
+            flow.arm(Duration::from_millis(100), |()| Err(Error::Denied)),
+            Err(Error::Denied)
+        );
+        assert!(matches!(flow.phase, Phase::Consumed));
+    }
 }

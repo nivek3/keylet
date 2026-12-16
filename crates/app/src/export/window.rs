@@ -42,7 +42,6 @@ pub(crate) struct ExportController {
 #[derive(Clone, Copy)]
 enum Command {
     Authorize(Action),
-    Deliver(Action),
     Cancel,
     Finish,
     Clear,
@@ -69,33 +68,22 @@ impl ExportController {
         self.quit
     }
 
-    fn verify(&mut self, ctx: &egui::Context, vault: &Vault) -> Result<()> {
+    fn authorize(&mut self, action: Action, ctx: &egui::Context, vault: &Vault) -> Result<()> {
         if self.lock.is_some() || !crate::lab::ENABLED {
             return Err(Error::Denied);
         }
         self.lock = Some(catalog::export_lock(&vault.group)?);
         self.native = Some(Native::start(self.id, ctx)?);
-        let current = SignerCatalog::for_group(&vault.group)?.selection(&self.name)?;
-        let reason = format!("Verify local signer · {}", self.name);
-        let checked = vault.read_signer(&self.name, &AuthContext::new(&reason, false))?;
-        let summary = checked.record.summary(&self.name, None)?;
-        if let Some(previous) = &self.cached
-            && previous.conflicts_with(&summary)
-        {
-            return Err(Error::Denied);
+        let mut reason = format!("{} · {}", action.label(), self.name);
+        if let Some(public) = self.cached.as_ref().and_then(|s| s.public_key.as_deref()) {
+            use sha3::{Digest, Sha3_256};
+            if let Ok(bytes) = base16ct::mixed::decode_vec(public.trim_start_matches("0x")) {
+                let fingerprint = wallet_crypto::encode_hex(&Sha3_256::digest(bytes)[..8]);
+                reason.push_str(" · SHA3-256 ");
+                reason.push_str(&fingerprint);
+            }
         }
-        let target = Target::verify(&self.name, checked, current.as_ref())?;
-        self.cached = Some(summary);
-        self.flow = Some(Flow::new(self.id, target, now()?));
-        Ok(())
-    }
-
-    fn authorize(&mut self, action: Action) -> Result<()> {
-        if !crate::lab::ENABLED {
-            return Err(Error::Denied);
-        }
-        let flow = self.flow.as_mut().ok_or(Error::Denied)?;
-        let reason = flow.target.reason(action);
+        let flow = self.flow.insert(Flow::new(self.id, now()?));
         flow.start(action, now()?, AuthContext::new(&reason, false))?;
         let Phase::Authenticating(_, context) = &flow.phase else {
             return Err(Error::Denied);
@@ -155,7 +143,7 @@ impl ExportController {
         Ok(())
     }
 
-    fn advance(&mut self, input: &mut SecureInput, gate: &ClipboardGate) -> Result<()> {
+    fn check_display(&mut self, input: &SecureInput, gate: &ClipboardGate) -> Result<()> {
         let Some(native) = &self.native else {
             return Ok(());
         };
@@ -169,8 +157,17 @@ impl ExportController {
         }
         if native.shown.borrow().is_some() {
             native.guard(self.epoch, gate, input)?;
-            return Ok(());
         }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        vault: &Vault,
+        input: &mut SecureInput,
+        gate: &ClipboardGate,
+    ) -> Result<()> {
+        let native = self.native.as_ref().ok_or(Error::Denied)?;
         let flow = self.flow.as_mut().ok_or(Error::Denied)?;
         let time = now()?;
         if time >= flow.deadline {
@@ -186,32 +183,36 @@ impl ExportController {
                 }
             }
             Phase::Approved(..) => {
+                if !native.focus_restored()? {
+                    return Ok(());
+                }
                 input.set(true)?;
                 self.epoch = native.epoch.get();
-                flow.arm(native.guard(self.epoch, gate, input)?, true)?;
-            }
-            Phase::Ready(..) => {
-                native.guard(self.epoch, gate, input)?;
+                let action = flow.arm(native.guard(self.epoch, gate, input)?, |context| {
+                    let current = SignerCatalog::for_group(&vault.group)?.selection(&self.name)?;
+                    let checked = vault.verify_export(&self.name, context)?;
+                    let summary = checked.record.summary(&self.name, None)?;
+                    if self
+                        .cached
+                        .as_ref()
+                        .is_some_and(|previous| previous.conflicts_with(&summary))
+                    {
+                        return Err(Error::Denied);
+                    }
+                    let target = Target::verify(&self.name, checked, current.as_ref())?;
+                    self.cached = Some(summary);
+                    Ok(target)
+                })?;
+                self.deliver(action, vault, gate, input)?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn command(
-        &mut self,
-        cmd: Command,
-        ctx: &egui::Context,
-        vault: &Vault,
-        gate: &ClipboardGate,
-        input: &mut SecureInput,
-    ) -> Result<()> {
+    fn command(&mut self, cmd: Command, ctx: &egui::Context, vault: &Vault) -> Result<()> {
         match cmd {
-            Command::Authorize(action) => {
-                self.verify(ctx, vault)?;
-                self.authorize(action)
-            }
-            Command::Deliver(action) => self.deliver(action, vault, gate, input),
+            Command::Authorize(action) => self.authorize(action, ctx, vault),
             Command::Cancel => Err(Error::Cancelled),
             Command::Finish => {
                 let native = self.native.as_ref().ok_or(Error::Denied)?;
@@ -283,7 +284,7 @@ impl ExportController {
             self.lock = None;
             return Some(result);
         }
-        if let Err(error) = self.advance(input, gate) {
+        if let Err(error) = self.check_display(input, gate) {
             self.stop(error);
         }
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -300,10 +301,17 @@ impl ExportController {
         }
         egui::CentralPanel::default().show(ctx, |_| {});
         let command = self.modal(ctx);
-        if let Some(cmd) = command
-            && let Err(error) = self.command(cmd, ctx, vault, gate, input)
-        {
+        // Process Cancel, Escape and window close before consuming an approval.
+        let result = match command {
+            Some(cmd) => self.command(cmd, ctx, vault),
+            None if self.flow.is_some() => self.advance(vault, input, gate),
+            None => Ok(()),
+        };
+        if let Err(error) = result {
             self.stop(error);
+        }
+        if self.terminal.is_some() {
+            let _ = input.set(false);
         }
         None
     }
@@ -452,36 +460,18 @@ impl ExportController {
                 });
             });
         ui.add_space(6.);
-        if let Some(flow) = pending {
-            if let Phase::Ready(action, _) = flow.phase {
-                let format = match flow.target.curve {
-                    Curve::Ed25519 => "Base58 · 32-byte seed and 32-byte public key",
-                    Curve::Secp256k1 => "Hex · 32-byte private key with 0x prefix",
-                };
-                theme::hint(ui, format);
-                if flow.target.curve == Curve::Secp256k1 {
-                    theme::hint(
-                        ui,
-                        "A non-hardened child key and its parent extended public key can expose the entire subtree.",
-                    );
-                }
-                remaining(ui, flow.deadline, "Confirm within");
-                let buttons = ui
-                    .push_id(("deliver", self.id), |ui| {
-                        theme::backup_buttons(ui, None, action.label())
-                    })
-                    .inner;
-                return if buttons.secondary {
-                    Some(Command::Cancel)
-                } else {
-                    buttons.default.then_some(Command::Deliver(action))
-                };
-            }
+        if pending.is_some() {
             ui.spinner();
             theme::hint(ui, "Waiting for authentication…");
             return theme::secondary_compact(ui, "Cancel")
                 .clicked()
                 .then_some(Command::Cancel);
+        }
+        if self.cached.as_ref().and_then(|s| s.curve) == Some(Curve::Secp256k1) {
+            theme::hint(
+                ui,
+                "A non-hardened child key and its parent extended public key can expose the entire subtree.",
+            );
         }
         theme::hint(
             ui,

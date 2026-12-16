@@ -235,6 +235,22 @@ impl Native {
         Ok(())
     }
 
+    // AppKit may restore the key window after LocalAuthentication replies.
+    // Never activate a background window ourselves or wait on another key window.
+    pub fn focus_restored(&self) -> Result<bool> {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().ok_or(Error::Gui)?);
+        let key = app.keyWindow();
+        if app.isHidden()
+            || !self.window.isVisible()
+            || self.window.isMiniaturized()
+            || key.as_deref().is_some_and(|window| window != &*self.window)
+            || !session_unlocked(&app)
+        {
+            return Err(Error::Interrupted);
+        }
+        Ok(app.isActive() && self.window.isKeyWindow() && key.is_some())
+    }
+
     pub fn guard(&self, epoch: u64, gate: &ClipboardGate, input: &SecureInput) -> Result<Duration> {
         let app = NSApplication::sharedApplication(MainThreadMarker::new().ok_or(Error::Gui)?);
         if !app.isActive()

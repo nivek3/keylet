@@ -173,6 +173,14 @@ impl Vault {
         self.check_signer(name, &dictionary(&output)?)
     }
 
+    // An explicit owner check already succeeded for this action. Do not let
+    // either Keychain lookup start another interactive authentication.
+    pub fn verify_export(&self, name: &str, context: &AuthContext) -> Result<CheckedSigner> {
+        // SAFETY: the LA reply has completed and this action owns its context.
+        unsafe { context.0.setInteractionNotAllowed(true) };
+        self.read_signer(name, context)
+    }
+
     /// No account-based retry. Obtain attributes, reference and bytes together.
     pub fn read_export(
         &self,

@@ -8,7 +8,6 @@ use crate::{
 };
 use core_foundation::data::CFData;
 use std::time::Duration;
-use wallet_crypto::encode_hex;
 
 #[derive(PartialEq)]
 pub(super) struct Target {
@@ -40,39 +39,26 @@ impl Target {
             public: checked.record.key.public_bytes()?,
         })
     }
-
-    pub fn reason(&self, action: Action) -> String {
-        use sha3::{Digest, Sha3_256};
-        let fingerprint = encode_hex(&Sha3_256::digest(&self.public)[..8]);
-        format!(
-            "{} · {} · {} · SHA3-256 {fingerprint}",
-            action.label(),
-            self.name,
-            self.curve
-        )
-    }
 }
 
 pub(super) enum Phase<C> {
     Confirm,
     Authenticating(Action, C),
     Approved(Action, C),
-    Ready(Action, C),
+    Ready(Action, C, Target),
     Consumed,
 }
 
 pub(super) struct Flow<C> {
     pub id: u64,
-    pub target: Target,
     pub deadline: Duration,
     pub phase: Phase<C>,
 }
 
 impl<C> Flow<C> {
-    pub fn new(id: u64, target: Target, now: Duration) -> Self {
+    pub fn new(id: u64, now: Duration) -> Self {
         Self {
             id,
-            target,
             deadline: now + Duration::from_secs(60),
             phase: Phase::Confirm,
         }
@@ -113,22 +99,25 @@ impl<C> Flow<C> {
         };
         outcome?;
         self.phase = Phase::Approved(action, context);
-        self.deadline = now + Duration::from_secs(10);
+        // Allow only a brief handoff from the system prompt back to this window.
+        self.deadline = now + Duration::from_secs(2);
         Ok(())
     }
 
     // Run in a later UI pass, after an independent native focus and input check.
-    pub fn arm(&mut self, now: Duration, safe: bool) -> Result<()> {
+    pub fn arm(
+        &mut self,
+        now: Duration,
+        verify: impl FnOnce(&C) -> Result<Target>,
+    ) -> Result<Action> {
         self.check(now)?;
         let Phase::Approved(action, context) = std::mem::replace(&mut self.phase, Phase::Consumed)
         else {
             return Err(Error::Denied);
         };
-        if !safe {
-            return Err(Error::Interrupted);
-        }
-        self.phase = Phase::Ready(action, context);
-        Ok(())
+        let target = verify(&context)?;
+        self.phase = Phase::Ready(action, context, target);
+        Ok(action)
     }
 
     pub fn take(
@@ -139,23 +128,24 @@ impl<C> Flow<C> {
         read: impl FnOnce(&Target, &C) -> Result<CheckedSigner>,
     ) -> Result<Encoded> {
         self.check(now)?;
-        let Phase::Ready(expected, context) = std::mem::replace(&mut self.phase, Phase::Consumed)
+        let Phase::Ready(expected, context, target) =
+            std::mem::replace(&mut self.phase, Phase::Consumed)
         else {
             return Err(Error::Denied);
         };
         if !safe || action != expected {
             return Err(Error::Interrupted);
         }
-        let checked = read(&self.target, &context);
+        let checked = read(&target, &context);
         drop(context);
         let checked = checked?;
-        if checked.reference != self.target.reference
-            || checked.record.identity != self.target.identity
+        if checked.reference != target.reference
+            || checked.record.identity != target.identity
             || checked.record.identity.policy != Policy::Exportable
-            || checked.record.key.curve != self.target.curve
+            || checked.record.key.curve != target.curve
         {
             return Err(Error::Denied);
         }
-        Encoded::new(&checked.record.key, &self.target.public)
+        Encoded::new(&checked.record.key, &target.public)
     }
 }

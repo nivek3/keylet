@@ -48,6 +48,15 @@ enum Command {
     Acknowledge,
 }
 
+#[derive(Clone, Copy)]
+enum KeyView<'a> {
+    Masked,
+    Waiting,
+    Revealed(&'a [u8], Duration),
+    Copied(Duration),
+    CleanupFailed,
+}
+
 impl ExportController {
     pub fn new(name: String, cached: Option<SignerSummary>) -> Self {
         Self {
@@ -317,9 +326,35 @@ impl ExportController {
     }
 
     fn modal(&self, ctx: &egui::Context) -> Option<Command> {
+        if let Some(native) = &self.native {
+            if let Some(lease) = native.lease.borrow().as_ref() {
+                let view = if lease.outcome == Err(Error::Unconfirmed) {
+                    KeyView::CleanupFailed
+                } else {
+                    KeyView::Copied(lease.deadline)
+                };
+                return self.modal_view(ctx, view);
+            }
+            if let Some((text, deadline)) = native.shown.borrow().as_ref() {
+                return self.modal_view(ctx, KeyView::Revealed(text.bytes(), *deadline));
+            }
+        }
+        self.modal_view(
+            ctx,
+            if self.flow.is_some() {
+                KeyView::Waiting
+            } else {
+                KeyView::Masked
+            },
+        )
+    }
+
+    fn modal_view(&self, ctx: &egui::Context, view: KeyView<'_>) -> Option<Command> {
         let area = ctx.content_rect();
+        let compact = area.height() < 540.;
+        let height = (area.height() - if compact { 40. } else { 88. }).max(160.);
         let frame = egui::Frame::window(&ctx.style())
-            .inner_margin(22)
+            .inner_margin(if compact { 14 } else { 22 })
             .corner_radius(16);
         let id = egui::Id::new(("export", self.id));
         egui::Modal::new(id)
@@ -328,16 +363,19 @@ impl ExportController {
             .backdrop_color(egui::Color32::from_black_alpha(55))
             .show(ctx, |ui| {
                 ui.set_width((area.width() - 76.).clamp(280., 480.));
-                ui.set_max_height((area.height() - 88.).max(160.));
+                ui.set_max_height(height);
+                if compact {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                }
                 egui::ScrollArea::vertical()
-                    .max_height((area.height() - 88.).max(160.))
-                    .show(ui, |ui| self.draw(ui))
+                    .max_height(height)
+                    .show(ui, |ui| self.draw(ui, view))
                     .inner
             })
             .inner
     }
 
-    fn draw(&self, ui: &mut egui::Ui) -> Option<Command> {
+    fn draw(&self, ui: &mut egui::Ui, view: KeyView<'_>) -> Option<Command> {
         use crate::theme::{self, RowValue};
         let p = theme::palette(ui);
         ui.vertical_centered(|ui| {
@@ -375,59 +413,6 @@ impl ExportController {
             }
         });
         ui.add_space(10.);
-        if let Some(native) = &self.native {
-            if let Some(lease) = native.lease.borrow().as_ref() {
-                if lease.outcome == Err(Error::Unconfirmed) {
-                    ui.colored_label(p.amber, "Clipboard cleanup failed. Copy harmless text and check your clipboard history.");
-                    ui.add_space(12.);
-                    let buttons = theme::button_bar(
-                        ui,
-                        None,
-                        Some("Accept Risk and Exit"),
-                        theme::Action::primary("Retry Cleanup"),
-                    );
-                    return if buttons.default {
-                        Some(Command::Clear)
-                    } else {
-                        buttons.secondary.then_some(Command::Acknowledge)
-                    };
-                }
-                ui.colored_label(p.emerald, "Private key copied");
-                theme::hint(
-                    ui,
-                    "Paste into a trusted app on this Mac. Keep this window open until the clipboard clears.",
-                );
-                remaining(ui, lease.deadline, "Clearing clipboard in");
-                return theme::button_bar(
-                    ui,
-                    None,
-                    None,
-                    theme::Action::primary("Finish and Clear"),
-                )
-                .default
-                .then_some(Command::Finish);
-            }
-            if let Some((text, deadline)) = native.shown.borrow().as_ref() {
-                theme::hint(ui, "Switching windows hides your private key.");
-                egui::Frame::new()
-                    .fill(p.soft)
-                    .corner_radius(8)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        paint(ui, text.bytes());
-                    });
-                remaining(ui, *deadline, "Hiding key in");
-                return theme::button_bar(
-                    ui,
-                    None,
-                    None,
-                    theme::Action::primary("Finish and Hide"),
-                )
-                .default
-                .then_some(Command::Finish);
-            }
-        }
         if !crate::lab::ENABLED {
             theme::hint(ui, "Private key export is unavailable in this build.");
             return theme::primary(ui, "Close")
@@ -440,7 +425,6 @@ impl ExportController {
             "Use test keys only. Authenticate each time you show or copy the key.",
         );
         ui.add_space(8.);
-        let pending = self.flow.as_ref();
         let mut show = false;
         egui::Frame::new()
             .fill(p.soft)
@@ -448,43 +432,88 @@ impl ExportController {
             .corner_radius(8)
             .inner_margin(8)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("••••  ••••  ••••  ••••")
-                            .size(17.)
-                            .color(p.muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        show = ui.add_enabled_ui(pending.is_none(), eye).inner;
-                    });
-                });
+                // All encodings fit three rows of 32 characters. Allocate the
+                // same space before authentication and throughout delivery.
+                let size = egui::vec2(ui.available_width(), 3. * LINE_HEIGHT);
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_size(size);
+                        match view {
+                            KeyView::Revealed(bytes, _) => paint(ui, bytes),
+                            KeyView::Masked => {
+                                ui.label(
+                                    egui::RichText::new("••••  ••••  ••••  ••••")
+                                        .size(17.)
+                                        .color(p.muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| show = eye(ui),
+                                );
+                            }
+                            KeyView::Waiting => {
+                                ui.spinner();
+                                ui.label("Waiting for authentication…");
+                            }
+                            KeyView::Copied(_) => {
+                                ui.colored_label(p.emerald, "Private key copied");
+                            }
+                            KeyView::CleanupFailed => {
+                                ui.colored_label(p.amber, "Clipboard cleanup failed");
+                            }
+                        }
+                    },
+                );
             });
         ui.add_space(6.);
-        if pending.is_some() {
-            ui.spinner();
-            theme::hint(ui, "Waiting for authentication…");
-            return theme::secondary_compact(ui, "Cancel")
-                .clicked()
-                .then_some(Command::Cancel);
-        }
         if self.cached.as_ref().and_then(|s| s.curve) == Some(Curve::Secp256k1) {
             theme::hint(
                 ui,
                 "A non-hardened child key and its parent extended public key can expose the entire subtree.",
             );
         }
-        theme::hint(
+        let (hint, primary, secondary) = match view {
+            KeyView::Masked | KeyView::Waiting => (
+                "Hidden after 60 seconds. Copies replace the clipboard and clear after 30 seconds. Other apps may retain copies.".to_owned(),
+                Action::Copy.label(), Some("Cancel")),
+            KeyView::Revealed(_, deadline) => (
+                format!("Hiding key in {} s. Switching windows hides it immediately.", remaining(deadline)),
+                "Finish and Hide", None),
+            KeyView::Copied(deadline) => (
+                format!("Clearing clipboard in {} s. Keep this window open and paste only into a trusted app on this Mac.", remaining(deadline)),
+                "Finish and Clear", None),
+            KeyView::CleanupFailed => (
+                "Copy harmless text and check your clipboard history.".to_owned(),
+                "Retry Cleanup", Some("Accept Risk and Exit")),
+        };
+        ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
+            ui.set_min_height(30.);
+            theme::hint(ui, &hint);
+        });
+        ui.add_space(8.);
+        let buttons = theme::button_bar(
             ui,
-            "Hidden after 60 seconds. Copies replace the clipboard and clear after 30 seconds. Other apps may retain copies.",
+            None,
+            secondary,
+            theme::Action::primary(primary).enabled(!matches!(view, KeyView::Waiting)),
         );
-        ui.add_space(12.);
-        let buttons = theme::backup_buttons(ui, None, Action::Copy.label());
         if buttons.secondary {
-            Some(Command::Cancel)
-        } else if show {
-            Some(Command::Authorize(Action::Show))
-        } else {
-            buttons.default.then_some(Command::Authorize(Action::Copy))
+            return Some(if matches!(view, KeyView::CleanupFailed) {
+                Command::Acknowledge
+            } else {
+                Command::Cancel
+            });
+        }
+        match view {
+            KeyView::Masked if show => Some(Command::Authorize(Action::Show)),
+            KeyView::Masked => buttons.default.then_some(Command::Authorize(Action::Copy)),
+            KeyView::Waiting => None,
+            KeyView::Revealed(..) | KeyView::Copied(_) => {
+                buttons.default.then_some(Command::Finish)
+            }
+            KeyView::CleanupFailed => buttons.default.then_some(Command::Clear),
         }
     }
 }
@@ -520,11 +549,11 @@ fn eye(ui: &mut egui::Ui) -> bool {
         .clicked()
 }
 
-fn remaining(ui: &mut egui::Ui, deadline: Duration, label: &str) {
+const LINE_HEIGHT: f32 = 22.;
+
+fn remaining(deadline: Duration) -> u64 {
     let left = deadline.saturating_sub(now().unwrap_or(Duration::MAX));
-    let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
-    crate::theme::hint(ui, &format!("{label} {seconds} s"));
-    ui.add_space(8.);
+    left.as_secs() + u64::from(left.subsec_nanos() != 0)
 }
 
 // Only public one-character strings enter the font cache. No Label, TextEdit,
@@ -541,10 +570,14 @@ fn paint(ui: &mut egui::Ui, bytes: &[u8]) {
         })
         .collect();
     let width = alphabet.iter().map(|g| g.size().x).fold(0., f32::max) + 1.;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width * 32., 4. * 30.), egui::Sense::hover());
+    let width = width.min(ui.available_width() / 32.);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 3. * LINE_HEIGHT),
+        egui::Sense::hover(),
+    );
     for (row, chunk) in bytes.chunks(32).enumerate() {
         for (col, &c) in chunk.iter().enumerate() {
-            let pos = rect.min + egui::vec2(col as f32 * width, row as f32 * 30.);
+            let pos = rect.min + egui::vec2(col as f32 * width, row as f32 * LINE_HEIGHT);
             ui.painter().galley(
                 pos,
                 std::sync::Arc::clone(&alphabet[usize::from(c - b'0')]),
@@ -623,6 +656,72 @@ pub(crate) fn run(vault: Vault, name: String) -> Result<()> {
 mod tests {
     use super::*;
     use crate::test_ui;
+
+    #[test]
+    fn export_modal_holds_position_through_authentication_reveal_and_copy() {
+        for (w, h) in [(920., 640.), (600., 440.)] {
+            for curve in [Curve::Ed25519, Curve::Secp256k1] {
+                let ctx = test_ui::context();
+                let info = SignerSummary {
+                    name: "demo".into(),
+                    curve: Some(curve),
+                    address: (curve == Curve::Ed25519).then(|| "1".repeat(44)),
+                    public_key: Some("a".repeat(66)),
+                    ..Default::default()
+                };
+                let controller = ExportController::new(info.name.clone(), Some(info));
+                let frame = |view| {
+                    ctx.run(test_ui::screen(w, h), |ctx| {
+                        assert!(controller.modal_view(ctx, view).is_none());
+                    })
+                };
+                for _ in 0..4 {
+                    frame(KeyView::Masked);
+                }
+                let base = frame(KeyView::Masked);
+                let title = test_ui::text_rect(&base, "Export Private Key");
+                let copy = test_ui::text_rect(&base, "Copy Private Key");
+                let deadline = now().unwrap() + Duration::from_secs(60);
+                let sample = vec![b'Z'; if curve == Curve::Ed25519 { 88 } else { 66 }];
+                for (view, button) in [
+                    (KeyView::Waiting, "Copy Private Key"),
+                    (KeyView::Revealed(&sample, deadline), "Finish and Hide"),
+                    (KeyView::Copied(deadline), "Finish and Clear"),
+                    (KeyView::Masked, "Copy Private Key"),
+                ] {
+                    for _ in 0..2 {
+                        let out = frame(view);
+                        assert_eq!(title, test_ui::text_rect(&out, "Export Private Key"));
+                        let action = test_ui::text_rect(&out, button);
+                        assert_eq!(copy.center().y, action.center().y, "{button} at {w}x{h}");
+                        let mut glyphs = 0;
+                        for shape in &out.shapes {
+                            if let egui::Shape::Text(t) = &shape.shape {
+                                let label = t.galley.text();
+                                if label == "Z" {
+                                    glyphs += 1;
+                                }
+                                if label == button || label == "Z" {
+                                    assert!(
+                                        shape.clip_rect.contains_rect(t.visual_bounding_rect()),
+                                        "clipped {label} at {w}x{h} {curve:?}"
+                                    );
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            glyphs,
+                            if matches!(view, KeyView::Revealed(..)) {
+                                sample.len()
+                            } else {
+                                0
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn export_modal_keeps_actions_visible_and_routes_clicks_to_authentication() {

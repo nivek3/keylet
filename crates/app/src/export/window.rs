@@ -35,9 +35,15 @@ pub(crate) struct ExportController {
     native: Option<Rc<Native>>,
     epoch: u64,
     quit: bool,
-    return_to_mask: bool,
+    after_hide: Option<AfterHide>,
     terminal: Option<Result<()>>,
     lock: Option<File>,
+}
+
+#[derive(Clone, Copy)]
+enum AfterHide {
+    Mask,
+    AuthenticateCopy,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +76,7 @@ impl ExportController {
             native: None,
             epoch: 0,
             quit: false,
-            return_to_mask: false,
+            after_hide: None,
             terminal: None,
             lock: None,
         }
@@ -224,14 +230,23 @@ impl ExportController {
 
     fn command(&mut self, cmd: Command, ctx: &egui::Context, vault: &Vault) -> Result<()> {
         match cmd {
-            Command::Authorize(action) => self.authorize(action, ctx, vault),
             Command::Cancel => Err(Error::Cancelled),
-            Command::Hide => {
+            Command::Hide | Command::Authorize(Action::Copy) if self.native.is_some() => {
                 let native = self.native.as_ref().ok_or(Error::Denied)?;
+                if native.shown.borrow().is_none() {
+                    return Err(Error::Denied);
+                }
                 native.conceal(Ok(()));
-                self.return_to_mask = native.outcome.get() == Some(Ok(()));
+                if native.outcome.get() == Some(Ok(())) {
+                    self.after_hide = Some(match cmd {
+                        Command::Hide => AfterHide::Mask,
+                        _ => AfterHide::AuthenticateCopy,
+                    });
+                }
                 Ok(())
             }
+            Command::Hide => Err(Error::Denied),
+            Command::Authorize(action) => self.authorize(action, ctx, vault),
             Command::Finish => {
                 let native = self.native.as_ref().ok_or(Error::Denied)?;
                 native.conceal(Ok(()));
@@ -251,6 +266,7 @@ impl ExportController {
     }
 
     fn stop(&mut self, reason: Error) {
+        self.after_hide = None;
         self.receiver = None;
         self.flow = None;
         if let Some(native) = &self.native {
@@ -294,19 +310,20 @@ impl ExportController {
             self.quit = true;
         }
         ctx.request_repaint_after(Duration::from_millis(80));
+        let mut request_copy = false;
         if let Some(result) = self.terminal {
             // The previous pass painted a blank or masked frame under the native cover.
             self.receiver = None;
             self.flow = None;
             self.native = None;
             self.lock = None;
-            if self.return_to_mask && result.is_ok() && !self.quit {
-                // The masked frame has replaced the secret under the native cover.
-                // A subsequent reveal must acquire a new lock and authenticate again.
-                self.terminal = None;
-                self.return_to_mask = false;
-            } else {
-                return Some(result);
+            // Never reuse the reveal's approval or plaintext for a copy.
+            match self.after_hide.take() {
+                Some(next) if result.is_ok() && !self.quit => {
+                    self.terminal = None;
+                    request_copy = matches!(next, AfterHide::AuthenticateCopy);
+                }
+                _ => return Some(result),
             }
         }
         if let Err(error) = self.check_display(input, gate) {
@@ -321,14 +338,26 @@ impl ExportController {
         if self.terminal.is_some() {
             let _ = input.set(false);
             egui::CentralPanel::default().show(ctx, |_| {});
-            if self.return_to_mask {
-                let _ = self.modal_view(ctx, KeyView::Masked);
+            if let Some(next) = self.after_hide {
+                let view = match next {
+                    AfterHide::Mask => KeyView::Masked,
+                    AfterHide::AuthenticateCopy => KeyView::Waiting,
+                };
+                if matches!(self.modal_view(ctx, view), Some(Command::Cancel)) {
+                    self.after_hide = None;
+                    self.terminal = Some(Err(Error::Cancelled));
+                }
             }
             ctx.request_repaint();
             return None;
         }
         egui::CentralPanel::default().show(ctx, |_| {});
-        let command = self.modal(ctx);
+        let command = if request_copy {
+            self.modal_view(ctx, KeyView::Waiting)
+                .or(Some(Command::Authorize(Action::Copy)))
+        } else {
+            self.modal(ctx)
+        };
         // Process Cancel, Escape and window close before consuming an approval.
         let result = match command {
             Some(cmd) => self.command(cmd, ctx, vault),
@@ -487,9 +516,11 @@ impl ExportController {
                 "Copy Key",
                 Some("Cancel"),
             ),
-            KeyView::Revealed(_, deadline) => {
-                (format!("Hides in {}s", remaining(deadline)), "Done", None)
-            }
+            KeyView::Revealed(_, deadline) => (
+                format!("Hides in {}s", remaining(deadline)),
+                "Copy Key",
+                Some("Done"),
+            ),
             KeyView::Copied(deadline) => (
                 format!("Clipboard clears in {}s", remaining(deadline)),
                 "Clear Now",
@@ -522,20 +553,20 @@ impl ExportController {
             theme::Action::primary(primary).enabled(!matches!(view, KeyView::Waiting)),
         );
         if buttons.secondary {
-            return Some(if matches!(view, KeyView::CleanupFailed) {
-                Command::Acknowledge
-            } else {
-                Command::Cancel
+            return Some(match view {
+                KeyView::CleanupFailed => Command::Acknowledge,
+                KeyView::Revealed(..) => Command::Finish,
+                _ => Command::Cancel,
             });
         }
         match view {
             KeyView::Revealed(..) if toggle => Some(Command::Hide),
             KeyView::Masked if toggle => Some(Command::Authorize(Action::Show)),
-            KeyView::Masked => buttons.default.then_some(Command::Authorize(Action::Copy)),
-            KeyView::Waiting => None,
-            KeyView::Revealed(..) | KeyView::Copied(_) => {
-                buttons.default.then_some(Command::Finish)
+            KeyView::Masked | KeyView::Revealed(..) => {
+                buttons.default.then_some(Command::Authorize(Action::Copy))
             }
+            KeyView::Waiting => None,
+            KeyView::Copied(_) => buttons.default.then_some(Command::Finish),
             KeyView::CleanupFailed => buttons.default.then_some(Command::Clear),
         }
     }
@@ -760,6 +791,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn export_modal_revealed_keeps_copy_and_done_separate() {
+        for (w, h) in [(600., 440.), (920., 640.)] {
+            let ctx = test_ui::context();
+            let controller = ExportController::new("demo".into(), None);
+            let view = KeyView::Revealed(&[b'Z'; 88], now().unwrap() + Duration::from_secs(60));
+            let frame = |click| {
+                let mut raw = test_ui::screen(w, h);
+                if let Some(pos) = click {
+                    test_ui::click(&mut raw, pos);
+                }
+                let mut cmd = None;
+                let out = ctx.run(raw, |ctx| cmd = controller.modal_view(ctx, view));
+                (out, cmd)
+            };
+            for _ in 0..4 {
+                frame(None);
+            }
+            let out = frame(None).0;
+            let copy = test_ui::text_rect(&out, "Copy Key");
+            let done = test_ui::text_rect(&out, "Done");
+            assert!(matches!(
+                frame(Some(copy.center())).1,
+                Some(Command::Authorize(Action::Copy))
+            ));
+            assert!(matches!(
+                frame(Some(done.center())).1,
+                Some(Command::Finish)
+            ));
         }
     }
 

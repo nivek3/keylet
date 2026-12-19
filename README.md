@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/d39ebe3f-f02b-4129-9d93-ef6b408db76c
 - Copies Ethereum / Solana addresses by index or full derivation path under **Derived accounts** in wallet details. Copy checks the cached addresses against a fingerprint on the wallet’s Keychain item. A missing or mismatched fingerprint or an uncached path requires authentication to derive the address and refresh the cache.
 - Reveals a recovery phrase or deletes a wallet after authentication and explicit user action.
 - Returns secp256k1 or SLIP-0010 Ed25519 key pairs through Node.js and Python APIs.
-- Keeps device-local Ed25519 and secp256k1 [signers](#local-signing) that return signatures instead of keys, with optional time-limited signing sessions.
+- Generates, derives, or imports Ed25519 and secp256k1 keys as [local signers](#local-signing), with optional time-limited signing sessions.
 
 Useful for local scripts and developer tools that need derived keys, with recovery phrases stored in Keychain under macOS system authentication.
 
@@ -142,7 +142,27 @@ keylet=./build/Keylet.app/Contents/MacOS/keylet
 "$keylet" signer sign sol < message.bin
 ```
 
-A signer is either a **random key** generated on this Mac, which has no backup, or a **copy derived from a wallet**. `derive` authenticates once to read the wallet, copies the key at `--path` into the signer entry, and never reads the recovery phrase again. The key can be recovered from the recovery phrase and path. Deleting the wallet does not delete the signer. secp256k1 accepts any BIP-32 path of up to ten levels; Ed25519 requires a hardened-only path.
+The `create` command generates a random key on this Mac with no backup. `derive` authenticates once to read the wallet, copies the key at `--path` into the signer entry, and never reads the recovery phrase again. The key can be recovered from the recovery phrase and path. Deleting the wallet does not delete the signer. secp256k1 accepts any BIP-32 path of up to ten levels; Ed25519 requires a hardened-only path.
+
+### Import a private key
+
+Choose **New Signer → Import Key**, enter a name, select the curve, then type the key or click **Paste**. Compare the displayed Solana address or compressed public key with a known value before choosing **Import Signer**. Switching curves or leaving the window clears the field. Paste leaves the clipboard unchanged. Keep a separate backup.
+
+- **secp256k1** accepts a 32-byte private key as 64 hex digits, optionally prefixed with `0x`.
+- **Ed25519** accepts a 32-byte seed in the same hex format, or a 64-byte Solana keypair in Base58 or as a JSON array of bytes. The public half must match the seed.
+
+The CLI requires `--curve` and reads one key as text from a pipe or redirected file (up to 4096 bytes). It rejects interactive terminal input. Keep secrets out of command arguments and shell history. These examples use existing protected test files.
+
+```sh
+"$keylet" signer import trading-evm --curve secp256k1 < /path/to/test-key.hex
+"$keylet" signer import trading-sol --curve ed25519 < /path/to/test-keypair.json
+"$keylet" signer sign trading-evm < digest32.bin
+"$keylet" signer sign trading-sol < message.bin
+```
+
+Check the returned public key before signing. Import creates an independent signer and never overwrites an existing name. Use that name with `sign`, `session`, `signWithSigner()` or `sign_with_signer()`.
+
+### Sign a payload
 
 `sign` reads raw bytes from standard input:
 
@@ -168,7 +188,7 @@ The [Node.js](node/README.md#sign-with-a-local-signer) and [Python](python/READM
 
 In the default build, signer keys are device-local and sign-only. To permanently remove a key, run `"$keylet" signer delete <name>` and authenticate.
 
-**Keylet development builds with private key export enabled only.** In the signed app, select “Allow private key export” at creation or pass `--exportable yes` to `signer create` or `signer derive`. Existing signers cannot opt in. Running `signer export <name>` with the development executable opens a verification window. The terminal never receives the private key. Each reveal or copy requires fresh authentication. The key is shown for up to 60 seconds. After 30 seconds the app attempts to clear its own clipboard entry. Other apps may retain copies. Use disposable test keys only.
+**Keylet development builds with private key export enabled only.** In the signed app, select “Allow private key export” at creation or pass `--exportable yes` to `signer create`, `signer derive`, or `signer import`. Existing signers cannot opt in. Running `signer export <name>` with the development executable opens a verification window. The terminal never receives the private key. Each reveal or copy requires fresh authentication. The key is shown for up to 60 seconds. After 30 seconds the app attempts to clear its own clipboard entry. Other apps may retain copies. Use disposable test keys only.
 
 ## Development and documentation
 

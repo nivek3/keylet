@@ -37,6 +37,7 @@ impl CreationVault for Vault {
     fn make_key(&self, request: &Create) -> Result<SignerKey> {
         let curve = request.curve;
         match &request.origin {
+            SignerOrigin::Imported => Err(WalletError::Input),
             SignerOrigin::Random => Ok(SignerKey {
                 curve,
                 secret: macos::random_secret()?,
@@ -82,6 +83,7 @@ impl Create {
     fn warning(&self) -> String {
         let source = match &self.origin {
             SignerOrigin::Random => "Random".to_owned(),
+            SignerOrigin::Imported => "Imported private key".to_owned(),
             SignerOrigin::Derived { wallet, path } => format!("Wallet {wallet} · {path}"),
         };
         let mut text = format!(
@@ -94,8 +96,17 @@ impl Create {
         text
     }
 
-    pub fn execute(&self, vault: &impl CreationVault) -> Result<Created> {
+    pub fn execute(
+        &self,
+        vault: &impl CreationVault,
+        imported: Option<SignerKey>,
+    ) -> Result<Created> {
         self.validate()?;
+        if (self.origin == SignerOrigin::Imported) != imported.is_some()
+            || imported.as_ref().is_some_and(|key| key.curve != self.curve)
+        {
+            return Err(WalletError::Input);
+        }
         if self.policy == Policy::Exportable {
             vault.confirm_risk(&self.warning())?;
         }
@@ -104,7 +115,10 @@ impl Create {
             policy: self.policy,
             source: (&self.origin).into(),
         };
-        let key = vault.make_key(self)?;
+        let key = match imported {
+            Some(key) => key,
+            None => vault.make_key(self)?,
+        };
         if key.curve != self.curve {
             return Err(WalletError::Corrupt);
         }

@@ -47,7 +47,7 @@ Invalid wallet selections raise `ValueError`. Helper failures raise `RuntimeErro
 
 ## Sign with a local signer
 
-Local signers keep the private key in the app and return only signatures. Create one with the app's CLI first, for example `keylet signer create evm --curve secp256k1`. See [Local signing](../README.md#local-signing).
+Local signers keep the private key in the app and return only signatures. Import an existing key in **New Signer → Import Key**, or use the app's CLI to create a signer, for example `keylet signer create evm --curve secp256k1`. See [Local signing](../README.md#local-signing).
 
 ```python
 from keylet import get_signer_public_key, sign_with_signer

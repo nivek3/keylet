@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/d39ebe3f-f02b-4129-9d93-ef6b408db76c
 - 在钱包详情的 **Derived accounts** 中，按 index 或完整派生路径复制 Ethereum / Solana 地址。复制前会用钱包 Keychain 条目中的指纹核对缓存。指纹缺失、不匹配或路径尚未缓存时，需要认证以重新派生地址并刷新缓存。
 - 认证并明确操作后显示助记词或删除钱包。
 - 通过 Node.js 和 Python API 返回 secp256k1 或 SLIP-0010 Ed25519 公私钥。
-- 提供绑定本机的 Ed25519 和 secp256k1 [签名密钥](#本地签名)，只返回签名、不返回私钥，并支持限时免确认的签名会话。
+- 生成、派生或导入 Ed25519 和 secp256k1 私钥用于[本地签名](#本地签名)，支持限时免确认的签名会话。
 
 适用于需要派生密钥的本机脚本和开发工具，助记词由 Keychain 保存，访问受 macOS 系统认证控制。
 
@@ -142,7 +142,27 @@ keylet=./build/Keylet.app/Contents/MacOS/keylet
 "$keylet" signer sign sol < message.bin
 ```
 
-signer 有两种来源：在本机生成的**随机密钥**（没有备份），或者**从钱包派生的副本**。`derive` 会认证一次以读取钱包，把 `--path` 对应的密钥复制到 signer 条目，之后不再读取助记词。这把密钥可以用助记词和路径恢复。删除钱包不会删除 signer。secp256k1 接受最多十级的任意 BIP-32 路径；Ed25519 只接受全 hardened 路径。
+`create` 在本机生成一把随机密钥，没有备份。`derive` 会认证一次以读取钱包，把 `--path` 对应的密钥复制到 signer 条目，之后不再读取助记词。这把密钥可以用助记词和路径恢复。删除钱包不会删除 signer。secp256k1 接受最多十级的任意 BIP-32 路径；Ed25519 只接受全 hardened 路径。
+
+### 导入外部私钥
+
+在 **New Signer → Import Key** 中填写名称，选择曲线，输入私钥或点 **Paste** 粘贴。请用已知的 Solana 地址或压缩公钥核对预览，确认后点 **Import Signer**。切换曲线或窗口失焦会清空输入框。粘贴后系统剪贴板内容不变。请独立保留原始密钥备份。
+
+- **secp256k1** 支持 32 字节私钥，写成 64 位十六进制字符，可带 `0x` 前缀。
+- **Ed25519** 支持相同十六进制格式的 32 字节种子，也支持 64 字节 Solana 密钥对的 Base58 字符串或 JSON 字节数组。后半段公钥必须与种子匹配。
+
+CLI 必须指定 `--curve`，通过管道或文件重定向读取一份文本密钥，最多 4096 字节。CLI 拒绝直接从终端交互读取私钥。请避免让私钥出现在命令行参数或 shell 历史中。以下示例使用已有且受保护的测试文件。
+
+```sh
+"$keylet" signer import trading-evm --curve secp256k1 < /path/to/test-key.hex
+"$keylet" signer import trading-sol --curve ed25519 < /path/to/test-keypair.json
+"$keylet" signer sign trading-evm < digest32.bin
+"$keylet" signer sign trading-sol < message.bin
+```
+
+导入会创建独立的 signer，不会覆盖同名条目。核对导入返回的公钥后，即可用同一个名称调用 `sign`、`session`、`signWithSigner()` 或 `sign_with_signer()`。
+
+### 签名输入与输出
 
 `sign` 从标准输入读取原始字节：
 
@@ -168,7 +188,7 @@ Keylet 不为 secp256k1 signer 生成链上地址，请由公钥自行计算。�
 
 默认构建中的 signer 密钥绑定本机，仅用于签名。执行 `"$keylet" signer delete <名称>` 并认证会永久删除该密钥。
 
-**仅限启用私钥导出的 Keylet 开发版**。在已正确签名的开发包中，创建或派生时勾选“Allow private key export”，或给 `signer create`、`signer derive` 添加 `--exportable yes`。已有条目无法改为可导出。用开发包的可执行文件运行 `signer export <名称>` 会打开核验窗口，终端不会输出私钥。显示和复制每次都要单独认证。显示最长 60 秒，复制后 30 秒尝试清除本次写入的内容。其他应用可能保留副本，请只用测试密钥。
+**仅限启用私钥导出的 Keylet 开发版**。在已正确签名的开发包中，创建、派生或导入时勾选“Allow private key export”，或给 `signer create`、`signer derive` 或 `signer import` 添加 `--exportable yes`。已有条目无法改为可导出。用开发包的可执行文件运行 `signer export <名称>` 会打开核验窗口，终端不会输出私钥。显示和复制每次都要单独认证。显示最长 60 秒，复制后 30 秒尝试清除本次写入的内容。其他应用可能保留副本，请只用测试密钥。
 
 ## 开发与文档
 

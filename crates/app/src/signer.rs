@@ -1,4 +1,5 @@
 mod create;
+mod import;
 use crate::model::record::Policy;
 use crate::{
     catalog::SignerCatalog,
@@ -9,6 +10,7 @@ use crate::{
 pub(crate) use create::Create;
 #[cfg(test)]
 pub(crate) use create::CreationVault;
+pub(crate) use import::parse_key;
 use sha3::{Digest, Sha3_256};
 use solana_ed25519::ed_sigs::SigningKey;
 use std::{
@@ -92,7 +94,7 @@ fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
 
 pub(crate) fn parse_create(operation: &str, name: &str, args: &[String]) -> Result<Create> {
     let allowed: &[&str] = match operation {
-        "create" => &["curve", "exportable"],
+        "create" | "import" => &["curve", "exportable"],
         "derive" => &["curve", "exportable", "wallet", "path"],
         _ => return Err(WalletError::Input),
     };
@@ -113,6 +115,8 @@ pub(crate) fn parse_create(operation: &str, name: &str, args: &[String]) -> Resu
             wallet: need("wallet")?.into(),
             path: need("path")?.into(),
         }
+    } else if operation == "import" {
+        SignerOrigin::Imported
     } else {
         SignerOrigin::Random
     };
@@ -248,13 +252,16 @@ fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
 pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Result<()> {
     model::validate_name(name)?;
     match operation {
-        "create" | "derive" => {
+        "create" | "derive" | "import" => {
             let request = parse_create(operation, name, args)?;
             if request.policy == Policy::Exportable || operation == "derive" {
                 macos::require_graphics()?;
                 macos::initialize_accessory()?;
             }
-            let created = request.execute(vault)?;
+            let imported = (request.origin == SignerOrigin::Imported)
+                .then(|| import::stdin_key(request.curve))
+                .transpose()?;
+            let created = request.execute(vault, imported)?;
             let mut response = public_response(&created.summary);
             if let SignerOrigin::Derived { wallet, path } = request.origin {
                 response["wallet"] = wallet.into();
@@ -366,6 +373,7 @@ mod tests {
     fn strict_creation_options_reject_bad_export_choices_before_any_prompt() {
         for (op, base) in [
             ("create", vec![]),
+            ("import", vec!["--curve", "ed25519"]),
             (
                 "derive",
                 vec!["--wallet", "test", "--curve", "ed25519", "--path", "m/0'"],

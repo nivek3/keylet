@@ -34,6 +34,7 @@ impl CreationVault for FakeVault {
 
     fn make_key(&self, request: &Create) -> Result<SignerKey> {
         match &request.origin {
+            SignerOrigin::Imported => Err(WalletError::Input),
             SignerOrigin::Random => {
                 self.events.borrow_mut().push("random");
                 Ok(SignerKey {
@@ -90,6 +91,7 @@ fn gui_and_cli_create_matrix() {
         for (mode, operation) in [
             (NewSignerMode::Random, "create"),
             (NewSignerMode::Derive, "derive"),
+            (NewSignerMode::Import, "import"),
         ] {
             for choice in [None, Some("no"), Some("yes")] {
                 let mut view = SignerView {
@@ -113,7 +115,9 @@ fn gui_and_cli_create_matrix() {
                 assert_eq!(gui, cli);
                 for request in [gui, cli] {
                     let fake = FakeVault::default();
-                    let created = request.execute(&fake).unwrap();
+                    let imported = (mode == NewSignerMode::Import)
+                        .then(|| parse_key(curve, &"22".repeat(32)).unwrap());
+                    let created = request.execute(&fake, imported).unwrap();
                     let identity = fake.inserted.get().unwrap();
                     assert_eq!(created.summary.curve, Some(curve));
                     assert!(created.cached);
@@ -135,6 +139,15 @@ fn gui_and_cli_create_matrix() {
                     if mode == NewSignerMode::Derive {
                         assert_eq!(identity.source, Source::Wallet);
                         events.push("wallet auth");
+                    } else if mode == NewSignerMode::Import {
+                        assert_eq!(identity.source, Source::Imported);
+                        assert_eq!(created.summary.origin, Some(SignerOrigin::Imported));
+                        assert!(created.summary.matches("imported"));
+                        assert!(
+                            !serde_json::to_string(&created.summary)
+                                .unwrap()
+                                .contains(&"22".repeat(32))
+                        );
                     } else {
                         assert_eq!(identity.source, Source::Random);
                         events.push("random");
@@ -146,7 +159,7 @@ fn gui_and_cli_create_matrix() {
             }
         }
     }
-    assert_eq!(cases, 24);
+    assert_eq!(cases, 36);
 }
 
 #[test]
@@ -169,7 +182,7 @@ fn no_confirmation_or_wallet_auth_no_add_and_cache_failure_never_retries() {
             stop: Some(stop),
             ..FakeVault::default()
         };
-        assert_eq!(request.execute(&fake).err(), Some(stop));
+        assert_eq!(request.execute(&fake, None).err(), Some(stop));
         assert_eq!(fake.inserted.get(), None);
         if stop == WalletError::Authentication {
             assert_eq!(
@@ -184,7 +197,7 @@ fn no_confirmation_or_wallet_auth_no_add_and_cache_failure_never_retries() {
         stop: Some(WalletError::Catalog),
         ..FakeVault::default()
     };
-    assert!(!request.execute(&fake).unwrap().cached);
+    assert!(!request.execute(&fake, None).unwrap().cached);
     assert_eq!(
         *fake.events.borrow(),
         ["confirm", "instance", "wallet auth", "add", "cache"]
@@ -194,7 +207,33 @@ fn no_confirmation_or_wallet_auth_no_add_and_cache_failure_never_retries() {
         policy: Policy::SignOnly,
         ..request
     };
-    assert_eq!(second.execute(&fake).err(), Some(WalletError::Duplicate));
+    assert_eq!(
+        second.execute(&fake, None).err(),
+        Some(WalletError::Duplicate)
+    );
     assert_eq!(fake.inserted.get(), first);
     assert_eq!(fake.events.borrow().last(), Some(&"add"));
+}
+
+#[test]
+fn import_requires_matching_source_and_curve_before_confirmation_or_write() {
+    let fake = FakeVault::default();
+    let mut request = Create {
+        name: "bot".into(),
+        curve: Curve::Ed25519,
+        origin: SignerOrigin::Imported,
+        policy: Policy::Exportable,
+    };
+    assert_eq!(request.execute(&fake, None).err(), Some(WalletError::Input));
+    let key = |curve| Some(parse_key(curve, &"11".repeat(32)).unwrap());
+    assert_eq!(
+        request.execute(&fake, key(Curve::Secp256k1)).err(),
+        Some(WalletError::Input)
+    );
+    request.origin = SignerOrigin::Random;
+    assert_eq!(
+        request.execute(&fake, key(Curve::Ed25519)).err(),
+        Some(WalletError::Input)
+    );
+    assert!(fake.events.borrow().is_empty());
 }

@@ -906,8 +906,7 @@ impl Clipboard {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn paste_confirmation(&self) -> Result<Zeroizing<String>> {
+    pub fn paste_text(&self) -> Result<Zeroizing<String>> {
         let value = self
             .board
             .stringForType(&NSString::from_str("public.utf8-plain-text"))
@@ -1096,34 +1095,25 @@ mod tests {
         );
         let mut clipboard = Clipboard::isolated();
         clipboard.copy("public field").unwrap();
-        assert_eq!(
-            clipboard.paste_confirmation().unwrap().as_str(),
-            "public field"
-        );
+        assert_eq!(clipboard.paste_text().unwrap().as_str(), "public field");
         let count = clipboard.board.changeCount();
         let result = clipboard.copy_phrase("synthetic phrase fixture");
         if cfg!(feature = "signer-lab") {
             assert_eq!(result, Err(WalletError::Configuration));
             assert_eq!(clipboard.board.changeCount(), count);
-            assert_eq!(
-                clipboard.paste_confirmation().unwrap().as_str(),
-                "public field"
-            );
+            assert_eq!(clipboard.paste_text().unwrap().as_str(), "public field");
         } else {
             result.unwrap();
             assert_eq!(
-                clipboard.paste_confirmation().unwrap().as_str(),
+                clipboard.paste_text().unwrap().as_str(),
                 "synthetic phrase fixture"
             );
         }
         assert!(clipboard.has_copy());
         clipboard.tick(Instant::now() + Duration::from_secs(61));
-        assert!(clipboard.paste_confirmation().is_err());
+        assert!(clipboard.paste_text().is_err());
         clipboard.copy("public again").unwrap();
-        assert_eq!(
-            clipboard.paste_confirmation().unwrap().as_str(),
-            "public again"
-        );
+        assert_eq!(clipboard.paste_text().unwrap().as_str(), "public again");
         clipboard.clear();
     }
 
@@ -1140,11 +1130,11 @@ mod tests {
         clipboard.copy("public clipboard test sentinel").unwrap();
         assert!(clipboard.has_copy());
         assert_eq!(
-            clipboard.paste_confirmation().unwrap().as_str(),
+            clipboard.paste_text().unwrap().as_str(),
             "public clipboard test sentinel"
         );
         clipboard.tick(Instant::now() + Duration::from_secs(61));
-        assert!(clipboard.paste_confirmation().is_err());
+        assert!(clipboard.paste_text().is_err());
         assert!(!clipboard.has_copy());
         clipboard.copy("public clipboard test sentinel").unwrap();
         board.clearContents();
@@ -1154,7 +1144,7 @@ mod tests {
         );
         clipboard.tick(Instant::now() + Duration::from_secs(61));
         assert_eq!(
-            clipboard.paste_confirmation().unwrap().as_str(),
+            clipboard.paste_text().unwrap().as_str(),
             "new unrelated content"
         );
         clipboard.copy("public test again").unwrap();
@@ -1163,7 +1153,7 @@ mod tests {
         assert!(clipboard.expiry.as_ref().unwrap().deadline >= previous);
         clipboard.clear();
         assert!(!clipboard.has_copy());
-        assert!(clipboard.paste_confirmation().is_err());
+        assert!(clipboard.paste_text().is_err());
         clipboard.copy("public manual clear fixture").unwrap();
         board.clearContents();
         board.setString_forType(
@@ -1173,7 +1163,7 @@ mod tests {
         assert!(!clipboard.has_copy());
         clipboard.clear();
         assert_eq!(
-            clipboard.paste_confirmation().unwrap().as_str(),
+            clipboard.paste_text().unwrap().as_str(),
             "new unrelated content"
         );
         // SAFETY: `releaseGlobally` takes no arguments and returns nothing; `board` is a live pasteboard.

@@ -211,7 +211,16 @@ impl WalletApp {
         }
     }
 
+    fn importing_signer(&self) -> bool {
+        self.stage == Stage::NewSigner && self.signer_view.mode == signers::NewSignerMode::Import
+    }
+
+    fn blocks_clipboard(&self) -> bool {
+        self.export.is_some() || self.stage.blocks_clipboard() || self.importing_signer()
+    }
+
     fn wipe_draft(&mut self) {
+        self.signer_view.clear_import();
         self.account_view = accounts::AccountView::default();
         self.revealed.clear();
         self.clipboard.clear();
@@ -441,7 +450,7 @@ impl WalletApp {
             Stage::Welcome => self.show_welcome(ui),
             Stage::Wallets => self.wallet_detail(ui),
             Stage::Signers => self.signer_detail(ui),
-            Stage::NewSigner => self.show_new_signer(ui),
+            Stage::NewSigner => self.show_new_signer(ui, focused),
             Stage::DeleteSigner => self.show_delete_signer(ui, focused),
             Stage::Settings => self.show_settings(ui, ctx),
             Stage::Details => self.show_details(ui),
@@ -535,7 +544,7 @@ impl eframe::App for WalletApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        filter_input(raw, self.export.is_some() || self.stage.blocks_clipboard());
+        filter_input(raw, self.blocks_clipboard());
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -579,6 +588,7 @@ impl eframe::App for WalletApp {
         }
         let phrase_visible = self.revealed.visible(now, focused).is_some();
         let contains_secrets = phrase_visible
+            || self.importing_signer()
             || matches!(
                 self.stage,
                 Stage::Secrets | Stage::Reveal | Stage::Backup | Stage::Confirm
@@ -622,8 +632,7 @@ impl eframe::App for WalletApp {
                 None => {}
             }
         }
-        self.clipboard_gate
-            .set_blocked(self.export.is_some() || self.stage.blocks_clipboard());
+        self.clipboard_gate.set_blocked(self.blocks_clipboard());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1699,6 +1708,69 @@ mod tests {
         test_ui::text_rect(&output, "Signer");
     }
 
+    #[test]
+    fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.start_new_signer();
+        app.signer_view.name = "bot".into();
+        let screen = || test_ui::screen(414.0, 640.0);
+        let draw = |app: &mut WalletApp, input, focused| {
+            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui, focused))
+        };
+        let click = |app: &mut WalletApp, target| {
+            let output = draw(app, screen(), true);
+            let mut input = screen();
+            test_ui::click(&mut input, test_ui::text_rect(&output, target).center());
+            draw(app, input, true);
+        };
+        click(&mut app, "Import Key");
+        assert!(app.blocks_clipboard());
+        let mut raw = screen();
+        raw.events = vec![Event::Copy, Event::Cut, Event::Paste("ignored".into())];
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert_eq!(raw.events, []);
+        let fixture = "11".repeat(32);
+        app.clipboard.copy(&fixture).unwrap();
+        let empty = "Keep the original key backed up. Paste leaves your clipboard unchanged.";
+        for (preview, next) in [
+            ("Verify Solana Address", "secp256k1 (EVM / BTC)"),
+            ("Verify Compressed Public Key", "Random Key"),
+        ] {
+            click(&mut app, "Paste");
+            let output = draw(&mut app, screen(), true);
+            test_ui::text_rect(&output, preview);
+            assert!(test_ui::text_rect(&output, "Import Signer").right() <= 414.0);
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    assert!(!text.galley.text().contains(&fixture));
+                }
+            }
+            draw(&mut app, screen(), false);
+            test_ui::text_rect(&draw(&mut app, screen(), true), empty);
+            click(&mut app, "Paste");
+            app.signer_view.exportable = true;
+            click(&mut app, next);
+            assert!(!app.signer_view.exportable);
+            if !app.importing_signer() {
+                assert!(!app.blocks_clipboard());
+                click(&mut app, "Import Key");
+            }
+            test_ui::text_rect(&draw(&mut app, screen(), true), empty);
+        }
+        app.clipboard.copy("invalid").unwrap();
+        click(&mut app, "Paste");
+        test_ui::text_rect(
+            &draw(&mut app, screen(), true),
+            "Check the private key and selected curve.",
+        );
+        click(&mut app, "Import Signer");
+        assert_eq!(app.stage, Stage::NewSigner);
+        click(&mut app, "Cancel");
+        assert!(!app.blocks_clipboard());
+        assert_eq!(app.stage, Stage::Wallets);
+    }
+
     fn test_app() -> WalletApp {
         WalletApp {
             vault: Vault {
@@ -1872,14 +1944,10 @@ mod tests {
         app.start_new_signer();
         assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
         let draw = |app: &mut WalletApp, input| {
-            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui))
+            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui, true))
         };
         let screen = || test_ui::screen(640.0, 720.0);
-        for target in [
-            "Derive from Wallet",
-            "secp256k1 (EVM / BTC)",
-            "Generate Random Key",
-        ] {
+        for target in ["From Wallet", "secp256k1 (EVM / BTC)", "Random Key"] {
             let output = draw(&mut app, screen());
             let mut input = screen();
             test_ui::click(

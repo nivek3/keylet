@@ -21,12 +21,14 @@ pub enum Policy {
 pub enum Source {
     Random,
     Wallet,
+    Imported,
 }
 
 impl From<&SignerOrigin> for Source {
     fn from(origin: &SignerOrigin) -> Self {
         match origin {
             SignerOrigin::Random => Self::Random,
+            SignerOrigin::Imported => Self::Imported,
             SignerOrigin::Derived { .. } => Self::Wallet,
         }
     }
@@ -99,6 +101,7 @@ impl Record {
         data.push(match source {
             Source::Random => 0,
             Source::Wallet => 1,
+            Source::Imported => 2,
         });
         data.push(match self.key.curve {
             Curve::Ed25519 => 0,
@@ -127,6 +130,7 @@ impl Record {
         let source = match data[22] {
             0 => Source::Random,
             1 => Source::Wallet,
+            2 => Source::Imported,
             _ => return Err(WalletError::Corrupt),
         };
         let (curve, width) = match data[23] {
@@ -162,6 +166,7 @@ impl Record {
         summary.state = State::Verified(self.identity);
         summary.origin = match self.identity.source {
             Source::Random => Some(SignerOrigin::Random),
+            Source::Imported => Some(SignerOrigin::Imported),
             Source::Wallet => SignerSummary::carry_origin(
                 previous.filter(|s| {
                     s.name == name && matches!(s.origin, Some(SignerOrigin::Derived { .. }))

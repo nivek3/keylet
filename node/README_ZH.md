@@ -58,7 +58,7 @@ Node 进程退出后会话失效。失败会终止辅助进程，后续显式调
 
 ## 使用本地签名密钥
 
-本地签名密钥（signer）的私钥始终留在 App 中，SDK 只拿到签名。先用 App 的 CLI 创建，例如 `keylet signer create evm --curve secp256k1`，或 `keylet signer derive btc --wallet trading --curve secp256k1 --path "m/84'/0'/0'/0/0"`。详见[本地签名](https://github.com/nivek3/keylet/blob/main/README_ZH.md#本地签名)。
+本地签名密钥（signer）的私钥始终留在 App 中，SDK 只拿到签名。可以在 **New Signer → Import Key** 中导入已有私钥，也可以用 App 的 CLI 创建，例如 `keylet signer create evm --curve secp256k1`，或 `keylet signer derive btc --wallet trading --curve secp256k1 --path "m/84'/0'/0'/0/0"`。详见[本地签名](https://github.com/nivek3/keylet/blob/main/README_ZH.md#本地签名)。
 
 ```ts
 import { signWithSigner, getSignerPublicKey } from 'keylet';

@@ -5,13 +5,15 @@ use crate::{
     catalog::SignerCatalog,
     macos::AuthContext,
     model::{
-        Curve, ETH_DERIVATION_PATH, SOL_DERIVATION_PATH, SignerOrigin, SignerSummary, WalletError,
+        Curve, ETH_DERIVATION_PATH, SOL_DERIVATION_PATH, SignerKey, SignerOrigin, SignerSummary,
+        WalletError,
         record::{Policy, Source, State},
     },
-    signer::Create,
+    signer::{Create, parse_key},
     theme::{self, Action, RowValue},
 };
 use eframe::egui;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignerCopyField {
@@ -24,6 +26,7 @@ pub(super) enum NewSignerMode {
     #[default]
     Random,
     Derive,
+    Import,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -40,6 +43,7 @@ pub(super) struct SignerView {
     pub(super) curve: Curve,
     pub(super) source_wallet: String,
     pub(super) path: String,
+    private_key: Zeroizing<String>,
     pub(super) exportable: bool,
     pub(super) delete_target: Option<SignerSummary>,
     pub(super) delete_confirmed: bool,
@@ -53,6 +57,7 @@ impl Default for SignerView {
             curve: Curve::Ed25519,
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
+            private_key: Zeroizing::new(String::with_capacity(4096)),
             exportable: false,
             delete_target: None,
             delete_confirmed: false,
@@ -61,8 +66,13 @@ impl Default for SignerView {
 }
 
 impl SignerView {
-    pub(super) fn reset_form(&mut self, default_wallet: Option<&str>) {
+    pub(super) fn clear_import(&mut self) {
+        self.private_key.zeroize();
         self.exportable = false;
+    }
+
+    pub(super) fn reset_form(&mut self, default_wallet: Option<&str>) {
+        self.clear_import();
         self.mode = NewSignerMode::Random;
         self.name.clear();
         self.curve = Curve::Ed25519;
@@ -75,6 +85,7 @@ impl SignerView {
     pub(crate) fn request(&self) -> Create {
         let origin = match self.mode {
             NewSignerMode::Random => SignerOrigin::Random,
+            NewSignerMode::Import => SignerOrigin::Imported,
             NewSignerMode::Derive => SignerOrigin::Derived {
                 wallet: self.source_wallet.clone(),
                 path: self.path.trim().into(),
@@ -143,6 +154,7 @@ pub(super) fn signer_subtitle(entry: &SignerSummary) -> String {
     };
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random",
+        Some(SignerOrigin::Imported) => " · Imported",
         Some(SignerOrigin::Derived { .. }) => " · Derived",
         None => "",
     };
@@ -157,6 +169,7 @@ fn detail_subtitle(entry: &SignerSummary) -> String {
     };
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random on this Mac",
+        Some(SignerOrigin::Imported) => " · Imported private key",
         Some(SignerOrigin::Derived { wallet, .. }) => {
             return format!("Signer · {curve} · Cached source {wallet}");
         }
@@ -258,6 +271,7 @@ impl WalletApp {
             theme::group_separator(ui);
             let backup = match &entry.origin {
                 Some(SignerOrigin::Random) => RowValue::Warning("Device-only random key"),
+                Some(SignerOrigin::Imported) => RowValue::Text("Keep original key"),
                 Some(SignerOrigin::Derived { .. }) => RowValue::Text("Derived from wallet"),
                 None if matches!(entry.state, State::Verified(id) if id.source == Source::Wallet) => {
                     RowValue::Muted("Derived · path unknown")
@@ -461,18 +475,72 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_new_signer(&mut self, ui: &mut egui::Ui) {
+    fn import_field(&mut self, ui: &mut egui::Ui, focused: bool) -> Option<SignerKey> {
+        let view = &mut self.signer_view;
+        if !focused {
+            view.clear_import();
+            theme::hint(ui, "Focus this window to enter a private key.");
+            return None;
+        }
+        let field =
+            super::phrase::secret_field(ui, "Private Key", "signer-import", &mut view.private_key);
+        if field.changed() {
+            view.exportable = false;
+            self.message.clear();
+        }
+        let format = match view.curve {
+            Curve::Ed25519 => "Solana keypair (Base58 or JSON) or 32-byte hex seed.",
+            Curve::Secp256k1 => "32-byte hex private key, with or without 0x.",
+        };
+        if theme::footnote_action(ui, format, "Paste").clicked() {
+            view.clear_import();
+            match self.clipboard.paste_text() {
+                Ok(text) => {
+                    view.private_key.push_str(&text);
+                    self.message.clear();
+                }
+                Err(_) => self.message = "Unable to paste a private key.".into(),
+            }
+        }
+        if view.private_key.is_empty() {
+            theme::footnote(
+                ui,
+                "Keep the original key backed up. Paste leaves your clipboard unchanged.",
+            );
+            return None;
+        }
+        let Ok(key) = parse_key(view.curve, &view.private_key) else {
+            theme::footnote_tinted(
+                ui,
+                "Check the private key and selected curve.",
+                theme::palette(ui).amber,
+            );
+            return None;
+        };
+        let (public, address) = key.public_key_and_address().ok()?;
+        let (label, value) = match address {
+            Some(address) => ("Verify Solana Address", address),
+            None => ("Verify Compressed Public Key", public),
+        };
+        theme::label(ui, label);
+        ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
+        Some(key)
+    }
+
+    pub(super) fn show_new_signer(&mut self, ui: &mut egui::Ui, focused: bool) {
         let before = self.signer_view.request();
         let p = theme::palette(ui);
-        theme::segmented(
+        let mode_changed = theme::segmented(
             ui,
             &[
-                (NewSignerMode::Random, "Generate Random Key"),
-                (NewSignerMode::Derive, "Derive from Wallet"),
+                (NewSignerMode::Random, "Random Key"),
+                (NewSignerMode::Derive, "From Wallet"),
+                (NewSignerMode::Import, "Import Key"),
             ],
             &mut self.signer_view.mode,
-            160.0,
-        );
+            104.0,
+        )
+        .changed();
         ui.add_space(10.0);
 
         theme::public_field(ui, "Signer Name", &mut self.signer_view.name, 64);
@@ -496,7 +564,14 @@ impl WalletApp {
         }
         ui.add_space(8.0);
 
-        if self.signer_view.mode == NewSignerMode::Derive {
+        if mode_changed || curve_changed {
+            self.signer_view.clear_import();
+            self.message.clear();
+        }
+        let mut imported = None;
+        if self.signer_view.mode == NewSignerMode::Import {
+            imported = self.import_field(ui, focused);
+        } else if self.signer_view.mode == NewSignerMode::Derive {
             if self.wallets.is_empty() {
                 theme::footnote_tinted(ui, "Add a wallet before deriving a signer.", p.amber);
             } else {
@@ -550,11 +625,13 @@ impl WalletApp {
                 "Private key export is unavailable in this build."
             },
         );
-        let can_submit = self.signer_view.mode == NewSignerMode::Random || !self.wallets.is_empty();
-        let primary_label = if self.signer_view.mode == NewSignerMode::Derive {
-            "Derive & Create"
-        } else {
-            "Create Signer"
+        let (primary_label, can_submit) = match self.signer_view.mode {
+            NewSignerMode::Random => ("Create Signer", true),
+            NewSignerMode::Derive => ("Derive & Create", !self.wallets.is_empty()),
+            NewSignerMode::Import => (
+                "Import Signer",
+                imported.is_some() && self.signer_view.request().validate().is_ok(),
+            ),
         };
         let clicks = theme::button_bar(
             ui,
@@ -564,16 +641,16 @@ impl WalletApp {
         );
         if clicks.secondary {
             self.return_to_wallets();
-        } else if clicks.default {
-            self.create_local_signer();
+        } else if clicks.default && can_submit {
+            self.create_local_signer(imported);
         }
     }
 
-    fn create_local_signer(&mut self) {
+    fn create_local_signer(&mut self, imported: Option<SignerKey>) {
         let request = self.signer_view.request();
-        self.signer_view.exportable = false;
+        self.signer_view.clear_import();
         self.prepare_authentication();
-        match request.execute(&self.vault) {
+        match request.execute(&self.vault, imported) {
             Ok(created) => {
                 self.remember_signer(created.summary);
                 self.select_signer(request.name);

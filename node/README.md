@@ -58,7 +58,7 @@ Helper state disappears when the Node process exits. Failures terminate the help
 
 ## Sign with a local signer
 
-Local signers keep the private key in the app and return only signatures. Create one first with the app's CLI, for example `keylet signer create evm --curve secp256k1` or `keylet signer derive btc --wallet trading --curve secp256k1 --path "m/84'/0'/0'/0/0"`. See [Local signing](https://github.com/nivek3/keylet#local-signing).
+Local signers keep the private key in the app and return only signatures. Import an existing key in **New Signer → Import Key**, or use the app's CLI to create a signer, for example `keylet signer create evm --curve secp256k1` or `keylet signer derive btc --wallet trading --curve secp256k1 --path "m/84'/0'/0'/0/0"`. See [Local signing](https://github.com/nivek3/keylet#local-signing).
 
 ```ts
 import { signWithSigner, getSignerPublicKey } from 'keylet';

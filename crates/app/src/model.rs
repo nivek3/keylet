@@ -422,7 +422,7 @@ fn derive_failure(error: DeriveError) -> WalletError {
     }
 }
 
-/// A device-local signing key: a random key or a copy derived from a wallet.
+/// A device-local signing key: generated, derived from a wallet, or imported.
 pub struct SignerKey {
     pub curve: Curve,
     pub secret: Zeroizing<[u8; 32]>,
@@ -456,6 +456,7 @@ impl SignerKey {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SignerOrigin {
     Random,
+    Imported,
     Derived { wallet: String, path: String },
 }
 
@@ -564,6 +565,7 @@ impl SignerSummary {
         });
         let origin = match &self.origin {
             Some(SignerOrigin::Random) => "random",
+            Some(SignerOrigin::Imported) => "imported",
             Some(SignerOrigin::Derived { wallet, .. }) => wallet.as_str(),
             None => "",
         };

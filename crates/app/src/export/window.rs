@@ -448,7 +448,7 @@ impl ExportController {
                 match curve {
                     Some(Curve::Ed25519) => "Ed25519",
                     Some(Curve::Secp256k1) => "secp256k1",
-                    None => "Local Signer",
+                    None => "Signer",
                 },
             );
         });

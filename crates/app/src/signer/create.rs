@@ -43,7 +43,7 @@ impl CreationVault for Vault {
             }),
             SignerOrigin::Derived { wallet, path } => {
                 let reason = format!(
-                    "copy a key from wallet \"{wallet}\" into local signer \"{}\"\nCurve: {curve}\nPath: {path}",
+                    "copy a key from wallet \"{wallet}\" into signer \"{}\"\nCurve: {curve}\nPath: {path}",
                     request.name
                 );
                 let context = AuthContext::new(&reason, false);

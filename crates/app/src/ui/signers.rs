@@ -139,7 +139,7 @@ pub(super) fn signer_subtitle(entry: &SignerSummary) -> String {
     let curve = match entry.curve {
         Some(Curve::Ed25519) => "Ed25519",
         Some(Curve::Secp256k1) => "secp256k1",
-        None => "Local signer",
+        None => "Signer",
     };
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random",
@@ -158,11 +158,11 @@ fn detail_subtitle(entry: &SignerSummary) -> String {
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random on this Mac",
         Some(SignerOrigin::Derived { wallet, .. }) => {
-            return format!("Local Signer · {curve} · Cached source {wallet}");
+            return format!("Signer · {curve} · Cached source {wallet}");
         }
         None => "",
     };
-    format!("Local Signer · {curve}{origin}")
+    format!("Signer · {curve}{origin}")
 }
 
 impl WalletApp {
@@ -346,8 +346,7 @@ impl WalletApp {
         }
 
         ui.add_space(16.0);
-        let delete =
-            theme::group(ui, |ui| theme::destructive_row(ui, "Delete Local Signer…")).inner;
+        let delete = theme::group(ui, |ui| theme::destructive_row(ui, "Delete Signer…")).inner;
         if delete.clicked() {
             if entry.public_key.is_some() && matches!(entry.state, State::Verified(_)) {
                 self.signer_view.delete_target = Some(entry);
@@ -355,7 +354,7 @@ impl WalletApp {
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
             } else {
-                self.message = "Verify this local signer from Keychain before deleting so its public key can be confirmed.".into();
+                self.message = "Verify this signer from Keychain before deleting so its public key can be confirmed.".into();
             }
         }
         ui.add_space(12.0);
@@ -365,17 +364,19 @@ impl WalletApp {
         let p = theme::palette(ui);
         ui.add_space((ui.available_height() * 0.22).clamp(24.0, 120.0));
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("No Local Signers").font(theme::medium_font(20.0)));
+            ui.label(egui::RichText::new("No Signers").font(theme::medium_font(20.0)));
             ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("Create a local signing key. Signing only is the default.")
-                        .color(p.muted),
+                    egui::RichText::new(
+                        "Create a signer on this Mac. Signing only is the default.",
+                    )
+                    .color(p.muted),
                 )
                 .wrap(),
             );
             ui.add_space(14.0);
-            if theme::primary(ui, "New Local Signer").clicked() {
+            if theme::primary(ui, "New Signer").clicked() {
                 self.start_new_signer();
             }
         });
@@ -390,10 +391,7 @@ impl WalletApp {
     fn copy_signer_field(&mut self, entry: &SignerSummary, field: SignerCopyField) {
         self.prepare_authentication();
         let context = AuthContext::new(
-            &format!(
-                "verify and copy the public key of local signer {}",
-                entry.name
-            ),
+            &format!("verify and copy the public key of signer {}", entry.name),
             false,
         );
         let verified = match self
@@ -436,13 +434,13 @@ impl WalletApp {
                 ..SignerSummary::default()
             });
         }
-        self.message = format!("Unable to verify local signer ({error}).");
+        self.message = format!("Unable to verify signer ({error}).");
     }
 
     fn refresh_signer_public_key(&mut self, entry: &SignerSummary) {
         self.prepare_authentication();
         let context = AuthContext::new(
-            &format!("read the public key of local signer \"{}\"", entry.name),
+            &format!("read the public key of signer \"{}\"", entry.name),
             false,
         );
         match self
@@ -500,11 +498,7 @@ impl WalletApp {
 
         if self.signer_view.mode == NewSignerMode::Derive {
             if self.wallets.is_empty() {
-                theme::footnote_tinted(
-                    ui,
-                    "Add a wallet first before deriving a local signer copy from it.",
-                    p.amber,
-                );
+                theme::footnote_tinted(ui, "Add a wallet before deriving a signer.", p.amber);
             } else {
                 if !self
                     .wallets
@@ -530,13 +524,13 @@ impl WalletApp {
                 theme::public_field(ui, "Derivation Path", &mut self.signer_view.path, 128);
                 theme::hint(
                     ui,
-                    "Authenticates once to copy the derived key. Deleting the wallet later will not remove this signer.",
+                    "Authenticate once to save the derived key in Keychain on this Mac. Deleting the wallet will not remove this signer.",
                 );
             }
         } else {
             theme::footnote_tinted(
                 ui,
-                "Random local signers are generated on this Mac and have no seed phrase backup. Fund them with limited amounts.",
+                "Random keys are stored in Keychain on this Mac and have no seed phrase backup. Fund them with limited amounts.",
                 p.amber,
             );
         }
@@ -593,7 +587,7 @@ impl WalletApp {
             Err(WalletError::Duplicate) => {
                 self.message = "That signer already exists. Nothing was overwritten.".into();
             }
-            Err(error) => self.message = format!("Unable to create local signer ({error})."),
+            Err(error) => self.message = format!("Unable to create signer ({error})."),
         }
     }
 
@@ -609,12 +603,12 @@ impl WalletApp {
         else {
             self.signer_view.delete_target = None;
             self.signer_view.delete_confirmed = false;
-            self.message = "Verify this local signer from Keychain before deleting so its public key can be confirmed.".into();
+            self.message = "Verify this signer from Keychain before deleting so its public key can be confirmed.".into();
             self.stage = Stage::Signers;
             return;
         };
         let p = theme::palette(ui);
-        let title = format!("Delete local signer “{}”?", target.name);
+        let title = format!("Delete signer “{}”?", target.name);
         let body = format!(
             "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
         );
@@ -659,7 +653,7 @@ impl WalletApp {
                 Err(WalletError::PublicKey) => {
                     self.signer_view.delete_confirmed = false;
                     self.signer_view.delete_target = None;
-                    self.message = "This local signer changed in Keychain and was not deleted. Verify or sync to review the updated public key before trying again.".into();
+                    self.message = "This signer changed in Keychain and was not deleted. Verify or sync to review the updated public key before trying again.".into();
                     self.stage = Stage::Signers;
                 }
                 Err(error) => {

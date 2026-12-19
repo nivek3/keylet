@@ -1,6 +1,6 @@
 use super::phrase::{
-    MIN_RECOVERY_CARD_HEIGHT, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR, backup_fields, phrase_card,
-    secret_field,
+    MIN_RECOVERY_CARD_HEIGHT, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR,
+    backup_fields, phrase_card, secret_field,
 };
 use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
@@ -354,7 +354,7 @@ impl WalletApp {
         let clicks = theme::backup_buttons(ui, Some(later), "Show");
         theme::footnote(
             ui,
-            if self.clipboard.has_copy() {
+            if self.copied == Some("Seed phrase") && self.clipboard.has_copy() {
                 SEED_CLIPBOARD_NOTICE
             } else {
                 "Skip saves this wallet now. You can back up later from wallet details. \
@@ -380,14 +380,20 @@ impl WalletApp {
             .map(PendingWallet::phrase);
         theme::group(ui, |ui| phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT));
         ui.add_space(16.0);
-        let copied = self.clipboard.has_copy();
         let clicks = theme::button_bar(
             ui,
             Some(Action::primary("Continue").enabled(focused)),
             Some("Cancel"),
             Action::secondary("Hide"),
         );
-        let copy = if focused {
+        let copy = if !focused {
+            theme::footnote(ui, "Seed phrase hidden while this window is inactive.");
+            false
+        } else if !macos::Clipboard::CAN_COPY_PHRASE {
+            theme::footnote(ui, PREVIEW_BACKUP_NOTICE);
+            false
+        } else {
+            let copied = self.copied == Some("Seed phrase") && self.clipboard.has_copy();
             theme::footnote_action(
                 ui,
                 if copied {
@@ -398,14 +404,8 @@ impl WalletApp {
                 if copied { "Copied" } else { "Copy" },
             )
             .clicked()
-        } else {
-            theme::footnote(ui, "Seed phrase hidden while this window is inactive.");
-            false
         };
-        if copy
-            && focused
-            && let Some(pending) = &self.pending
-        {
+        if copy && let Some(pending) = &self.pending {
             match self.clipboard.copy_phrase(pending.phrase()) {
                 Ok(()) => {
                     self.copied = Some("Seed phrase");

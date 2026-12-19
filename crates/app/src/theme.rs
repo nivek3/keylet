@@ -797,7 +797,7 @@ pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
     painter.text(
         egui::pos2(text_left, rect.center().y - 8.0),
         egui::Align2::LEFT_CENTER,
-        "New local signer",
+        "New Signer",
         medium_font(13.0),
         p.ink,
     );
@@ -808,9 +808,8 @@ pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
         FontId::proportional(11.5),
         p.muted,
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New local signer")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New Signer"));
     focus_ring(ui, rect, response.has_focus());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

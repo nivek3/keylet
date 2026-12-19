@@ -340,7 +340,7 @@ impl WalletApp {
             Ok(entries) => self.signers = entries,
             Err(_) => self
                 .message
-                .push_str(" Local signer cache unavailable. Sync to verify from Keychain."),
+                .push_str(" Signer cache unavailable. Sync to verify from Keychain."),
         }
         self.cached_node_ttl = self.vault.authentication_ttl().ok();
         self.cached_signer_ttl = self.vault.signer_authentication_ttl().ok();
@@ -378,7 +378,7 @@ impl WalletApp {
                     .count();
                 if unavailable > 0 || !sync.saved {
                     self.message = format!(
-                        "{unavailable} unavailable local signers. Their records were left untouched.{}",
+                        "{unavailable} unavailable signers. Their records were left untouched.{}",
                         if sync.saved {
                             ""
                         } else {
@@ -392,11 +392,11 @@ impl WalletApp {
             }
             Err(WalletError::CatalogChanged) => {
                 self.message =
-                    "Wallets synced, but local signers changed during sync. Run Sync again.".into();
+                    "Wallets synced, but signers changed during sync. Run Sync again.".into();
             }
             Err(error) => {
                 self.message = format!(
-                    "Wallets synced, but local signer sync stopped ({error}). Previous signers were kept."
+                    "Wallets synced, but signer sync stopped ({error}). Previous signers were kept."
                 );
             }
         }
@@ -418,8 +418,8 @@ impl WalletApp {
         match self.stage {
             Stage::Welcome => "Add to Keylet",
             Stage::Wallets => "Wallets",
-            Stage::Signers => "Local Signers",
-            Stage::NewSigner => "New local signer",
+            Stage::Signers => "Signers",
+            Stage::NewSigner => "New Signer",
             Stage::DeleteSigner | Stage::Delete => "Confirm deletion",
             Stage::Settings => "Settings",
             Stage::Details | Stage::Secrets => match self.setup {
@@ -1141,6 +1141,19 @@ mod tests {
         }
     }
 
+    fn assert_preview_phrase_notice(output: &egui::FullOutput, height: f32) {
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let label = text.galley.text();
+                assert!(!matches!(label, "Copy" | "Copied" | "Clear clipboard"));
+                assert!(!label.starts_with("Clipboard clears"));
+            }
+        }
+        assert!(
+            test_ui::text_rect(output, super::phrase::PREVIEW_BACKUP_NOTICE).bottom() <= height
+        );
+    }
+
     #[test]
     fn masked_backup_offers_save_later_without_revealing_words() {
         let mut app = test_app();
@@ -1193,7 +1206,11 @@ mod tests {
             assert_eq!(test_ui::text_rect(&visible, "Cancel"), cancel);
             let next = test_ui::text_rect(&visible, "Continue");
             assert!((next.center().y - show.center().y).abs() < 0.5);
-            assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            if cfg!(feature = "signer-lab") {
+                assert_preview_phrase_notice(&visible, 500.0);
+            } else {
+                assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            }
             let mut input = screen();
             test_ui::click(&mut input, show.center());
             test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
@@ -1292,21 +1309,25 @@ mod tests {
                     }
                     assert!(test_ui::text_rect(&out, "24").bottom() < toggle.y);
                 }
-                let mut click = screen();
-                test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
-                draw(&mut app, click);
-                out = draw(&mut app, screen());
-                let clear = test_ui::text_rect(&out, "Clear clipboard");
-                assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
-                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
-                assert!(
-                    out.shapes.iter().any(|shape| {
-                        matches!(&shape.shape, egui::Shape::Text(t)
-                        if t.galley.text().starts_with("Clipboard clears")
-                            && t.pos.y + t.galley.size().y <= h)
-                    }),
-                    "clipboard notice must fit at {w} × {h}"
-                );
+                if cfg!(feature = "signer-lab") {
+                    assert_preview_phrase_notice(&out, h);
+                } else {
+                    let mut click = screen();
+                    test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
+                    draw(&mut app, click);
+                    out = draw(&mut app, screen());
+                    let clear = test_ui::text_rect(&out, "Clear clipboard");
+                    assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
+                    assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                    assert!(
+                        out.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Text(t)
+                            if t.galley.text().starts_with("Clipboard clears")
+                                && t.pos.y + t.galley.size().y <= h)
+                        }),
+                        "clipboard notice must fit at {w} × {h}"
+                    );
+                }
                 let mut hide = screen();
                 test_ui::click(&mut hide, toggle);
                 draw(&mut app, hide);
@@ -1638,6 +1659,12 @@ mod tests {
             let toggle = test_ui::text_rect(&masked, "Show").center();
             for copied in [false, true] {
                 let (shown, _) = draw(screen(), true, copied);
+                if cfg!(feature = "signer-lab") {
+                    let mut input = screen();
+                    test_ui::click(&mut input, toggle);
+                    assert_eq!(draw(input, true, copied).1, Some(PhraseAction::Hide));
+                    continue;
+                }
                 let copy = test_ui::text_rect(&shown, if copied { "Copied" } else { "Copy" });
                 assert!(copy.right() < toggle.x);
                 for (pos, expected) in [
@@ -1663,13 +1690,13 @@ mod tests {
                     theme::text_field(ui, &mut node, 20, 56.0);
                 });
                 theme::group_separator(ui);
-                theme::form_row(ui, "Local Signer", |ui| {
+                theme::form_row(ui, "Signer", |ui| {
                     theme::text_field(ui, &mut signer, 20, 56.0);
                 });
             });
         });
         test_ui::text_rect(&output, "Node.js");
-        test_ui::text_rect(&output, "Local Signer");
+        test_ui::text_rect(&output, "Signer");
     }
 
     fn test_app() -> WalletApp {
@@ -1727,7 +1754,7 @@ mod tests {
         for (label, setup, title) in [
             ("New Wallet", Some(WalletSetup::Create), "New wallet"),
             ("Import Wallet", Some(WalletSetup::Import), "Import wallet"),
-            ("New Local Signer", None, "New local signer"),
+            ("New Signer", None, "New Signer"),
         ] {
             let ctx = test_ui::context();
             let mut app = test_app();
@@ -1736,7 +1763,8 @@ mod tests {
                 test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
             };
             let initial = draw(&mut app, screen());
-            assert!(!initial.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add Local Signer…")));
+            test_ui::text_rect(&initial, "Signers");
+            assert!(!initial.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add Signer…")));
             let mut click = screen();
             test_ui::click(&mut click, egui::pos2(864.0, 19.0));
             draw(&mut app, click);
@@ -1878,6 +1906,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_signer_list_offers_new_signer() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        let output = test_ui::panel(&ctx, test_ui::screen(560., 440.), |ui| {
+            app.signer_detail(ui);
+        });
+        test_ui::text_rect(&output, "No Signers");
+        test_ui::text_rect(&output, "New Signer");
+    }
+
+    #[test]
     fn backup_row_routes_export_and_keeps_sign_only_read_only() {
         use crate::model::{
             SignerOrigin,
@@ -1924,6 +1963,7 @@ mod tests {
             };
             let sign_only = state == verified(Policy::SignOnly);
             let export = crate::lab::ENABLED && !sign_only;
+            assert_eq!(count("Signer · Ed25519 · Random on this Mac"), 1);
             assert_eq!(count("Permission"), 0);
             assert_eq!(count("Export Private Key"), 0);
             assert_eq!(count("Backup"), 1);
@@ -1967,7 +2007,7 @@ mod tests {
         let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
             app.signer_detail(ui);
         });
-        let delete_rect = test_ui::text_rect(&first, "Delete Local Signer…");
+        let delete_rect = test_ui::text_rect(&first, "Delete Signer…");
         let mut click = test_ui::screen(560.0, 560.0);
         test_ui::click(&mut click, delete_rect.center());
         test_ui::padded_panel(&ctx, click, 16, |ui| {

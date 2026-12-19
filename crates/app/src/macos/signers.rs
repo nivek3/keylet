@@ -228,7 +228,7 @@ impl Vault {
     }
 
     pub fn signer_summaries(&self, previous: &[SignerSummary]) -> Result<Vec<SignerSummary>> {
-        let context = AuthContext::new("refresh your local signers and public keys", false);
+        let context = AuthContext::new("refresh your signers and public keys", false);
         let names = self.names_with_context(SIGNER_SERVICE, &context)?;
         let entries = stage(&names, |name| {
             let old = previous.iter().find(|s| s.name == name);
@@ -246,10 +246,7 @@ impl Vault {
         selection: Option<&SignerSummary>,
         cached: Option<&SignerSummary>,
     ) -> Result<()> {
-        let context = AuthContext::new(
-            &format!("permanently delete local signer \"{name}\""),
-            false,
-        );
+        let context = AuthContext::new(&format!("permanently delete signer \"{name}\""), false);
         let checked = self.read_signer(name, &context)?;
         if let Some(old) = cached
             && old.conflicts_with(&checked.record.summary(name, None)?)
@@ -259,7 +256,7 @@ impl Vault {
         let reference = deletion_target(checked, name, selection, |summary| {
             let public = summary.public_key.as_deref().ok_or(WalletError::Corrupt)?;
             confirm(
-                "Permanently delete this local signer?",
+                "Permanently delete this signer?",
                 &format!("{name}\n{public}\nThere may be no backup. This action cannot be undone."),
                 "Delete",
             )

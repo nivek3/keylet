@@ -1,5 +1,6 @@
 use super::WalletApp;
 use crate::{
+    macos::Clipboard,
     model::{Result, WalletError},
     theme,
 };
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
+pub(super) const PREVIEW_BACKUP_NOTICE: &str = "You can’t copy seed phrases in this preview. Write the words down in order and keep them offline.";
 pub(super) const SEED_CLIPBOARD_NOTICE: &str =
     "Clears after 60s while open. Other apps may keep a copy.";
 /// Setup cards grow with their contents.
@@ -245,8 +247,10 @@ pub(super) enum PhraseAction {
 /// the phrase instead of copying it.
 pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Option<PhraseAction> {
     use theme::Action;
-    let clear = copied.then(|| Action::secondary("Clear clipboard"));
-    let copy = shown.then_some(if copied { "Copied" } else { "Copy" });
+    let clear =
+        (Clipboard::CAN_COPY_PHRASE && copied).then(|| Action::secondary("Clear clipboard"));
+    let copy =
+        (Clipboard::CAN_COPY_PHRASE && shown).then_some(if copied { "Copied" } else { "Copy" });
     let toggle = Action::primary(if shown { "Hide" } else { "Show" });
     let clicks = theme::button_bar(ui, clear, copy, toggle);
     if clicks.leading {
@@ -339,10 +343,15 @@ impl WalletApp {
         })
         .inner;
         ui.add_space(14.0);
-        let clipboard = self.clipboard.remaining(now);
+        let clipboard = self
+            .clipboard
+            .remaining(now)
+            .filter(|_| self.copied == Some("Seed phrase"));
         let action = phrase_actions(ui, shown, clipboard.is_some());
         if !self.message.is_empty() {
             theme::footnote_tinted(ui, &self.message, theme::palette(ui).danger_ink);
+        } else if shown && !Clipboard::CAN_COPY_PHRASE {
+            theme::footnote(ui, PREVIEW_BACKUP_NOTICE);
         } else if let Some(time) = clipboard {
             theme::footnote(
                 ui,

@@ -195,7 +195,7 @@ fn describe(payload: &[u8]) -> String {
 
 fn sign_reason(name: &str, payload: &[u8]) -> String {
     format!(
-        "sign {} unverified bytes with local signer \"{name}\"\n{}",
+        "sign {} unverified bytes with signer \"{name}\"\n{}",
         payload.len(),
         describe(payload)
     )
@@ -212,7 +212,7 @@ fn duration(seconds: u64) -> String {
 
 fn session_reason(name: &str, payload: &[u8], ttl: u64) -> String {
     format!(
-        "start a signing session with local signer \"{name}\". For {}, this process can sign any payload without asking again.\nFirst request: {} bytes, {}",
+        "start a signing session with signer \"{name}\". For {}, this process can sign any payload without asking again.\nFirst request: {} bytes, {}",
         duration(ttl),
         payload.len(),
         describe(payload)
@@ -268,10 +268,8 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
         "public-key" => {
             parse_options(args, &[])?;
             macos::initialize_accessory()?;
-            let context = AuthContext::new(
-                &format!("read the public key of local signer \"{name}\""),
-                false,
-            );
+            let context =
+                AuthContext::new(&format!("read the public key of signer \"{name}\""), false);
             emit(&public_info(
                 name,
                 &Selection::default().read(vault, name, &context)?,

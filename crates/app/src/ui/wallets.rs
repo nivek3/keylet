@@ -213,11 +213,10 @@ impl WalletApp {
             );
             ui.add_space(2.0);
             let detail = if empty {
-                "Create a new wallet, import an existing seed phrase, or add a local signer."
-                    .to_owned()
+                "Create a new wallet, import an existing seed phrase, or add a signer.".to_owned()
             } else {
                 format!(
-                    "No wallets or local signers match \u{201c}{}\u{201d}.",
+                    "No wallets or signers match \u{201c}{}\u{201d}.",
                     self.search.trim()
                 )
             };
@@ -401,7 +400,7 @@ impl WalletApp {
                     "Import Wallet",
                     PendingNavigation::StartWallet(WalletSetup::Import),
                 ),
-                ("New Local Signer", PendingNavigation::NewSigner),
+                ("New Signer", PendingNavigation::NewSigner),
             ] {
                 if ui.button(label).clicked() {
                     self.request_navigation(target);
@@ -592,7 +591,7 @@ impl WalletApp {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Local Signers")
+                        RichText::new("Signers")
                             .font(theme::medium_font(11.5))
                             .color(p.muted),
                     );

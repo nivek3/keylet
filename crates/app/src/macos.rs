@@ -856,24 +856,18 @@ pub fn discard_marked_text() {
 }
 
 struct ClipboardCopy {
-    board: Retained<NSPasteboard>,
     deadline: Instant,
     change_count: isize,
 }
 
-impl ClipboardCopy {
-    fn current(&self) -> bool {
-        self.board.changeCount() == self.change_count
-    }
-}
-
 pub struct Clipboard {
     board: Retained<NSPasteboard>,
-    phrase_board: Retained<NSPasteboard>,
     expiry: Option<ClipboardCopy>,
 }
 
 impl Clipboard {
+    pub const CAN_COPY_PHRASE: bool = !crate::lab::ENABLED;
+
     #[cfg(test)]
     pub fn isolated() -> Self {
         Self::with_board(NSPasteboard::pasteboardWithUniqueName())
@@ -884,31 +878,22 @@ impl Clipboard {
     }
 
     fn with_board(board: Retained<NSPasteboard>) -> Self {
-        // Preview phrases stay isolated. Public fields use the system pasteboard.
-        let phrase_board = if crate::lab::ENABLED {
-            NSPasteboard::pasteboardWithUniqueName()
-        } else {
-            board.clone()
-        };
         Self {
             board,
-            phrase_board,
             expiry: None,
         }
     }
 
-    pub fn copy(&mut self, value: &str) -> Result<()> {
-        self.write(self.board.clone(), value)
-    }
-
     pub fn copy_phrase(&mut self, words: &str) -> Result<()> {
-        self.write(self.phrase_board.clone(), words)
+        if !Self::CAN_COPY_PHRASE {
+            return Err(WalletError::Configuration);
+        }
+        self.copy(words)
     }
 
-    fn write(&mut self, board: Retained<NSPasteboard>, value: &str) -> Result<()> {
-        self.clear();
-        board.clearContents();
-        if !board.setString_forType(
+    pub fn copy(&mut self, value: &str) -> Result<()> {
+        self.board.clearContents();
+        if !self.board.setString_forType(
             &NSString::from_str(value),
             &NSString::from_str("public.utf8-plain-text"),
         ) {
@@ -916,8 +901,7 @@ impl Clipboard {
         }
         self.expiry = Some(ClipboardCopy {
             deadline: Instant::now() + Duration::from_secs(60),
-            change_count: board.changeCount(),
-            board,
+            change_count: self.board.changeCount(),
         });
         Ok(())
     }
@@ -942,28 +926,30 @@ impl Clipboard {
         if let Some(copy) = &self.expiry {
             if now >= copy.deadline {
                 self.clear();
-            } else if !copy.current() {
+            } else if self.board.changeCount() != copy.change_count {
                 self.expiry = None;
             }
         }
     }
 
     pub fn has_copy(&self) -> bool {
-        self.expiry.as_ref().is_some_and(ClipboardCopy::current)
+        self.expiry
+            .as_ref()
+            .is_some_and(|copy| self.board.changeCount() == copy.change_count)
     }
 
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
         self.expiry
             .as_ref()
-            .filter(|copy| copy.current())
+            .filter(|copy| self.board.changeCount() == copy.change_count)
             .map(|copy| copy.deadline.saturating_duration_since(now))
     }
 
     pub fn clear(&mut self) {
         if let Some(copy) = self.expiry.take()
-            && copy.current()
+            && self.board.changeCount() == copy.change_count
         {
-            copy.board.clearContents();
+            self.board.clearContents();
         }
     }
 }
@@ -1101,16 +1087,12 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_public_and_phrase_destinations_follow_build_policy() {
+    fn clipboard_public_and_phrase_copies_follow_build_policy() {
         // Only compare names on the system board. All writes use disposable boards.
         let system = Clipboard::new();
         assert_eq!(
             system.board.name(),
             NSPasteboard::generalPasteboard().name()
-        );
-        assert_eq!(
-            system.board.name() != system.phrase_board.name(),
-            crate::lab::ENABLED
         );
         let mut clipboard = Clipboard::isolated();
         clipboard.copy("public field").unwrap();
@@ -1118,22 +1100,25 @@ mod tests {
             clipboard.paste_confirmation().unwrap().as_str(),
             "public field"
         );
-        clipboard.copy_phrase("synthetic phrase fixture").unwrap();
-        assert!(clipboard.has_copy());
-        if crate::lab::ENABLED {
-            assert!(clipboard.paste_confirmation().is_err());
+        let count = clipboard.board.changeCount();
+        let result = clipboard.copy_phrase("synthetic phrase fixture");
+        if cfg!(feature = "signer-lab") {
+            assert_eq!(result, Err(WalletError::Configuration));
+            assert_eq!(clipboard.board.changeCount(), count);
+            assert_eq!(
+                clipboard.paste_confirmation().unwrap().as_str(),
+                "public field"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(
+                clipboard.paste_confirmation().unwrap().as_str(),
+                "synthetic phrase fixture"
+            );
         }
-        let kind = NSString::from_str("public.utf8-plain-text");
-        assert_eq!(
-            clipboard
-                .phrase_board
-                .stringForType(&kind)
-                .unwrap()
-                .to_string(),
-            "synthetic phrase fixture"
-        );
+        assert!(clipboard.has_copy());
         clipboard.tick(Instant::now() + Duration::from_secs(61));
-        assert!(clipboard.phrase_board.stringForType(&kind).is_none());
+        assert!(clipboard.paste_confirmation().is_err());
         clipboard.copy("public again").unwrap();
         assert_eq!(
             clipboard.paste_confirmation().unwrap().as_str(),

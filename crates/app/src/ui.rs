@@ -102,6 +102,7 @@ pub(super) enum PendingNavigation {
     SelectWallet(String),
     SelectSigner(String),
     AddWallet,
+    StartWallet(WalletSetup),
     NewSigner,
     OpenSettings,
 }
@@ -132,6 +133,7 @@ struct WalletApp {
     cached_node_ttl: Option<u64>,
     cached_signer_ttl: Option<u64>,
     clipboard: Clipboard,
+    export: Option<crate::export::ExportController>,
     clipboard_gate: ClipboardGate,
     secure_input: SecureInput,
     session: Session,
@@ -151,7 +153,7 @@ struct WalletApp {
     cli_result: Rc<Cell<Option<Result<()>>>>,
 }
 
-fn filter_input(raw: &mut egui::RawInput, blocked: bool) {
+pub(crate) fn filter_input(raw: &mut egui::RawInput, blocked: bool) {
     raw.dropped_files.clear();
     raw.hovered_files.clear();
     if blocked {
@@ -309,6 +311,7 @@ impl WalletApp {
                 self.stage = Stage::Signers;
             }
             PendingNavigation::AddWallet => self.add_wallet(),
+            PendingNavigation::StartWallet(setup) => self.start_wallet_setup(setup),
             PendingNavigation::NewSigner => self.start_new_signer(),
             PendingNavigation::OpenSettings => self.open_settings(),
         }
@@ -325,7 +328,6 @@ impl WalletApp {
         }
         self.return_to_wallets();
         self.wallets.clear();
-        self.signers.clear();
         match Catalog::for_group(&self.vault.group).and_then(|c| c.load()) {
             Ok(entries) => self.wallets = entries,
             Err(error) => {
@@ -334,8 +336,11 @@ impl WalletApp {
                 );
             }
         }
-        if let Ok(entries) = SignerCatalog::for_group(&self.vault.group).and_then(|c| c.load()) {
-            self.signers = entries;
+        match SignerCatalog::for_group(&self.vault.group).and_then(|c| c.load()) {
+            Ok(entries) => self.signers = entries,
+            Err(_) => self
+                .message
+                .push_str(" Signer cache unavailable. Sync to verify from Keychain."),
         }
         self.cached_node_ttl = self.vault.authentication_ttl().ok();
         self.cached_signer_ttl = self.vault.signer_authentication_ttl().ok();
@@ -360,39 +365,38 @@ impl WalletApp {
                 return;
             }
         }
-        // Snapshot the on-disk signer catalog together with its sync revision so CLI-created
-        // signers keep their recorded origin (verified against curve and public key) and any
-        // concurrent catalog write aborts the sync instead of overwriting it.
-        let memory_signers = &self.signers;
         let vault = &self.vault;
-        match SignerCatalog::for_group(&self.vault.group).and_then(|c| {
-            c.sync(|disk_signers| {
-                let mut known_signers = memory_signers.clone();
-                for entry in disk_signers {
-                    if let Some(existing) = known_signers.iter_mut().find(|s| s.name == entry.name)
-                    {
-                        if existing.origin.is_none() || existing.public_key != entry.public_key {
-                            *existing = entry;
+        match SignerCatalog::for_group(&vault.group)
+            .and_then(|c| c.sync(|disk| vault.signer_summaries(&disk)))
+        {
+            Ok(sync) => {
+                self.signers = sync.entries;
+                let unavailable = self
+                    .signers
+                    .iter()
+                    .filter(|s| s.state == crate::model::record::State::Unavailable)
+                    .count();
+                if unavailable > 0 || !sync.saved {
+                    self.message = format!(
+                        "{unavailable} unavailable signers. Their records were left untouched.{}",
+                        if sync.saved {
+                            ""
+                        } else {
+                            " The display cache was not updated."
                         }
-                    } else {
-                        known_signers.push(entry);
-                    }
+                    );
+                } else {
+                    self.message.clear();
+                    self.show_toast("Synced from Keychain");
                 }
-                vault.signer_summaries(&known_signers)
-            })
-        }) {
-            Ok(entries) => {
-                self.signers = entries;
-                self.message.clear();
-                self.show_toast("Synced from Keychain");
             }
             Err(WalletError::CatalogChanged) => {
                 self.message =
-                    "Wallets synced, but local signers changed during sync. Run Sync again.".into();
+                    "Wallets synced, but signers changed during sync. Run Sync again.".into();
             }
             Err(error) => {
                 self.message = format!(
-                    "Wallets synced, but local signer sync stopped ({error}). Previous signers were kept."
+                    "Wallets synced, but signer sync stopped ({error}). Previous signers were kept."
                 );
             }
         }
@@ -414,8 +418,8 @@ impl WalletApp {
         match self.stage {
             Stage::Welcome => "Add to Keylet",
             Stage::Wallets => "Wallets",
-            Stage::Signers => "Local Signers",
-            Stage::NewSigner => "New local signer",
+            Stage::Signers => "Signers",
+            Stage::NewSigner => "New Signer",
             Stage::DeleteSigner | Stage::Delete => "Confirm deletion",
             Stage::Settings => "Settings",
             Stage::Details | Stage::Secrets => match self.setup {
@@ -531,7 +535,7 @@ impl eframe::App for WalletApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        filter_input(raw, self.stage.blocks_clipboard());
+        filter_input(raw, self.export.is_some() || self.stage.blocks_clipboard());
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -539,6 +543,27 @@ impl eframe::App for WalletApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(controller) = &mut self.export {
+            if let Some(result) = controller.update(
+                ctx,
+                &self.vault,
+                &self.clipboard_gate,
+                &mut self.secure_input,
+            ) {
+                let quit = controller.quit_requested();
+                self.export = None;
+                self.clipboard_gate
+                    .set_blocked(self.stage.blocks_clipboard());
+                if let Err(error) = result {
+                    self.show_toast(error.to_string());
+                }
+                if quit {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
         self.sync_appearance(ctx);
         let focused = ctx.input(|i| i.focused);
         let now = Instant::now();
@@ -598,10 +623,13 @@ impl eframe::App for WalletApp {
             }
         }
         self.clipboard_gate
-            .set_blocked(self.stage.blocks_clipboard());
+            .set_blocked(self.export.is_some() || self.stage.blocks_clipboard());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(controller) = &mut self.export {
+            let _ = controller.fallback();
+        }
         self.wipe_draft();
         self.clipboard.clear();
         let _ = self.secure_input.set(false);
@@ -613,6 +641,7 @@ pub fn run(
     import: Option<(KeyRequest, String)>,
     delete: Option<String>,
 ) -> Result<()> {
+    crate::export::install_exit_guard()?;
     let gate = ClipboardGate::new()?;
     let session = match (import.is_some(), delete.is_some()) {
         (_, true) => Session::Delete,
@@ -649,6 +678,7 @@ pub fn run(
         cached_node_ttl: None,
         cached_signer_ttl: None,
         clipboard: Clipboard::new(),
+        export: None,
         clipboard_gate: gate,
         secure_input: SecureInput::new(),
         session,
@@ -1111,6 +1141,19 @@ mod tests {
         }
     }
 
+    fn assert_preview_phrase_notice(output: &egui::FullOutput, height: f32) {
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let label = text.galley.text();
+                assert!(!matches!(label, "Copy" | "Copied" | "Clear clipboard"));
+                assert!(!label.starts_with("Clipboard clears"));
+            }
+        }
+        assert!(
+            test_ui::text_rect(output, super::phrase::PREVIEW_BACKUP_NOTICE).bottom() <= height
+        );
+    }
+
     #[test]
     fn masked_backup_offers_save_later_without_revealing_words() {
         let mut app = test_app();
@@ -1163,7 +1206,11 @@ mod tests {
             assert_eq!(test_ui::text_rect(&visible, "Cancel"), cancel);
             let next = test_ui::text_rect(&visible, "Continue");
             assert!((next.center().y - show.center().y).abs() < 0.5);
-            assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            if cfg!(feature = "signer-lab") {
+                assert_preview_phrase_notice(&visible, 500.0);
+            } else {
+                assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
+            }
             let mut input = screen();
             test_ui::click(&mut input, show.center());
             test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
@@ -1262,21 +1309,25 @@ mod tests {
                     }
                     assert!(test_ui::text_rect(&out, "24").bottom() < toggle.y);
                 }
-                let mut click = screen();
-                test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
-                draw(&mut app, click);
-                out = draw(&mut app, screen());
-                let clear = test_ui::text_rect(&out, "Clear clipboard");
-                assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
-                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
-                assert!(
-                    out.shapes.iter().any(|shape| {
-                        matches!(&shape.shape, egui::Shape::Text(t)
-                        if t.galley.text().starts_with("Clipboard clears")
-                            && t.pos.y + t.galley.size().y <= h)
-                    }),
-                    "clipboard notice must fit at {w} × {h}"
-                );
+                if cfg!(feature = "signer-lab") {
+                    assert_preview_phrase_notice(&out, h);
+                } else {
+                    let mut click = screen();
+                    test_ui::click(&mut click, test_ui::text_rect(&out, "Copy").center());
+                    draw(&mut app, click);
+                    out = draw(&mut app, screen());
+                    let clear = test_ui::text_rect(&out, "Clear clipboard");
+                    assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
+                    assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                    assert!(
+                        out.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Text(t)
+                            if t.galley.text().starts_with("Clipboard clears")
+                                && t.pos.y + t.galley.size().y <= h)
+                        }),
+                        "clipboard notice must fit at {w} × {h}"
+                    );
+                }
                 let mut hide = screen();
                 test_ui::click(&mut hide, toggle);
                 draw(&mut app, hide);
@@ -1295,6 +1346,7 @@ mod tests {
             ..Default::default()
         });
         app.signers.push(SignerSummary {
+            state: crate::model::record::State::Cached,
             name: "bot".into(),
             curve: None,
             public_key: None,
@@ -1406,10 +1458,81 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_editor_copies_cuts_and_pastes_only_on_public_pages() {
+        let mut app = test_app();
+        let ctx = test_ui::context();
+        let mut text = String::from("public fixture");
+        let mut frame = |stage, events: Vec<Event>| {
+            app.stage = stage;
+            let mut raw = test_ui::screen(600., 440.);
+            raw.events = events;
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            let output = test_ui::panel(&ctx, raw, |ui| {
+                ui.add(TextEdit::singleline(&mut text)).request_focus();
+            });
+            let copy = output
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(value) => Some(value),
+                    _ => None,
+                });
+            (text.clone(), copy)
+        };
+        let select_all = || Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(Stage::Wallets, vec![]);
+        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Copy]);
+        assert_eq!(value, "public fixture");
+        assert_eq!(copy.as_deref(), Some("public fixture"));
+        let (value, copy) = frame(
+            Stage::ViewPhrase,
+            vec![Event::Cut, Event::Paste("blocked".into())],
+        );
+        assert_eq!(value, "public fixture");
+        assert!(copy.is_none());
+        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Cut]);
+        assert_eq!(value, "");
+        assert_eq!(copy.as_deref(), Some("public fixture"));
+        let (value, _) = frame(Stage::Wallets, vec![Event::Paste(copy.unwrap())]);
+        assert_eq!(value, "public fixture");
+    }
+
+    #[test]
+    fn clipboard_shortcuts_resume_after_export() {
+        let mut app = test_app();
+        app.stage = Stage::Signers;
+        let ctx = egui::Context::default();
+        for exporting in [false, true, false] {
+            app.export =
+                exporting.then(|| crate::export::ExportController::new("fixture".into(), None));
+            let mut raw = egui::RawInput {
+                events: vec![
+                    Event::Copy,
+                    Event::Cut,
+                    Event::Paste("public fixture".into()),
+                ],
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert_eq!(raw.events.len(), if exporting { 0 } else { 3 });
+        }
+    }
+
+    #[test]
     fn clipboard_is_allowed_on_public_pages_and_blocked_on_secret_pages() {
         for (stage, blocked) in [
             (Stage::Welcome, false),
             (Stage::Wallets, false),
+            (Stage::Signers, false),
+            (Stage::NewSigner, false),
+            (Stage::DeleteSigner, false),
             (Stage::Settings, false),
             (Stage::Details, false),
             (Stage::Secrets, true),
@@ -1436,7 +1559,9 @@ mod tests {
                 hovered_files: vec![egui::HoveredFile::default()],
                 ..Default::default()
             };
-            filter_input(&mut raw, stage.blocks_clipboard());
+            let mut app = test_app();
+            app.stage = stage;
+            eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut raw);
             assert_eq!(
                 raw.events,
                 if blocked {
@@ -1534,6 +1659,12 @@ mod tests {
             let toggle = test_ui::text_rect(&masked, "Show").center();
             for copied in [false, true] {
                 let (shown, _) = draw(screen(), true, copied);
+                if cfg!(feature = "signer-lab") {
+                    let mut input = screen();
+                    test_ui::click(&mut input, toggle);
+                    assert_eq!(draw(input, true, copied).1, Some(PhraseAction::Hide));
+                    continue;
+                }
                 let copy = test_ui::text_rect(&shown, if copied { "Copied" } else { "Copy" });
                 assert!(copy.right() < toggle.x);
                 for (pos, expected) in [
@@ -1559,13 +1690,13 @@ mod tests {
                     theme::text_field(ui, &mut node, 20, 56.0);
                 });
                 theme::group_separator(ui);
-                theme::form_row(ui, "Local Signer", |ui| {
+                theme::form_row(ui, "Signer", |ui| {
                     theme::text_field(ui, &mut signer, 20, 56.0);
                 });
             });
         });
         test_ui::text_rect(&output, "Node.js");
-        test_ui::text_rect(&output, "Local Signer");
+        test_ui::text_rect(&output, "Signer");
     }
 
     fn test_app() -> WalletApp {
@@ -1597,6 +1728,7 @@ mod tests {
             cached_node_ttl: None,
             cached_signer_ttl: None,
             clipboard: Clipboard::isolated(),
+            export: None,
             clipboard_gate: ClipboardGate::noop(),
             secure_input: SecureInput::new(),
             session: Session::Browse,
@@ -1618,11 +1750,54 @@ mod tests {
     }
 
     #[test]
+    fn add_menu_opens_each_form_directly_without_a_sidebar_action() {
+        for (label, setup, title) in [
+            ("New Wallet", Some(WalletSetup::Create), "New wallet"),
+            ("Import Wallet", Some(WalletSetup::Import), "Import wallet"),
+            ("New Signer", None, "New Signer"),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            let screen = || test_ui::screen(920.0, 640.0);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+            };
+            let initial = draw(&mut app, screen());
+            test_ui::text_rect(&initial, "Signers");
+            assert!(!initial.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add Signer…")));
+            let mut click = screen();
+            test_ui::click(&mut click, egui::pos2(864.0, 19.0));
+            draw(&mut app, click);
+            let menu = draw(&mut app, screen());
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&menu, label).center());
+            draw(&mut app, click);
+            if let Some(expected) = setup {
+                assert_eq!(app.stage, Stage::Details);
+                assert_eq!(app.setup, expected);
+            } else {
+                assert_eq!(app.stage, Stage::NewSigner);
+            }
+            test_ui::text_rect(&draw(&mut app, screen()), title);
+            app.navigate_back();
+            assert_eq!(
+                app.stage,
+                if setup.is_some() {
+                    Stage::Welcome
+                } else {
+                    Stage::Wallets
+                }
+            );
+        }
+    }
+
+    #[test]
     fn returning_from_settings_resets_search_preedit() {
         for escape in [false, true] {
             let ctx = test_ui::context();
             let mut app = test_app();
             app.signers.push(SignerSummary {
+                state: crate::model::record::State::Cached,
                 name: "peng".into(),
                 curve: None,
                 public_key: None,
@@ -1689,11 +1864,138 @@ mod tests {
     }
 
     #[test]
+    fn signer_form_defaults_to_sign_only_and_resets_on_source_and_curve_changes() {
+        use crate::model::record::Policy;
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.wallets = vec![WalletSummary::named("test".into())];
+        app.start_new_signer();
+        assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+        let draw = |app: &mut WalletApp, input| {
+            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui))
+        };
+        let screen = || test_ui::screen(640.0, 720.0);
+        for target in [
+            "Derive from Wallet",
+            "secp256k1 (EVM / BTC)",
+            "Generate Random Key",
+        ] {
+            let output = draw(&mut app, screen());
+            let mut input = screen();
+            test_ui::click(
+                &mut input,
+                test_ui::text_rect(&output, "Allow private key export").center(),
+            );
+            let output = draw(&mut app, input);
+            assert_eq!(
+                app.signer_view.request().policy,
+                if cfg!(feature = "signer-lab") {
+                    Policy::Exportable
+                } else {
+                    Policy::SignOnly
+                }
+            );
+            let mut input = screen();
+            test_ui::click(&mut input, test_ui::text_rect(&output, target).center());
+            draw(&mut app, input);
+            assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+        }
+        app.signer_view.exportable = true;
+        app.start_new_signer();
+        assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+    }
+
+    #[test]
+    fn empty_signer_list_offers_new_signer() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        let output = test_ui::panel(&ctx, test_ui::screen(560., 440.), |ui| {
+            app.signer_detail(ui);
+        });
+        test_ui::text_rect(&output, "No Signers");
+        test_ui::text_rect(&output, "New Signer");
+    }
+
+    #[test]
+    fn backup_row_routes_export_and_keeps_sign_only_read_only() {
+        use crate::model::{
+            SignerOrigin,
+            record::{Identity, Policy, Source, State},
+        };
+        let verified = |policy| {
+            State::Verified(Identity {
+                instance: [1; 16],
+                policy,
+                source: Source::Random,
+            })
+        };
+        for (state, busy) in [
+            (State::Cached, false),
+            (verified(Policy::Exportable), false),
+            (verified(Policy::Exportable), true),
+            (verified(Policy::SignOnly), false),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.stage = Stage::Signers;
+            app.signers.push(SignerSummary {
+                name: "demo".into(),
+                curve: Some(Curve::Ed25519),
+                state,
+                origin: Some(SignerOrigin::Random),
+                public_key: Some(format!("0x{}", "11".repeat(32))),
+                ..Default::default()
+            });
+            if busy {
+                app.clipboard.copy("public fixture").unwrap();
+            }
+            let screen = || test_ui::screen(560., 560.);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.signer_detail(ui))
+            };
+            let first = draw(&mut app, screen());
+            let count = |label: &str| {
+                first
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
+                    .count()
+            };
+            let sign_only = state == verified(Policy::SignOnly);
+            let export = crate::lab::ENABLED && !sign_only;
+            assert_eq!(count("Signer · Ed25519 · Random on this Mac"), 1);
+            assert_eq!(count("Permission"), 0);
+            assert_eq!(count("Export Private Key"), 0);
+            assert_eq!(count("Backup"), 1);
+            assert_eq!(count("Export"), usize::from(export));
+            assert_eq!(count("Signing only"), usize::from(sign_only));
+            let backup = test_ui::text_rect(&first, "Backup");
+            let status = if export || sign_only {
+                let right =
+                    test_ui::text_rect(&first, if export { "Export" } else { "Signing only" });
+                assert!(
+                    right.left() > test_ui::text_rect(&first, "Device-only random key").right()
+                );
+                assert!((right.center().y - backup.center().y).abs() < 2.);
+                right
+            } else {
+                backup
+            };
+            let mut click = screen();
+            test_ui::click(&mut click, status.center());
+            draw(&mut app, click);
+            assert_eq!(app.export.is_some(), export && !busy);
+            assert_eq!(app.stage, Stage::Signers);
+        }
+    }
+
+    #[test]
     fn signer_delete_requires_cached_public_key_before_confirmation() {
         let ctx = test_ui::context();
         let mut app = test_app();
         app.stage = Stage::Signers;
         app.signers = vec![SignerSummary {
+            state: crate::model::record::State::Cached,
             name: "unverified-bot".into(),
             curve: None,
             public_key: None,
@@ -1705,7 +2007,7 @@ mod tests {
         let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
             app.signer_detail(ui);
         });
-        let delete_rect = test_ui::text_rect(&first, "Delete Local Signer…");
+        let delete_rect = test_ui::text_rect(&first, "Delete Signer…");
         let mut click = test_ui::screen(560.0, 560.0);
         test_ui::click(&mut click, delete_rect.center());
         test_ui::padded_panel(&ctx, click, 16, |ui| {
@@ -1734,6 +2036,7 @@ mod tests {
         let mut app = test_app();
         app.wallets = vec![WalletSummary::named("trading".into())];
         app.signers = vec![SignerSummary {
+            state: crate::model::record::State::Cached,
             name: "bot".into(),
             curve: Some(Curve::Ed25519),
             public_key: Some(format!("0x{}", "11".repeat(32))),
@@ -1781,6 +2084,7 @@ mod tests {
         let mut app = test_app();
         app.signers = vec![
             SignerSummary {
+                state: crate::model::record::State::Cached,
                 name: "alpha".into(),
                 curve: Some(Curve::Ed25519),
                 public_key: Some(format!("0x{}", "22".repeat(32))),
@@ -1788,6 +2092,7 @@ mod tests {
                 origin: Some(SignerOrigin::Random),
             },
             SignerSummary {
+                state: crate::model::record::State::Cached,
                 name: "bot".into(),
                 curve: Some(Curve::Ed25519),
                 public_key: Some(format!("0x{}", "11".repeat(32))),

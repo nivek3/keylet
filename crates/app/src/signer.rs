@@ -1,9 +1,14 @@
+mod create;
+use crate::model::record::Policy;
 use crate::{
     catalog::SignerCatalog,
     emit,
     macos::{self, AuthContext, AuthenticationSession, Vault},
     model::{self, Curve, Result, SignerKey, SignerOrigin, SignerSummary, WalletError},
 };
+pub(crate) use create::Create;
+#[cfg(test)]
+pub(crate) use create::CreationVault;
 use sha3::{Digest, Sha3_256};
 use solana_ed25519::ed_sigs::SigningKey;
 use std::{
@@ -73,29 +78,88 @@ fn parse_frame(frame: &[u8]) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+fn public_response(summary: &SignerSummary) -> serde_json::Value {
+    let mut value = serde_json::json!({"name": summary.name, "curve": summary.curve, "publicKey": summary.public_key});
+    if let Some(address) = &summary.address {
+        value["address"] = address.as_str().into();
+    }
+    value
+}
+
 fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
-    Ok(match key.curve {
-        Curve::Ed25519 => {
-            let public_key: [u8; 32] = SigningKey::from_bytes(&key.secret)
-                .verification_key()
-                .into();
-            serde_json::json!({
-                "name": name,
-                "curve": key.curve,
-                "publicKey": encode_hex(&public_key),
-                "address": bs58::encode(public_key).into_string(),
-            })
+    Ok(public_response(&SignerSummary::from_key(name, key, None)?))
+}
+
+pub(crate) fn parse_create(operation: &str, name: &str, args: &[String]) -> Result<Create> {
+    let allowed: &[&str] = match operation {
+        "create" => &["curve", "exportable"],
+        "derive" => &["curve", "exportable", "wallet", "path"],
+        _ => return Err(WalletError::Input),
+    };
+    let opts = parse_options(args, allowed)?;
+    let need = |key: &str| option(&opts, key).ok_or(WalletError::Input);
+    let policy = match option(&opts, "exportable") {
+        Some("yes") => Policy::Exportable,
+        None | Some("no") => Policy::SignOnly,
+        _ => return Err(WalletError::Input),
+    };
+    let curve = match option(&opts, "curve") {
+        None if operation == "create" => Curve::Ed25519,
+        Some(s) => s.parse().map_err(|_| WalletError::Input)?,
+        None => return Err(WalletError::Input),
+    };
+    let origin = if operation == "derive" {
+        SignerOrigin::Derived {
+            wallet: need("wallet")?.into(),
+            path: need("path")?.into(),
         }
-        Curve::Secp256k1 => {
-            let public_key =
-                wallet_crypto::secp256k1_public_key(&key.secret).ok_or(WalletError::Corrupt)?;
-            serde_json::json!({
-                "name": name,
-                "curve": key.curve,
-                "publicKey": encode_hex(&public_key),
-            })
+    } else {
+        SignerOrigin::Random
+    };
+    let request = Create {
+        name: name.into(),
+        curve,
+        origin,
+        policy,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn check_selection(expected: Option<&SignerSummary>, actual: &SignerSummary) -> Result<()> {
+    if expected.is_some_and(|old| old.conflicts_with(actual)) {
+        return Err(WalletError::PublicKey);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Selection(Option<(SignerSummary, core_foundation::data::CFData)>);
+
+impl Selection {
+    fn accept(
+        &mut self,
+        name: &str,
+        checked: macos::CheckedSigner,
+        cached: Option<&SignerSummary>,
+    ) -> Result<SignerKey> {
+        let summary = checked.record.summary(name, None)?;
+        check_selection(cached, &summary)?;
+        if let Some((previous, reference)) = &self.0 {
+            if *reference != checked.reference {
+                return Err(WalletError::PublicKey);
+            }
+            check_selection(Some(previous), &summary)?;
         }
-    })
+        self.0 = Some((summary, checked.reference));
+        Ok(checked.record.key)
+    }
+
+    fn read(&mut self, vault: &Vault, name: &str, context: &AuthContext) -> Result<SignerKey> {
+        let cached = SignerCatalog::for_group(&vault.group)?.selection(name)?;
+        let checked = vault.read_signer(name, context)?;
+        self.accept(name, checked, cached.as_ref())
+    }
 }
 
 fn signature_response(name: &str, key: &SignerKey, payload: &[u8]) -> Result<serde_json::Value> {
@@ -131,7 +195,7 @@ fn describe(payload: &[u8]) -> String {
 
 fn sign_reason(name: &str, payload: &[u8]) -> String {
     format!(
-        "sign {} unverified bytes with local signer \"{name}\"\n{}",
+        "sign {} unverified bytes with signer \"{name}\"\n{}",
         payload.len(),
         describe(payload)
     )
@@ -148,7 +212,7 @@ fn duration(seconds: u64) -> String {
 
 fn session_reason(name: &str, payload: &[u8], ttl: u64) -> String {
     format!(
-        "start a signing session with local signer \"{name}\". For {}, this process can sign any payload without asking again.\nFirst request: {} bytes, {}",
+        "start a signing session with signer \"{name}\". For {}, this process can sign any payload without asking again.\nFirst request: {} bytes, {}",
         duration(ttl),
         payload.len(),
         describe(payload)
@@ -158,6 +222,7 @@ fn session_reason(name: &str, payload: &[u8], ttl: u64) -> String {
 fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
     macos::initialize_accessory()?;
     let mut auth = AuthenticationSession::default();
+    let mut pinned = Selection::default();
     // Read unbuffered so polling the descriptor sees every byte not yet consumed.
     // SAFETY: fd 0 is this process's stdin and nothing else here reads it; ManuallyDrop keeps the File from closing it.
     let mut input = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
@@ -172,7 +237,7 @@ fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
                 session_reason(name, &payload, ttl)
             };
             let context = auth.context(&reason, Duration::from_secs(ttl), Instant::now());
-            let key = vault.read_signer(name, context);
+            let key = pinned.read(vault, name, context);
             auth.complete(key.is_ok(), Instant::now());
             emit(&signature_response(name, &key?, &payload)?)
         })?;
@@ -183,71 +248,39 @@ fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
 pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Result<()> {
     model::validate_name(name)?;
     match operation {
-        "create" => {
-            let options = parse_options(args, &["curve"])?;
-            let curve = match option(&options, "curve") {
-                Some(name) => name.parse().map_err(|_| WalletError::Input)?,
-                None => Curve::Ed25519,
-            };
-            let key = SignerKey {
-                curve,
-                secret: macos::random_secret::<32>()?,
-            };
-            let summary = SignerSummary::from_key(name, &key, Some(SignerOrigin::Random))?;
-            vault.insert_signer(name, &key, Some(summary.fingerprint()?))?;
-            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.upsert(summary));
-            emit(&public_info(name, &key)?)
-        }
-        "derive" => {
-            let options = parse_options(args, &["wallet", "curve", "path"])?;
-            let wallet = option(&options, "wallet").ok_or(WalletError::Input)?;
-            let curve: Curve = option(&options, "curve")
-                .ok_or(WalletError::Input)?
-                .parse()
-                .map_err(|_| WalletError::Input)?;
-            let path = option(&options, "path").ok_or(WalletError::Input)?;
-            model::validate_name(wallet)?;
-            if !curve.valid_signer_path(path) {
-                return Err(WalletError::Input);
+        "create" | "derive" => {
+            let request = parse_create(operation, name, args)?;
+            if request.policy == Policy::Exportable || operation == "derive" {
+                macos::require_graphics()?;
+                macos::initialize_accessory()?;
             }
-            macos::initialize_accessory()?;
-            let context = AuthContext::new(
-                &format!(
-                    "copy a key from wallet \"{wallet}\" into local signer \"{name}\"\nCurve: {curve}\nPath: {path}"
-                ),
-                false,
-            );
-            let key = model::derive_signer(&vault.read(wallet, &context)?, curve, path)?;
-            let summary = SignerSummary::from_key(
-                name,
-                &key,
-                Some(SignerOrigin::Derived {
-                    wallet: wallet.into(),
-                    path: path.into(),
-                }),
-            )?;
-            vault.insert_signer(name, &key, Some(summary.fingerprint()?))?;
-            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.upsert(summary));
-            let mut response = public_info(name, &key)?;
-            response["wallet"] = wallet.into();
-            response["path"] = path.into();
+            let created = request.execute(vault)?;
+            let mut response = public_response(&created.summary);
+            if let SignerOrigin::Derived { wallet, path } = request.origin {
+                response["wallet"] = wallet.into();
+                response["path"] = path.into();
+            }
+            if !created.cached {
+                response["cacheUpdated"] = false.into();
+            }
             emit(&response)
         }
         "public-key" => {
             parse_options(args, &[])?;
             macos::initialize_accessory()?;
-            let context = AuthContext::new(
-                &format!("read the public key of local signer \"{name}\""),
-                false,
-            );
-            emit(&public_info(name, &vault.read_signer(name, &context)?)?)
+            let context =
+                AuthContext::new(&format!("read the public key of signer \"{name}\""), false);
+            emit(&public_info(
+                name,
+                &Selection::default().read(vault, name, &context)?,
+            )?)
         }
         "sign" => {
             parse_options(args, &[])?;
             let payload = read_payload(std::io::stdin().lock())?;
             macos::initialize_accessory()?;
             let context = AuthContext::new(&sign_reason(name, &payload), false);
-            let key = vault.read_signer(name, &context)?;
+            let key = Selection::default().read(vault, name, &context)?;
             emit(&signature_response(name, &key, &payload)?)
         }
         "session" => {
@@ -258,10 +291,15 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
         }
         "delete" => {
             parse_options(args, &[])?;
+            macos::require_graphics()?;
             macos::initialize_accessory()?;
-            vault.delete_signer(name)?;
-            let _ = SignerCatalog::for_group(&vault.group).and_then(|c| c.remove(name));
-            emit(&serde_json::json!({"name": name, "deleted": true}))
+            let updated = SignerCatalog::for_group(&vault.group)?
+                .remove_after(name, |cached| vault.delete_signer(name, None, cached))?;
+            let mut response = serde_json::json!({"name":name,"deleted":true});
+            if !updated {
+                response["cacheUpdated"] = false.into();
+            }
+            emit(&response)
         }
         _ => Err(WalletError::Input),
     }
@@ -274,6 +312,92 @@ mod tests {
 
     fn bytes_from_hex(value: &serde_json::Value) -> Vec<u8> {
         decode_hex(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn signer_session_pins_key_reference_instance_and_policy_without_trusting_cache() {
+        use core_foundation::data::CFData;
+        use model::record::{Identity, Record, Source};
+        let checked = |id, reference, byte, policy| macos::CheckedSigner {
+            record: Record {
+                key: SignerKey {
+                    curve: Curve::Ed25519,
+                    secret: Zeroizing::new([byte; 32]),
+                },
+                identity: Identity {
+                    instance: [id; 16],
+                    policy,
+                    source: Source::Random,
+                },
+            },
+            reference: CFData::from_buffer(&[reference]),
+        };
+        let mut session = Selection::default();
+        let original = || checked(1, 2, 17, Policy::SignOnly);
+        let first = session.accept("bot", original(), None).unwrap();
+        let expected = signature_response("bot", &first, b"test").unwrap();
+        let cached = SignerSummary::from_key("bot", &first, Some(SignerOrigin::Random)).unwrap();
+        let again = session.accept("bot", original(), Some(&cached)).unwrap();
+        assert_eq!(
+            signature_response("bot", &again, b"test").unwrap(),
+            expected
+        );
+        for replacement in [
+            checked(3, 2, 17, Policy::SignOnly),
+            checked(1, 4, 17, Policy::SignOnly),
+            checked(1, 2, 18, Policy::SignOnly),
+            checked(1, 2, 17, Policy::Exportable),
+        ] {
+            assert!(matches!(
+                session.accept("bot", replacement, None),
+                Err(WalletError::PublicKey)
+            ));
+        }
+        let mut forged = cached;
+        forged.public_key = Some(format!("0x{}", "ab".repeat(32)));
+        assert!(matches!(
+            Selection::default().accept("bot", original(), Some(&forged)),
+            Err(WalletError::PublicKey)
+        ));
+        assert!(session.accept("other", original(), None).is_err());
+    }
+
+    #[test]
+    fn strict_creation_options_reject_bad_export_choices_before_any_prompt() {
+        for (op, base) in [
+            ("create", vec![]),
+            (
+                "derive",
+                vec!["--wallet", "test", "--curve", "ed25519", "--path", "m/0'"],
+            ),
+        ] {
+            for bad in [
+                vec!["--exportable"],
+                vec!["--exportable", ""],
+                vec!["--exportable", "YES"],
+                vec!["--exportable", "true"],
+                vec!["--exportable", "yes "],
+                vec!["--exportable", "--curve"],
+                vec!["--exportable", "yes", "--exportable", "no"],
+                vec!["--exportable", "no", "--exportable", "no"],
+                vec!["--exportable=yes"],
+                vec!["--policy", "yes"],
+            ] {
+                let args = base
+                    .iter()
+                    .copied()
+                    .chain(bad)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                assert_eq!(parse_create(op, "agent", &args), Err(WalletError::Input));
+            }
+        }
+        assert_eq!(
+            parse_create("create", "bot", &[]).unwrap().policy,
+            Policy::SignOnly
+        );
+        assert_eq!(parse_create("derive", "bot", &[]), Err(WalletError::Input));
+        assert_eq!(parse_create("export", "bot", &[]), Err(WalletError::Input));
     }
 
     #[test]
@@ -338,35 +462,6 @@ mod tests {
                 Err(WalletError::Input)
             );
         }
-    }
-
-    #[test]
-    fn signer_keys_round_trip_with_a_curve_tag() {
-        for (curve, tag) in [(Curve::Ed25519, 0), (Curve::Secp256k1, 1)] {
-            let key = SignerKey {
-                curve,
-                secret: Zeroizing::new([9; 32]),
-            };
-            let encoded = key.encode();
-            assert_eq!(encoded[0], tag);
-            assert_eq!(&encoded[1..], &[9; 32]);
-            let decoded = SignerKey::decode(&encoded).unwrap();
-            assert_eq!((decoded.curve, *decoded.secret), (curve, [9; 32]));
-        }
-        // Untagged 32-byte data, unknown tags, and wrong lengths are rejected.
-        for invalid in [
-            &[][..],
-            &[9; 32][..],
-            &[0; 32][..],
-            &[2; 33][..],
-            &[1; 34][..],
-        ] {
-            assert!(SignerKey::decode(invalid).is_err());
-        }
-        // A zero scalar is not a valid secp256k1 key.
-        let mut zero = vec![1];
-        zero.extend([0; 32]);
-        assert!(SignerKey::decode(&zero).is_err());
     }
 
     #[test]

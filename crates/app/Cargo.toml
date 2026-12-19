@@ -13,21 +13,35 @@ categories = ["asynchronous"]
 name = "keylet"
 path = "src/main.rs"
 
+[features]
+signer-lab = []
+signer-lab-local = ["signer-lab"]
+
 [dependencies]
 wallet-crypto = { workspace = true }
 
+base16ct.workspace = true
 block2.workspace = true
 bs58.workspace = true
 core-foundation.workspace = true
 eframe.workspace = true
 libc.workspace = true
 objc2.workspace = true
-objc2-app-kit.workspace = true
-objc2-foundation.workspace = true
-objc2-local-authentication.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSButton", "NSControl"] }
+objc2-foundation = { workspace = true, features = ["NSNotification", "NSOperation", "NSError"] }
+objc2-local-authentication = { workspace = true, features = ["block2"] }
 security-framework-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha3.workspace = true
+sha3 = { workspace = true, features = ["zeroize"] }
 solana-ed25519.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
+
+# AppKit timers must run on the process main thread, outside the libtest pool.
+[[test]]
+name = "platform"
+harness = false
+
+[dev-dependencies]
+# Construct in-memory key events without sending input to the desktop.
+objc2-app-kit = { workspace = true, features = ["NSGraphicsContext"] }

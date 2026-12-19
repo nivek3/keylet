@@ -27,9 +27,50 @@ fn group_file(group: &str, filename: &str) -> Result<PathBuf> {
     }
     let home = std::env::var_os("HOME").ok_or(WalletError::Catalog)?;
     Ok(PathBuf::from(home)
-        .join("Library/Application Support/Keylet")
+        .join(if crate::lab::ENABLED {
+            "Library/Application Support/Keylet Signer Lab"
+        } else {
+            "Library/Application Support/Keylet"
+        })
         .join(group)
         .join(filename))
+}
+
+pub(crate) fn export_lock(group: &str) -> std::result::Result<File, crate::export::Error> {
+    acquire_export_lock(&group_file(group, "signer-export.lock")?)
+}
+
+fn acquire_export_lock(path: &Path) -> std::result::Result<File, crate::export::Error> {
+    use crate::export::Error;
+    let parent = path.parent().ok_or(Error::Denied)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|_| Error::Denied)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| Error::Denied)?;
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+        return Err(Error::Denied);
+    }
+    // SAFETY: the file stays open until the export's terminal disposition.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+                Error::Busy
+            } else {
+                Error::Denied
+            },
+        );
+    }
+    Ok(file)
 }
 
 #[derive(PartialEq, Eq)]
@@ -217,6 +258,12 @@ pub struct SignerCatalog {
     path: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignerSync {
+    pub entries: Vec<SignerSummary>,
+    pub saved: bool,
+}
+
 impl SignerCatalog {
     pub fn for_group(group: &str) -> Result<Self> {
         Ok(Self {
@@ -233,10 +280,14 @@ impl SignerCatalog {
             return Err(WalletError::Catalog);
         }
         for entry in &entries {
-            entry.validate()?;
+            if entry.state != crate::model::record::State::Unavailable {
+                entry.validate()?;
+            }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        entries.dedup_by(|a, b| a.name == b.name);
+        if entries.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            return Err(WalletError::Catalog);
+        }
         Ok(entries)
     }
 
@@ -248,7 +299,47 @@ impl SignerCatalog {
         Self::validate(entries)
     }
 
+    /// A malformed *other* row must not disable a healthy signer. Ambiguous
+    /// names or an unreadable directory cannot establish a conflict-free selection.
+    pub fn selection(&self, name: &str) -> Result<Option<SignerSummary>> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Row {
+            Entry(SignerSummary),
+            Invalid { name: String },
+        }
+        let Some(bytes) = self.store().read_bytes()? else {
+            return Ok(None);
+        };
+        let rows: Vec<Row> = serde_json::from_slice(&bytes).map_err(|_| WalletError::Catalog)?;
+        if rows.len() > 10000 {
+            return Err(WalletError::Catalog);
+        }
+        let mut selected = None;
+        for row in rows {
+            match row {
+                Row::Entry(entry) if entry.name == name => {
+                    entry.validate()?;
+                    if selected.replace(entry).is_some() {
+                        return Err(WalletError::Catalog);
+                    }
+                }
+                Row::Invalid { name: invalid } if invalid == name => {
+                    return Err(WalletError::Catalog);
+                }
+                _ => {}
+            }
+        }
+        Ok(selected)
+    }
+
     fn write(&self, entries: Vec<SignerSummary>) -> Result<Vec<SignerSummary>> {
+        if entries
+            .iter()
+            .any(|s| s.state == crate::model::record::State::Unavailable)
+        {
+            return Err(WalletError::Catalog);
+        }
         let entries = Self::validate(entries)?;
         let bytes = serde_json::to_vec(&entries).map_err(|_| WalletError::Catalog)?;
         self.store().write_bytes(&bytes)?;
@@ -263,31 +354,103 @@ impl SignerCatalog {
         self.write(entries).map(|_| ())
     }
 
-    pub fn remove(&self, name: &str) -> Result<()> {
-        validate_name(name).map_err(|_| WalletError::Catalog)?;
-        let _lock = self.store().lock()?;
-        let mut entries = self.load()?;
-        entries.retain(|old| old.name != name);
-        self.write(entries).map(|_| ())
+    /// Authenticate and delete without holding a file lock over the prompt.
+    /// Never erase a concurrent writer's new selection after a successful delete.
+    pub fn remove_after(
+        &self,
+        name: &str,
+        delete: impl FnOnce(Option<&SignerSummary>) -> Result<()>,
+    ) -> Result<bool> {
+        validate_name(name)?;
+        let store = self.store();
+        let revision = store.revision()?;
+        let Ok(mut existing) = self.load() else {
+            // A healthy selection can still be confirmed. Never rewrite a broken file.
+            let selected = self.selection(name)?;
+            if store.revision()? != revision {
+                return Err(WalletError::CatalogChanged);
+            }
+            delete(selected.as_ref())?;
+            return Ok(false);
+        };
+        if revision != store.revision()? {
+            return Err(WalletError::CatalogChanged);
+        }
+        let cached = existing.iter().find(|entry| entry.name == name);
+        delete(cached)?;
+        if cached.is_none() {
+            return Ok(true);
+        }
+        // The protected deletion is final even when cache maintenance fails.
+        let Ok(_lock) = store.lock() else {
+            return Ok(false);
+        };
+        if store.revision() != Ok(revision) || self.load().as_ref() != Ok(&existing) {
+            return Ok(false);
+        }
+        existing.retain(|entry| entry.name != name);
+        Ok(self.write(existing).is_ok())
     }
 
     pub fn sync(
         &self,
         authenticated_entries: impl FnOnce(Vec<SignerSummary>) -> Result<Vec<SignerSummary>>,
-    ) -> Result<Vec<SignerSummary>> {
+    ) -> Result<SignerSync> {
+        use crate::model::record::State;
         let store = self.store();
-        let (revision, existing) = {
+        // A broken cache may not be overwritten, but healthy Keychain items can
+        // still be verified for this window without trusting any display fields.
+        let snapshot = (|| -> Result<_> {
             let _lock = store.lock()?;
             let revision = store.revision()?;
-            let existing = self.load().unwrap_or_default();
-            (revision, existing)
+            let existing = self.load()?;
+            Ok((revision, existing))
+        })();
+        let Ok((revision, existing)) = snapshot else {
+            let entries = Self::validate(authenticated_entries(Vec::new())?)?;
+            return Ok(SignerSync {
+                entries,
+                saved: false,
+            });
         };
-        let entries = authenticated_entries(existing)?;
+        let entries = Self::validate(authenticated_entries(existing.clone())?)?;
         let _lock = store.lock()?;
-        if store.revision()? != revision {
+        if store.revision()? != revision || self.load()? != existing {
             return Err(WalletError::CatalogChanged);
         }
-        self.write(entries)
+        if entries
+            .iter()
+            .any(|s| s.state == State::Unavailable && validate_name(&s.name).is_err())
+        {
+            return Ok(SignerSync {
+                entries,
+                saved: false,
+            });
+        }
+        let mut merged = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            match entry.state {
+                State::Verified(_) => merged.push(entry.clone()),
+                State::Unavailable => {
+                    if let Ok(index) = existing.binary_search_by(|s| s.name.cmp(&entry.name)) {
+                        merged.push(existing[index].clone());
+                    }
+                }
+                State::Cached => return Err(WalletError::Catalog),
+            }
+        }
+        // Re-encoding noncanonical JSON could modify an unavailable item's bytes.
+        if entries.iter().any(|s| s.state == State::Unavailable)
+            && let Some(raw) = store.read_bytes()?
+            && serde_json::to_vec(&existing).map_err(|_| WalletError::Catalog)? != raw
+        {
+            return Ok(SignerSync {
+                entries,
+                saved: false,
+            });
+        }
+        let saved = self.write(merged).is_ok();
+        Ok(SignerSync { entries, saved })
     }
 }
 
@@ -405,6 +568,19 @@ mod tests {
                 ))
                 .join("wallets.json"),
         }
+    }
+
+    #[test]
+    fn export_lock_is_exclusive_and_releases_on_drop() {
+        let path = fixture().path;
+        let first = acquire_export_lock(&path).unwrap();
+        assert_eq!(
+            acquire_export_lock(&path).unwrap_err(),
+            crate::export::Error::Busy
+        );
+        drop(first);
+        drop(acquire_export_lock(&path).unwrap());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -551,6 +727,147 @@ mod tests {
         fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
     }
 
+    fn signer(name: &str, byte: u8) -> SignerSummary {
+        use crate::model::{
+            Curve, SignerKey,
+            record::{Identity, Policy, Record, Source},
+        };
+        Record {
+            identity: Identity {
+                instance: [byte; 16],
+                policy: Policy::SignOnly,
+                source: Source::Random,
+            },
+            key: SignerKey {
+                curve: Curve::Ed25519,
+                secret: zeroize::Zeroizing::new([byte; 32]),
+            },
+        }
+        .summary(name, None)
+        .unwrap()
+    }
+
+    #[test]
+    fn signer_sync_preserves_bad_entry_merges_healthy_entries_and_aborts_without_partial_writes() {
+        use crate::model::record::State;
+        let catalog = SignerCatalog {
+            path: fixture().path.with_file_name("signers.json"),
+        };
+        for name in ["a", "bad", "z"] {
+            catalog.upsert(signer(name, 1)).unwrap();
+        }
+        let original = catalog.load().unwrap();
+        let before = fs::read(&catalog.path).unwrap();
+        for e in [
+            WalletError::Cancelled,
+            WalletError::Authentication,
+            WalletError::Keychain,
+            WalletError::Missing,
+        ] {
+            assert_eq!(catalog.sync(|_| Err(e)), Err(e));
+            assert_eq!(fs::read(&catalog.path).unwrap(), before);
+        }
+        let staged = || {
+            vec![
+                signer("a", 2),
+                SignerSummary {
+                    name: "bad".into(),
+                    state: State::Unavailable,
+                    ..SignerSummary::default()
+                },
+                signer("z", 3),
+            ]
+        };
+        let result = catalog.sync(|_| Ok(staged())).unwrap();
+        assert!(result.saved);
+        assert_eq!(result.entries, staged());
+        let disk = catalog.load().unwrap();
+        assert_eq!(disk[1], original[1]);
+        assert_eq!(disk[0].public_key, result.entries[0].public_key);
+        assert_eq!(disk[2].public_key, result.entries[2].public_key);
+        assert!(disk.iter().all(|s| s.state == State::Cached));
+        let pretty = serde_json::to_vec_pretty(&original).unwrap();
+        fs::write(&catalog.path, &pretty).unwrap();
+        let read_only = catalog.sync(|_| Ok(staged())).unwrap();
+        assert!(!read_only.saved);
+        assert_eq!(read_only.entries, staged());
+        assert_eq!(fs::read(&catalog.path).unwrap(), pretty);
+        fs::remove_file(&catalog.path).unwrap();
+        let no_cache = catalog.sync(|_| Ok(staged())).unwrap();
+        assert_eq!(no_cache.entries[1].state, State::Unavailable);
+        assert_eq!(catalog.load().unwrap().len(), 2);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn signer_cache_removal_keeps_replacements_and_failed_deletions() {
+        let catalog = SignerCatalog {
+            path: fixture().path.with_file_name("signers.json"),
+        };
+        catalog.upsert(signer("a", 1)).unwrap();
+        let before = fs::read(&catalog.path).unwrap();
+        assert_eq!(
+            catalog.remove_after("a", |_| Err(WalletError::Corrupt)),
+            Err(WalletError::Corrupt)
+        );
+        assert_eq!(fs::read(&catalog.path).unwrap(), before);
+        let saved = catalog
+            .remove_after("a", |_| catalog.upsert(signer("a", 2)))
+            .unwrap();
+        assert!(!saved);
+        assert_eq!(
+            catalog.load().unwrap()[0].public_key,
+            signer("a", 2).public_key
+        );
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn signer_malformed_neighbor_cannot_disable_healthy_selection_or_be_rewritten() {
+        let catalog = SignerCatalog {
+            path: fixture().path.with_file_name("signers.json"),
+        };
+        catalog.upsert(signer("ok", 1)).unwrap();
+        let good = catalog.load().unwrap().remove(0);
+        let raw = serde_json::to_vec(&serde_json::json!([good,{"name":"bad","policy":"export"}]))
+            .unwrap();
+        fs::write(&catalog.path, &raw).unwrap();
+        assert_eq!(catalog.selection("ok").unwrap(), Some(good));
+        assert_eq!(catalog.selection("bad"), Err(WalletError::Catalog));
+        assert_eq!(catalog.selection("missing").unwrap(), None);
+        assert!(!catalog.remove_after("ok", |_| Ok(())).unwrap());
+        assert_eq!(fs::read(&catalog.path).unwrap(), raw);
+        let duplicate = br#"[{"name":"ok"},{"name":"ok"}]"#;
+        fs::write(&catalog.path, duplicate).unwrap();
+        assert_eq!(catalog.selection("ok"), Err(WalletError::Catalog));
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn signer_cache_rejects_duplicate_names_and_preserves_unreadable_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "signer-invalid-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let catalog = SignerCatalog {
+            path: dir.join("signers.json"),
+        };
+        for bad in [
+            b"invalid json".as_slice(),
+            br#"[{"name":"bot"},{"name":"bot"}]"#,
+        ] {
+            fs::write(&catalog.path, bad).unwrap();
+            assert_eq!(catalog.load(), Err(WalletError::Catalog));
+            let outcome = catalog.sync(|_| Ok(vec![signer("healthy", 1)])).unwrap();
+            assert!(!outcome.saved);
+            assert_eq!(outcome.entries[0].name, "healthy");
+            assert_eq!(fs::read(&catalog.path).unwrap(), bad);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn signer_catalog_persists_validates_and_removes_entries() {
         use crate::model::{Curve, SignerKey, SignerOrigin};
@@ -576,7 +893,7 @@ mod tests {
         let summary = SignerSummary::from_key("sol-bot", &key, Some(SignerOrigin::Random)).unwrap();
         catalog.upsert(summary.clone()).unwrap();
         assert_eq!(catalog.load().unwrap(), [summary]);
-        catalog.remove("sol-bot").unwrap();
+        assert!(catalog.remove_after("sol-bot", |_| Ok(())).unwrap());
         assert_eq!(catalog.load().unwrap(), []);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -637,11 +954,18 @@ mod tests {
             .sync(|existing| {
                 assert_eq!(existing, std::slice::from_ref(&cli_entry));
                 let origin = SignerSummary::carry_origin(existing.first(), key.curve, &pk);
-                let refreshed = SignerSummary::from_key("cli-bot", &key, origin).unwrap();
+                let mut refreshed = SignerSummary::from_key("cli-bot", &key, origin).unwrap();
+                refreshed.state =
+                    crate::model::record::State::Verified(crate::model::record::Identity {
+                        instance: [1; 16],
+                        source: crate::model::record::Source::Wallet,
+                        policy: crate::model::record::Policy::SignOnly,
+                    });
                 Ok(vec![refreshed])
             })
             .unwrap();
-        assert_eq!(synced[0].origin, Some(cli_origin));
+        assert!(synced.saved);
+        assert_eq!(synced.entries[0].origin, Some(cli_origin));
         assert_eq!(catalog.load().unwrap(), [cli_entry]);
         fs::remove_dir_all(dir).unwrap();
     }

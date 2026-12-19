@@ -89,7 +89,7 @@ impl WalletApp {
                 ui.label(egui::RichText::new("min").color(p.muted));
             });
             theme::group_separator(ui);
-            theme::form_row(ui, "Local Signer", |ui| {
+            theme::form_row(ui, "Signer", |ui| {
                 ttl_preset_chips(ui, &mut self.signer_authentication_minutes, &[0, 1, 5]);
                 theme::text_field(ui, &mut self.signer_authentication_minutes, 20, 56.0);
                 ui.label(egui::RichText::new("min").color(p.muted));

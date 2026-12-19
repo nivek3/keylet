@@ -1,5 +1,5 @@
 use super::{
-    PendingNavigation, Stage, WalletApp,
+    PendingNavigation, Stage, WalletApp, WalletSetup,
     accounts::WalletSnippetLang,
     signers::{SignerSnippetLang, signer_subtitle},
 };
@@ -213,11 +213,10 @@ impl WalletApp {
             );
             ui.add_space(2.0);
             let detail = if empty {
-                "Create a new wallet, import an existing seed phrase, or add a local signer."
-                    .to_owned()
+                "Create a new wallet, import an existing seed phrase, or add a signer.".to_owned()
             } else {
                 format!(
-                    "No wallets or local signers match \u{201c}{}\u{201d}.",
+                    "No wallets or signers match \u{201c}{}\u{201d}.",
                     self.search.trim()
                 )
             };
@@ -392,19 +391,30 @@ impl WalletApp {
         theme::focus_ring(ui, add.rect, add.has_focus());
         egui::Popup::menu(&add).show(|ui| {
             ui.set_min_width(185.0);
-            if ui.button("Create or Import Wallet…").clicked() {
-                self.request_navigation(PendingNavigation::AddWallet);
-                ui.close();
-            }
-            if ui.button("New Local Signer…").clicked() {
-                self.request_navigation(PendingNavigation::NewSigner);
-                ui.close();
+            for (label, target) in [
+                (
+                    "New Wallet",
+                    PendingNavigation::StartWallet(WalletSetup::Create),
+                ),
+                (
+                    "Import Wallet",
+                    PendingNavigation::StartWallet(WalletSetup::Import),
+                ),
+                ("New Signer", PendingNavigation::NewSigner),
+            ] {
+                if ui.button(label).clicked() {
+                    self.request_navigation(target);
+                    ui.close();
+                }
             }
         });
 
         // Quiet `</>` toolbar menu for developer SDK snippets (keeps detail canvas uncluttered).
         let can_snippet = (self.stage == Stage::Wallets && self.selected_entry().is_some())
-            || (self.stage == Stage::Signers && self.selected_signer_entry().is_some());
+            || (self.stage == Stage::Signers
+                && self
+                    .selected_signer_entry()
+                    .is_some_and(|entry| entry.state != crate::model::record::State::Unavailable));
         if can_snippet {
             let code = theme::code_button(ui);
             theme::focus_ring(ui, code.rect, code.has_focus());
@@ -581,7 +591,7 @@ impl WalletApp {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Local Signers")
+                        RichText::new("Signers")
                             .font(theme::medium_font(11.5))
                             .color(p.muted),
                     );
@@ -595,27 +605,7 @@ impl WalletApp {
                     });
                 });
                 ui.add_space(4.0);
-                if self.signers.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        let add = ui.add(
-                            egui::Button::new(
-                                RichText::new("Add Local Signer…")
-                                    .size(12.0)
-                                    .color(p.accent_text),
-                            )
-                            .frame(false),
-                        );
-                        if add
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.request_navigation(PendingNavigation::NewSigner);
-                        }
-                    });
-                } else {
-                    self.signer_rows(ui);
-                }
+                self.signer_rows(ui);
             });
     }
 

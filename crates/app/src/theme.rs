@@ -797,7 +797,7 @@ pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
     painter.text(
         egui::pos2(text_left, rect.center().y - 8.0),
         egui::Align2::LEFT_CENTER,
-        "New local signer",
+        "New Signer",
         medium_font(13.0),
         p.ink,
     );
@@ -808,9 +808,8 @@ pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
         FontId::proportional(11.5),
         p.muted,
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New local signer")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New Signer"));
     focus_ring(ui, rect, response.has_focus());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1190,6 +1189,21 @@ pub fn field_row(
     value: RowValue<'_>,
     trailing: Option<&str>,
 ) -> egui::Response {
+    draw_field_row(ui, label, value, trailing, trailing.is_some())
+}
+
+/// A status uses the trailing column without making the row clickable.
+pub fn status_row(ui: &mut Ui, label: &str, value: RowValue<'_>, status: &str) {
+    draw_field_row(ui, label, value, Some(status), false);
+}
+
+fn draw_field_row(
+    ui: &mut Ui,
+    label: &str,
+    value: RowValue<'_>,
+    trailing: Option<&str>,
+    interactive: bool,
+) -> egui::Response {
     let p = palette(ui);
     let width = ui.available_width();
     let label_width = (width * 0.26).clamp(72.0, 108.0);
@@ -1223,8 +1237,6 @@ pub fn field_row(
     let line = first_line.max(caption.size().y).max(18.0);
     let value_offset = (line - first_line) / 2.0;
     let height = (value_offset + value.size().y).max(line) + 2.0 * ROW_PADDING.y;
-    // Only rows with a trailing action are buttons; the rest are plain read-only rows.
-    let interactive = trailing.is_some();
     let sense = if interactive {
         Sense::click()
     } else {
@@ -1259,7 +1271,7 @@ pub fn field_row(
         );
         let tint = if trailing_is_copied {
             p.emerald
-        } else if response.hovered() || response.has_focus() {
+        } else if interactive && (response.hovered() || response.has_focus()) {
             p.accent_text
         } else {
             p.muted

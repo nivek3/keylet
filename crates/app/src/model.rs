@@ -1,3 +1,4 @@
+pub mod record;
 use serde::{Deserialize, Serialize};
 pub use wallet_crypto::Curve;
 use wallet_crypto::{DeriveError, PublicKey, Seed, canonical_derivation_path, encode_hex};
@@ -428,62 +429,25 @@ pub struct SignerKey {
 }
 
 impl SignerKey {
-    // Keychain encoding: one curve tag byte followed by the 32-byte secret.
-    const ED25519_TAG: u8 = 0;
-    const SECP256K1_TAG: u8 = 1;
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let mut data = Zeroizing::new(Vec::with_capacity(33));
-        data.push(match self.curve {
-            Curve::Ed25519 => Self::ED25519_TAG,
-            Curve::Secp256k1 => Self::SECP256K1_TAG,
-        });
-        data.extend_from_slice(&*self.secret);
-        data
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self> {
-        let (&tag, secret) = data.split_first().ok_or(WalletError::Corrupt)?;
-        let curve = match tag {
-            Self::ED25519_TAG => Curve::Ed25519,
-            Self::SECP256K1_TAG => Curve::Secp256k1,
-            _ => return Err(WalletError::Corrupt),
-        };
-        let key = Self {
-            curve,
-            secret: Zeroizing::new(secret.try_into().map_err(|_| WalletError::Corrupt)?),
-        };
-        key.validate()?;
-        Ok(key)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.curve == Curve::Secp256k1
-            && wallet_crypto::secp256k1_public_key(&self.secret).is_none()
-        {
-            return Err(WalletError::Corrupt);
-        }
-        Ok(())
-    }
-
-    /// Computes the public key hex and optional Base58 address (Ed25519 only).
-    pub fn public_key_and_address(&self) -> Result<(String, Option<String>)> {
+    pub fn public_bytes(&self) -> Result<Vec<u8>> {
         match self.curve {
             Curve::Ed25519 => {
-                let public_key: [u8; 32] =
+                let public: [u8; 32] =
                     solana_ed25519::ed_sigs::SigningKey::from_bytes(&self.secret)
                         .verification_key()
                         .into();
-                Ok((
-                    encode_hex(&public_key),
-                    Some(bs58::encode(public_key).into_string()),
-                ))
+                Ok(public.to_vec())
             }
-            Curve::Secp256k1 => {
-                let public_key = wallet_crypto::secp256k1_public_key(&self.secret)
-                    .ok_or(WalletError::Corrupt)?;
-                Ok((encode_hex(&public_key), None))
-            }
+            Curve::Secp256k1 => wallet_crypto::secp256k1_public_key(&self.secret)
+                .map(|bytes| bytes.to_vec())
+                .ok_or(WalletError::Corrupt),
         }
+    }
+
+    pub fn public_key_and_address(&self) -> Result<(String, Option<String>)> {
+        let public = self.public_bytes()?;
+        let address = (self.curve == Curve::Ed25519).then(|| bs58::encode(&public).into_string());
+        Ok((encode_hex(&public), address))
     }
 }
 
@@ -508,6 +472,9 @@ pub struct SignerSummary {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<SignerOrigin>,
+    // No serialized metadata can recreate a verified selection.
+    #[serde(skip)]
+    pub state: record::State,
 }
 
 impl SignerSummary {
@@ -520,14 +487,17 @@ impl SignerSummary {
             public_key: Some(public_key),
             address,
             origin,
+            state: record::State::Cached,
         })
     }
 
-    /// SHA3-256 fingerprint covering the signer's name, curve, public key, address, and origin.
-    pub fn fingerprint(&self) -> Result<[u8; 32]> {
-        use sha3::{Digest, Sha3_256};
-        let bytes = serde_json::to_vec(self).map_err(|_| WalletError::Catalog)?;
-        Ok(Sha3_256::digest(bytes).into())
+    pub fn conflicts_with(&self, verified: &Self) -> bool {
+        self.name != verified.name
+            || self.curve.is_some() && self.curve != verified.curve
+            || self.public_key.is_some() && self.public_key != verified.public_key
+            || self.address.is_some() && self.address != verified.address
+            || matches!(self.state, record::State::Verified(_)) && self.state != verified.state
+            || self.origin.as_ref().is_some_and(|origin| matches!(verified.state, record::State::Verified(id) if id.source != origin.into()))
     }
 
     /// Preserves a remembered origin only when the curve and public key still match.
@@ -547,11 +517,6 @@ impl SignerSummary {
         } else {
             None
         }
-    }
-
-    pub fn matches_fingerprint(&self, fingerprint: &[u8]) -> bool {
-        self.fingerprint()
-            .is_ok_and(|expected| expected.as_slice() == fingerprint)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1148,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn signer_origin_and_fingerprint_bind_to_exact_public_key() {
+    fn signer_origin_and_selection_bind_to_exact_public_key() {
         let key_a = SignerKey {
             curve: Curve::Ed25519,
             secret: Zeroizing::new([17; 32]),
@@ -1176,9 +1141,8 @@ mod tests {
             SignerSummary::carry_origin(Some(&summary_a), Curve::Secp256k1, &pk_a),
             None
         );
-        let fp = summary_a.fingerprint().unwrap();
-        assert!(summary_a.matches_fingerprint(&fp));
+        assert!(!summary_a.conflicts_with(&summary_a));
         let summary_b = SignerSummary::from_key("bot", &key_b, None).unwrap();
-        assert!(!summary_b.matches_fingerprint(&fp));
+        assert!(summary_a.conflicts_with(&summary_b));
     }
 }

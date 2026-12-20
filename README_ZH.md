@@ -68,7 +68,7 @@ npm 包不包含 macOS App。使用 SDK 前，需要分别构建 App 和 SDK。
 
    Node SDK 通过 macOS 自动查找 Bundle ID 为 `com.nivek3.keylet` 的 App，不提供路径覆盖参数。用于 SDK 的 App 必须使用此 ID，并由 profile 授权。已有钱包的 App 应保持原 Bundle ID 和 Keychain 组，避免失去钱包访问权限；使用其他 ID 的旧 App 与 SDK 查找的目标相互独立。
 
-3. 点击 **Add wallet** 或 **+**，创建或导入名为 `trading` 的钱包。新建时点击 **Show** 立即备份并验证助记词，或点击 **Skip** 直接保存，稍后再备份。**Skip & save** 会跳过备份验证并保存钱包。导入时提供独立已知的 Ethereum 地址或 Ed25519 公钥核对账户。在钱包详情打开 **Seed phrase**，经 macOS 认证后即可查看已保存的助记词。
+3. 点击 **Add wallet** 或 **+**，创建或导入名为 `trading` 的钱包。新建时点击 **Show** 立即备份并验证助记词，或点击 **Skip** 直接保存，稍后再备份。**Skip & save** 会跳过备份验证并保存钱包。导入时可选填已知的 Ethereum 地址或 Ed25519 公钥。填写后，只有与派生结果一致才能导入。在钱包详情打开 **Seed phrase**，经 macOS 认证后即可查看已保存的助记词。
 
 4. 构建 SDK 并运行示例：
 
@@ -125,6 +125,7 @@ const keys = await getKeyPair({
 - 使用 `WhenUnlockedThisDeviceOnly`、用户在场认证和私有 Keychain 访问组。本机展示清单仅缓存名称与公开地址。
 - Node 调用在当前进程内复用 macOS 认证上下文，不缓存密钥或失败结果。在 **… → Settings → Reuse Node auth** 中输入整数分钟并保存。App 将时长写入私有 Keychain 组，从认证成功起计时，连续调用不会续期。默认值为 `0`，每次调用都要认证。单次调用的 `authTTL` 限制见 [API 文档](node/README_ZH.md)。
 - App 内显示助记词和删除钱包始终单独认证。助记词默认遮罩，显示 60 秒、失焦、离开页面或点击 Hide 后清除。
+- 在 **Import wallet** 中，点击任意编号格后按 **⌘V** 可粘贴整段助记词，表格会自动按词数调整。也可以粘贴单个词替换当前格，手动输入时按空格跳到下一格。两个口令框同样支持 **⌘V**。点击 **Show** 核对助记词，点击 **Hide** 重新遮罩。60 秒后或窗口失焦时，助记词会自动隐藏。粘贴后剪贴板内容不变。
 - 显式复制的内容在应用运行期间 60 秒后、阻塞认证前或正常退出时清理，前提是剪贴板仍为本应用最后一次写入。无法撤回其他软件保留的副本。
 - SDK 需要已登录的 macOS 会话完成交互认证，不面向浏览器、Linux/Windows 服务或无人值守任务。
 - 保留独立离线备份。BIP-39 附加口令会改变钱包，它不是 Mac 登录密码。不要在 issue 或日志中发送秘密。

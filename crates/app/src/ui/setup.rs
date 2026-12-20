@@ -1,6 +1,6 @@
 use super::phrase::{
-    MIN_RECOVERY_CARD_HEIGHT, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE, SEED_COPY_ERROR,
-    backup_fields, phrase_card, secret_field,
+    MIN_RECOVERY_CARD_HEIGHT, PASSPHRASE_IDS, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE,
+    SEED_COPY_ERROR, backup_fields, phrase_card, secret_field,
 };
 use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
@@ -8,12 +8,14 @@ use crate::{
     macos,
     model::{
         Curve, ETH_DERIVATION_PATH, PendingWallet, Result, StoredWallet, WalletError, WalletSetup,
-        WalletSummary, account_path, check_passphrase, derive, normalize,
+        WalletSummary, account_path, check_passphrase, derive,
     },
     theme::{self, Action},
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use zeroize::Zeroize;
+
+const IDENTIFIER_INPUT_LIMIT: usize = 128;
 
 pub(super) fn path_label(curve: Curve) -> &'static str {
     match curve {
@@ -90,9 +92,24 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
 }
 
 impl WalletApp {
-    fn prepare(&mut self) -> Result<()> {
+    fn expected_identifier(&self) -> Option<&str> {
+        // At the field limit a suffix may have been truncated. Never trim
+        // such a value into a valid address or an empty optional field.
+        let expected = if self.expected.len() >= IDENTIFIER_INPUT_LIMIT {
+            self.expected.as_str()
+        } else {
+            self.expected.trim()
+        };
+        (self.setup == WalletSetup::Import && !expected.is_empty()).then_some(expected)
+    }
+
+    pub(super) fn prepare_wallet(&mut self) -> Result<StoredWallet> {
         let request = self.request();
         request.validate()?;
+        if self.setup == WalletSetup::Import && self.import_input.failed_passphrases.contains(&true)
+        {
+            return Err(WalletError::Input);
+        }
         check_passphrase(
             &self.passphrase,
             &self.repeated_passphrase,
@@ -101,27 +118,23 @@ impl WalletApp {
         let words = if self.setup == WalletSetup::Create {
             macos::generate_mnemonic()?
         } else {
-            normalize(&self.mnemonic)
+            self.mnemonic.phrase()?
         };
         let wallet = StoredWallet {
             version: 1,
             mnemonic: words.to_string(),
             passphrase: self.passphrase.to_string(),
         };
-        let pair = derive(
-            &wallet,
-            &request,
-            if self.setup == WalletSetup::Create {
-                None
-            } else {
-                Some(&self.expected)
-            },
-        )?;
+        let pair = derive(&wallet, &request, self.expected_identifier())?;
         self.public_key = pair.public_key;
         self.identifier = pair.identifier;
+        Ok(wallet)
+    }
+
+    fn submit_secrets(&mut self) -> Result<()> {
+        let wallet = self.prepare_wallet()?;
         self.pending = Some(PendingWallet::new(wallet, self.setup));
         if self.setup == WalletSetup::Create {
-            self.mnemonic.zeroize();
             self.passphrase.zeroize();
             self.repeated_passphrase.zeroize();
             self.message.clear();
@@ -248,27 +261,30 @@ impl WalletApp {
             theme::public_field(
                 ui,
                 if self.curve == Curve::Secp256k1 {
-                    "Ethereum address"
+                    "Ethereum address (optional)"
                 } else {
-                    "Ed25519 public key (hex)"
+                    "Ed25519 public key (hex, optional)"
                 },
                 &mut self.expected,
-                66,
+                IDENTIFIER_INPUT_LIMIT,
             );
         }
         ui.add_space(12.0);
         if theme::button_bar(ui, None, None, Action::primary("Continue")).default {
-            let result = if self.setup == WalletSetup::Create {
-                self.request().validate()
-            } else {
-                self.request().validate_identifier(&self.expected)
-            };
-            match result {
-                Ok(()) => {
-                    self.message.clear();
-                    self.stage = Stage::Secrets;
+            let request = self.request();
+            if let Err(error) = request.validate() {
+                self.message = error.user_message().into();
+            } else if let Some(expected) = self.expected_identifier()
+                && request.validate_identifier(expected).is_err()
+            {
+                self.message = match self.curve {
+                    Curve::Secp256k1 => "Enter a 0x-prefixed Ethereum address or leave it blank.",
+                    Curve::Ed25519 => "Enter a 0x-prefixed Ed25519 public key or leave it blank.",
                 }
-                Err(error) => self.message = error.user_message().into(),
+                .into();
+            } else {
+                self.message.clear();
+                self.stage = Stage::Secrets;
             }
         }
     }
@@ -285,22 +301,43 @@ impl WalletApp {
             theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         }
         if focused {
-            if self.setup == WalletSetup::Import {
-                secret_field(ui, "English seed phrase", "mnemonic", &mut self.mnemonic);
+            let importing = self.setup == WalletSetup::Import;
+            if importing {
+                self.apply_import_commands(ctx);
+                self.mnemonic.show(ui);
             }
-            secret_field(
-                ui,
-                "Passphrase (optional)",
-                "passphrase",
-                &mut self.passphrase,
-            );
-            secret_field(
-                ui,
-                "Confirm passphrase",
-                "repeat-passphrase",
-                &mut self.repeated_passphrase,
-            );
-            ui.checkbox(&mut self.no_passphrase, "No passphrase");
+            for (index, (label, value)) in [
+                ("Passphrase (optional)", &mut self.passphrase),
+                ("Confirm passphrase", &mut self.repeated_passphrase),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // TextEdit can report a change for Backspace at the start of the field.
+                let failed = &mut self.import_input.failed_passphrases[index];
+                let before =
+                    (*failed && ctx.input(|i| !i.events.is_empty())).then(|| value.clone());
+                secret_field(ui, label, PASSPHRASE_IDS[index], value);
+                if before.is_some_and(|old| old != *value) {
+                    *failed = false;
+                }
+                if importing && *failed {
+                    theme::footnote_tinted(
+                        ui,
+                        "Paste failed. Paste again or edit this field to continue.",
+                        theme::palette(ui).danger_ink,
+                    );
+                }
+            }
+            if ui
+                .checkbox(&mut self.no_passphrase, "No passphrase")
+                .changed()
+                && self.no_passphrase
+                && self.passphrase.is_empty()
+                && self.repeated_passphrase.is_empty()
+            {
+                self.import_input.failed_passphrases = [false; 2];
+            }
             let p = theme::palette(ui);
             if !self.no_passphrase && !self.passphrase.is_empty() {
                 theme::footnote_tinted(
@@ -312,6 +349,7 @@ impl WalletApp {
                 theme::hint(ui, "A BIP-39 passphrase changes the wallet. Spaces count.");
             }
         } else {
+            self.mnemonic.visible_until = None;
             ui.label("Focus this window to enter wallet secrets.");
         }
         ui.add_space(20.0);
@@ -319,7 +357,13 @@ impl WalletApp {
             WalletSetup::Create => "Continue",
             WalletSetup::Import => "Import",
         };
-        let clicks = theme::button_bar(ui, None, Some("Cancel"), Action::primary(primary));
+        let can_submit = !self.import_paste_blocked();
+        let clicks = theme::button_bar(
+            ui,
+            None,
+            Some("Cancel"),
+            Action::primary(primary).enabled(can_submit),
+        );
         if clicks.secondary {
             if self.session == Session::Import {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
@@ -328,7 +372,7 @@ impl WalletApp {
             self.show_wallets();
         } else if clicks.default
             && focused
-            && let Err(error) = self.prepare()
+            && let Err(error) = self.submit_secrets()
         {
             self.message = error.user_message().into();
         }

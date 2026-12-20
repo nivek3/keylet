@@ -14,7 +14,7 @@ use core_foundation::{
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSColor, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSPasteboard, NSTextInputContext,
+    NSEventModifierFlags, NSEventType, NSPasteboard, NSTextInputContext,
 };
 use objc2_foundation::{NSBundle, NSString};
 use objc2_local_authentication::LAContext;
@@ -36,7 +36,7 @@ use security_framework_sys::{
 };
 pub(crate) use signers::{CheckedSigner, confirm, require_graphics};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr::{self, NonNull},
     rc::Rc,
     time::{Duration, Instant},
@@ -863,6 +863,20 @@ struct ClipboardCopy {
 pub struct Clipboard {
     board: Retained<NSPasteboard>,
     expiry: Option<ClipboardCopy>,
+    #[cfg(test)]
+    isolated: bool,
+}
+
+#[cfg(test)]
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        if self.isolated {
+            // SAFETY: Only our named disposable test boards are released.
+            unsafe {
+                let _: () = objc2::msg_send![&*self.board, releaseGlobally];
+            }
+        }
+    }
 }
 
 impl Clipboard {
@@ -870,7 +884,17 @@ impl Clipboard {
 
     #[cfg(test)]
     pub fn isolated() -> Self {
-        Self::with_board(NSPasteboard::pasteboardWithUniqueName())
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "local.keylet.tests.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut clipboard =
+            Self::with_board(NSPasteboard::pasteboardWithName(&NSString::from_str(&name)));
+        clipboard.isolated = true;
+        clipboard
     }
 
     pub fn new() -> Self {
@@ -881,6 +905,8 @@ impl Clipboard {
         Self {
             board,
             expiry: None,
+            #[cfg(test)]
+            isolated: false,
         }
     }
 
@@ -904,6 +930,18 @@ impl Clipboard {
             change_count: self.board.changeCount(),
         });
         Ok(())
+    }
+
+    pub fn paste_text_at(&self, revision: isize) -> Result<Zeroizing<String>> {
+        if self.board.changeCount() != revision {
+            return Err(WalletError::Input);
+        }
+        let text = self.paste_text()?;
+        // Fetching a promised pasteboard type may itself run another provider.
+        if self.board.changeCount() != revision {
+            return Err(WalletError::Input);
+        }
+        Ok(text)
     }
 
     pub fn paste_text(&self) -> Result<Zeroizing<String>> {
@@ -953,46 +991,85 @@ impl Clipboard {
     }
 }
 
+#[derive(Default)]
+struct PasteBatch {
+    presses: usize,
+    positions: Vec<(usize, isize)>,
+}
+
 // Intercept before winit can read the system clipboard; egui's input hook is too late.
 pub struct ClipboardGate {
+    board: Retained<NSPasteboard>,
     monitor: Option<Retained<AnyObject>>,
     blocked: Rc<Cell<bool>>,
+    pastes: Rc<RefCell<PasteBatch>>,
 }
 
 impl ClipboardGate {
-    #[cfg(test)]
-    pub fn noop() -> Self {
+    fn unmonitored(board: Retained<NSPasteboard>) -> Self {
         Self {
+            board,
             monitor: None,
             blocked: Rc::new(Cell::new(true)),
+            pastes: Rc::default(),
         }
     }
 
-    pub fn new() -> Result<Self> {
-        let blocked = Rc::new(Cell::new(true));
-        let gate = Rc::clone(&blocked);
-        let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+    #[cfg(test)]
+    pub fn noop(clipboard: &Clipboard) -> Self {
+        Self::unmonitored(clipboard.board.clone())
+    }
+
+    fn key_handler(&self) -> block2::RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> {
+        let blocked = Rc::clone(&self.blocked);
+        let pastes = Rc::clone(&self.pastes);
+        let board = self.board.clone();
+        block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid event that lives for the duration of the handler.
             let e = unsafe { event.as_ref() };
-            if gate.get() && e.modifierFlags().contains(NSEventModifierFlags::Command) {
+            if !blocked.get() {
+                return event.as_ptr();
+            }
+            if e.r#type() == NSEventType::KeyDown
+                && e.modifierFlags().contains(NSEventModifierFlags::Command)
+            {
                 let key = e
                     .charactersIgnoringModifiers()
                     .map_or_else(String::new, |s| s.to_string().to_ascii_lowercase());
                 if matches!(key.as_str(), "c" | "x" | "v") {
+                    // Forward only the intent. The focused import field reads the pasteboard.
+                    if key == "v"
+                        && !e.isARepeat()
+                        && !e.modifierFlags().intersects(
+                            NSEventModifierFlags::Control | NSEventModifierFlags::Option,
+                        )
+                    {
+                        let revision = board.changeCount();
+                        let mut batch = pastes.borrow_mut();
+                        let position = batch.presses;
+                        batch.positions.push((position, revision));
+                    }
                     return ptr::null_mut();
                 }
             }
+            pastes.borrow_mut().presses += 1;
             event.as_ptr()
-        });
+        })
+    }
+
+    pub fn new() -> Result<Self> {
+        let mut gate = Self::unmonitored(NSPasteboard::generalPasteboard());
+        let block = gate.key_handler();
         // SAFETY: AppKit retains the block; the handler only reads the event and returns it or null.
         let monitor = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::KeyDown | NSEventMask::LeftMouseDown,
+                &block,
+            )
         }
         .ok_or(WalletError::Configuration)?;
-        Ok(Self {
-            monitor: Some(monitor),
-            blocked,
-        })
+        gate.monitor = Some(monitor);
+        Ok(gate)
     }
 
     pub fn ready(&self) -> bool {
@@ -1000,7 +1077,56 @@ impl ClipboardGate {
     }
 
     pub fn set_blocked(&self, blocked: bool) {
+        // Drop unhandled shortcuts at the frame boundary, even between blocked pages.
+        self.clear_pastes();
         self.blocked.set(blocked);
+    }
+
+    pub fn clear_pastes(&self) {
+        self.pastes.take();
+    }
+
+    // Count from the end of the batch. This keeps each ⌘V in sequence
+    // without retaining keys or clipboard text. Bind each intent to its own revision.
+    pub fn take_pastes(
+        &self,
+        observed_presses: usize,
+    ) -> impl Iterator<Item = (usize, Option<isize>)> + use<> {
+        let batch = self.pastes.take();
+        batch
+            .positions
+            .into_iter()
+            .rev()
+            .map(move |(position, revision)| {
+                // An IME or another handler can consume a key before winit
+                // receives it. Never guess which side of a Tab the paste was on.
+                if batch.presses > observed_presses {
+                    (0, None)
+                } else {
+                    (batch.presses - position, Some(revision))
+                }
+            })
+    }
+
+    #[cfg(test)]
+    pub fn simulate_command_key(&self, key: &str, code: u16) -> bool {
+        self.simulate_key(key, code, true)
+    }
+
+    #[cfg(test)]
+    pub fn simulate_key(&self, key: &str, code: u16, command: bool) -> bool {
+        use objc2_foundation::NSPoint;
+        let flags = if command {
+            NSEventModifierFlags::Command
+        } else {
+            NSEventModifierFlags::empty()
+        };
+        let chars = NSString::from_str(key);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::new(0.0, 0.0), flags,
+            0.0, 0, None, &chars, &chars, false, code
+        ).unwrap();
+        self.key_handler().call((NonNull::from(&*event),)).is_null()
     }
 }
 
@@ -1078,7 +1204,8 @@ mod tests {
 
     #[test]
     fn clipboard_gate_tracks_current_page_in_every_build() {
-        let gate = ClipboardGate::noop();
+        let clipboard = Clipboard::isolated();
+        let gate = ClipboardGate::noop(&clipboard);
         for blocked in [false, true, false] {
             gate.set_blocked(blocked);
             assert_eq!(gate.blocked.get(), blocked);

@@ -1,5 +1,6 @@
 mod accounts;
 mod delete;
+mod import_input;
 mod phrase;
 mod settings;
 mod setup;
@@ -16,7 +17,7 @@ use crate::{
     },
 };
 use eframe::egui::{self, Event, ViewportCommand};
-use phrase::{BackupConfirmation, PhraseReveal};
+use phrase::{BackupConfirmation, ImportPhrase, PhraseReveal};
 #[cfg(test)]
 use phrase::{MIN_RECOVERY_CARD_HEIGHT, phrase_card};
 use setup::{curve_selector, discard_wallet_dialog};
@@ -118,7 +119,8 @@ struct WalletApp {
     path: String,
     curve: Curve,
     expected: String,
-    mnemonic: Zeroizing<String>,
+    mnemonic: ImportPhrase,
+    import_input: import_input::ImportInput,
     passphrase: Zeroizing<String>,
     repeated_passphrase: Zeroizing<String>,
     backup_confirmation: BackupConfirmation,
@@ -224,7 +226,8 @@ impl WalletApp {
         self.account_view = accounts::AccountView::default();
         self.revealed.clear();
         self.clipboard.clear();
-        self.mnemonic.zeroize();
+        self.mnemonic = ImportPhrase::default();
+        self.import_input = import_input::ImportInput::default();
         self.passphrase.zeroize();
         self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
@@ -543,8 +546,27 @@ impl eframe::App for WalletApp {
             .to_normalized_gamma_f32()
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         filter_input(raw, self.blocks_clipboard());
+        // AppKit can deliver loss and regain before a single redraw. Give the
+        // sensitive page one unfocused frame before accepting input again.
+        if self.blocks_clipboard()
+            && raw.focused
+            && raw.events.contains(&Event::WindowFocused(false))
+        {
+            raw.focused = false;
+            ctx.request_repaint();
+        }
+        if self.stage == Stage::Secrets
+            && self.setup == WalletSetup::Import
+            && raw.focused
+            && self.pending_navigation.is_none()
+        {
+            self.order_import_events(ctx, raw);
+        } else {
+            self.import_input.clear_events();
+            self.clipboard_gate.clear_pastes();
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -672,7 +694,8 @@ pub fn run(
         path: ETH_DERIVATION_PATH.into(),
         curve: Curve::Secp256k1,
         expected: String::new(),
-        mnemonic: Zeroizing::new(String::new()),
+        mnemonic: ImportPhrase::default(),
+        import_input: import_input::ImportInput::default(),
         passphrase: Zeroizing::new(String::new()),
         repeated_passphrase: Zeroizing::new(String::new()),
         backup_confirmation: BackupConfirmation::default(),
@@ -772,6 +795,7 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
+    mod import_events;
     use super::phrase::{backup_fields, phrase_actions, recovery_words};
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
@@ -1715,8 +1739,12 @@ mod tests {
         app.start_new_signer();
         app.signer_view.name = "bot".into();
         let screen = || test_ui::screen(414.0, 640.0);
-        let draw = |app: &mut WalletApp, input, focused| {
-            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui, focused))
+        let draw = |app: &mut WalletApp, mut input: egui::RawInput, focused| {
+            input.focused = focused;
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            test_ui::padded_panel(&ctx, input, 16, |ui| {
+                app.show_new_signer(ui, ctx.input(|i| i.focused));
+            })
         };
         let click = |app: &mut WalletApp, target| {
             let output = draw(app, screen(), true);
@@ -1749,6 +1777,11 @@ mod tests {
             draw(&mut app, screen(), false);
             test_ui::text_rect(&draw(&mut app, screen(), true), empty);
             click(&mut app, "Paste");
+            let mut bounce = screen();
+            bounce.events = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+            draw(&mut app, bounce, true);
+            test_ui::text_rect(&draw(&mut app, screen(), true), empty);
+            click(&mut app, "Paste");
             app.signer_view.exportable = true;
             click(&mut app, next);
             assert!(!app.signer_view.exportable);
@@ -1772,6 +1805,8 @@ mod tests {
     }
 
     fn test_app() -> WalletApp {
+        let clipboard = Clipboard::isolated();
+        let clipboard_gate = ClipboardGate::noop(&clipboard);
         WalletApp {
             vault: Vault {
                 group: "test.keylet.ui".into(),
@@ -1785,7 +1820,8 @@ mod tests {
             path: ETH_DERIVATION_PATH.into(),
             curve: Curve::Secp256k1,
             expected: String::new(),
-            mnemonic: Zeroizing::new(String::new()),
+            mnemonic: ImportPhrase::default(),
+            import_input: import_input::ImportInput::default(),
             passphrase: Zeroizing::new(String::new()),
             repeated_passphrase: Zeroizing::new(String::new()),
             backup_confirmation: BackupConfirmation::default(),
@@ -1799,9 +1835,9 @@ mod tests {
             signer_authentication_minutes: String::new(),
             cached_node_ttl: None,
             cached_signer_ttl: None,
-            clipboard: Clipboard::isolated(),
+            clipboard,
             export: None,
-            clipboard_gate: ClipboardGate::noop(),
+            clipboard_gate,
             secure_input: SecureInput::new(),
             session: Session::Browse,
             wallets: Vec::new(),
@@ -1818,6 +1854,631 @@ mod tests {
             pending_navigation: None,
             deletion: None,
             cli_result: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn import_frame(
+        app: &mut WalletApp,
+        ctx: &egui::Context,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        test_ui::padded_panel(ctx, input, 16, |ui| {
+            app.show_secrets(ui, ctx, ctx.input(|i| i.focused));
+        })
+    }
+
+    #[test]
+    fn failed_phrase_replacement_blocks_import_even_after_pasting_passphrases() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        app.name = "demo".into();
+        let words = "test test test test test test test test test test test junk";
+        let screen = || test_ui::screen(460.0, 660.0);
+        import_frame(&mut app, &ctx, screen());
+        let paste = |app: &mut WalletApp, id, text: &str| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            app.clipboard.copy(text).unwrap();
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            import_frame(app, &ctx, screen())
+        };
+        paste(&mut app, ImportPhrase::id(0), words);
+        app.no_passphrase = true;
+        app.prepare_wallet().unwrap();
+        paste(&mut app, ImportPhrase::id(0), &"abandon ".repeat(11));
+        assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
+        app.no_passphrase = false;
+        paste(&mut app, Id::new("passphrase"), "fixture");
+        let out = paste(&mut app, Id::new("repeat-passphrase"), "fixture");
+        assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
+        assert!(out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Paste failed"))
+        ));
+        paste(&mut app, ImportPhrase::id(0), "test");
+        assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
+        let mut edit = screen();
+        test_ui::press(&mut edit, egui::Key::Backspace);
+        import_frame(&mut app, &ctx, edit);
+        assert!(!app.mnemonic.paste_failed);
+        paste(&mut app, ImportPhrase::id(0), "wrong length");
+        assert!(app.mnemonic.paste_failed);
+        paste(&mut app, ImportPhrase::id(0), words);
+        app.prepare_wallet().unwrap();
+    }
+
+    #[test]
+    fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        app.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
+        let screen = || test_ui::screen(460.0, 670.0);
+        let out = import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
+        let mut click = screen();
+        test_ui::click(
+            &mut click,
+            test_ui::text_rect(&out, "Passphrase (optional)").left_bottom()
+                + egui::vec2(50.0, 20.0),
+        );
+        app.clipboard.copy("coffee").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        let out = import_frame(&mut app, &ctx, click);
+        assert_eq!(app.passphrase.as_str(), "coffee");
+        assert!(app.mnemonic.words[0].is_empty());
+        assert!(!out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("coffee"))
+        ));
+        let mut click = screen();
+        test_ui::click(
+            &mut click,
+            test_ui::text_rect(&out, "01").center() + egui::vec2(35.0, 0.0),
+        );
+        app.clipboard.copy("test").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        import_frame(&mut app, &ctx, click);
+        let mut space = screen();
+        space.events.push(Event::Text(" ".into()));
+        import_frame(&mut app, &ctx, space);
+        assert_eq!(app.mnemonic.words[0].as_str(), "test");
+        assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
+        assert_eq!(app.passphrase.as_str(), "coffee");
+    }
+
+    fn select_all_input() -> egui::RawInput {
+        let mut input = test_ui::screen(460.0, 670.0);
+        input.events.push(Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        input
+    }
+
+    #[test]
+    fn import_failed_passwords_require_independent_correction_even_after_seed_paste() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        app.name = "demo".into();
+        let screen = || test_ui::screen(460.0, 670.0);
+        let words = "test test test test test test test test test test test junk";
+        app.mnemonic.paste(0, words).unwrap();
+        *app.passphrase = "old".into();
+        *app.repeated_passphrase = "old".into();
+        import_frame(&mut app, &ctx, screen());
+        let paste = |app: &mut WalletApp, id, text: &str, input| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            app.clipboard.copy(text).unwrap();
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            import_frame(app, &ctx, input)
+        };
+        for id in phrase::PASSPHRASE_IDS {
+            paste(&mut app, Id::new(id), "bad\n", select_all_input());
+        }
+        let out = paste(&mut app, ImportPhrase::id(0), words, screen());
+        assert_eq!(out.shapes.iter().filter(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Paste failed"))
+        ).count(), 2);
+        assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
+        paste(&mut app, Id::new("passphrase"), "old", select_all_input());
+        assert_eq!(app.import_input.failed_passphrases, [false, true]);
+        assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
+        for id in phrase::PASSPHRASE_IDS {
+            paste(&mut app, Id::new(id), "新 pass", select_all_input());
+        }
+        assert_eq!(app.prepare_wallet().unwrap().passphrase, "新 pass");
+    }
+
+    #[test]
+    fn import_noop_backspace_keeps_failed_passphrase_blocked() {
+        for (index, field) in phrase::PASSPHRASE_IDS.into_iter().enumerate() {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.stage = Stage::Secrets;
+            app.name = "demo".into();
+            app.mnemonic
+                .paste(
+                    0,
+                    "test test test test test test test test test test test junk",
+                )
+                .unwrap();
+            *app.passphrase = "old".into();
+            *app.repeated_passphrase = "old".into();
+            let screen = || test_ui::screen(460.0, 670.0);
+            import_frame(&mut app, &ctx, screen());
+            ctx.memory_mut(|m| m.request_focus(Id::new(field)));
+            app.clipboard.copy("invalid\n").unwrap();
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            import_frame(&mut app, &ctx, screen());
+            assert!(app.import_input.failed_passphrases[index]);
+            let mut home = screen();
+            test_ui::press(&mut home, egui::Key::Home);
+            import_frame(&mut app, &ctx, home);
+            let mut backspace = screen();
+            test_ui::press(&mut backspace, egui::Key::Backspace);
+            let output = import_frame(&mut app, &ctx, backspace);
+            assert_eq!(app.passphrase.as_str(), "old");
+            assert_eq!(app.repeated_passphrase.as_str(), "old");
+            assert!(app.import_paste_blocked());
+            assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Paste failed"))
+            ));
+            let mut edit = screen();
+            edit.events.push(Event::Text("x".into()));
+            import_frame(&mut app, &ctx, edit);
+            assert!(!app.import_paste_blocked());
+        }
+    }
+
+    #[test]
+    fn import_paste_at_frame_start_follows_previous_shift_tab() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(460.0, 670.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new("repeat-passphrase")));
+        import_frame(&mut app, &ctx, screen());
+        let mut previous = screen();
+        previous.events.push(Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        import_frame(&mut app, &ctx, previous);
+        app.clipboard.copy("first").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        import_frame(&mut app, &ctx, screen());
+        assert_eq!(
+            ctx.memory(egui::Memory::focused),
+            Some(Id::new("passphrase"))
+        );
+        assert_eq!(app.passphrase.as_str(), "first");
+        assert!(app.repeated_passphrase.is_empty());
+    }
+
+    #[test]
+    fn import_tab_before_paste_in_both_directions() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        import_frame(&mut app, &ctx, test_ui::screen(460.0, 670.0));
+        ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
+        for (modifiers, value) in [
+            (egui::Modifiers::NONE, "second"),
+            (egui::Modifiers::SHIFT, "first"),
+        ] {
+            let mut input = test_ui::screen(460.0, 670.0);
+            input.events.push(Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            app.clipboard.copy(value).unwrap();
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            import_frame(&mut app, &ctx, input);
+        }
+        assert_eq!(app.passphrase.as_str(), "first");
+        assert_eq!(app.repeated_passphrase.as_str(), "second");
+    }
+
+    #[test]
+    fn import_select_all_paste_then_tab_preserves_order() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        *app.passphrase = "old".into();
+        let screen = || test_ui::screen(460.0, 670.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
+        let mut input = select_all_input();
+        app.clipboard.copy("replacement").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        assert!(!app.clipboard_gate.simulate_key("\t", 48, false));
+        test_ui::press(&mut input, egui::Key::Tab);
+        import_frame(&mut app, &ctx, input);
+        import_frame(&mut app, &ctx, screen());
+        assert_eq!(app.passphrase.as_str(), "replacement");
+        assert!(app.repeated_passphrase.is_empty());
+        assert_eq!(
+            ctx.memory(egui::Memory::focused),
+            Some(Id::new("repeat-passphrase"))
+        );
+    }
+
+    #[test]
+    fn import_paste_tab_paste_fills_both_fields_in_order() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(460.0, 600.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
+        app.clipboard.copy("fixture").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        assert!(!app.clipboard_gate.simulate_key("\t", 48, false));
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        let mut input = screen();
+        test_ui::press(&mut input, egui::Key::Tab);
+        import_frame(&mut app, &ctx, input);
+        import_frame(&mut app, &ctx, screen());
+        assert_eq!(app.passphrase.as_str(), "fixture");
+        assert_eq!(app.repeated_passphrase.as_str(), "fixture");
+    }
+
+    #[test]
+    fn import_paste_precedes_tab_in_the_same_frame() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(460.0, 600.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
+        import_frame(&mut app, &ctx, screen());
+        app.clipboard.copy("fixture").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        assert!(!app.clipboard_gate.simulate_key("\t", 48, false));
+        let mut tab = screen();
+        test_ui::press(&mut tab, egui::Key::Tab);
+        import_frame(&mut app, &ctx, tab);
+        assert_eq!(app.passphrase.as_str(), "fixture");
+        assert!(app.repeated_passphrase.is_empty());
+        assert_eq!(
+            ctx.memory(egui::Memory::focused),
+            Some(Id::new("repeat-passphrase"))
+        );
+    }
+
+    #[test]
+    fn import_command_v_only_pastes_into_the_focused_secret() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let draw = |app: &mut WalletApp, focused| {
+            let mut raw = test_ui::screen(440.0, 480.0);
+            raw.focused = focused;
+            import_frame(app, &ctx, raw);
+        };
+        draw(&mut app, true);
+        let paste = |app: &mut WalletApp, id, focused| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            draw(app, focused);
+            assert!(app.clipboard_gate.take_pastes(0).next().is_none());
+        };
+        app.clipboard.copy("fixture").unwrap();
+        paste(&mut app, Id::new("wallet-search"), true);
+        paste(&mut app, ImportPhrase::id(0), false);
+        assert!(app.mnemonic.words[0].is_empty());
+        paste(&mut app, ImportPhrase::id(0), true);
+        assert_eq!(app.mnemonic.words[0].as_str(), "fixture");
+        let passphrase = "  测试 passphrase  ";
+        app.clipboard.copy(passphrase).unwrap();
+        paste(&mut app, Id::new("passphrase"), true);
+        assert_eq!(app.passphrase.as_str(), passphrase);
+        assert!(app.repeated_passphrase.is_empty());
+        paste(&mut app, Id::new("repeat-passphrase"), true);
+        assert_eq!(app.repeated_passphrase.as_str(), passphrase);
+        let id = Id::new("repeat-passphrase");
+        let mut state = TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(2),
+                egui::text::CCursor::new(4),
+            )));
+        state.store(&ctx, id);
+        app.clipboard.copy("new").unwrap();
+        paste(&mut app, Id::new("repeat-passphrase"), true);
+        assert_eq!(app.repeated_passphrase.as_str(), "  new passphrase  ");
+        for (key, code) in [("c", 8), ("x", 7)] {
+            assert!(app.clipboard_gate.simulate_command_key(key, code));
+            assert!(app.clipboard_gate.take_pastes(0).next().is_none());
+        }
+        app.clipboard.copy("invalid\npassphrase").unwrap();
+        paste(&mut app, Id::new("passphrase"), true);
+        assert_eq!(app.passphrase.as_str(), passphrase);
+        assert_eq!(app.import_input.failed_passphrases, [true, false]);
+        app.clipboard.copy(&"a".repeat(4096)).unwrap();
+        paste(&mut app, ImportPhrase::id(0), true);
+        assert_eq!(app.mnemonic.words[0].as_str(), "fixture");
+        app.setup = WalletSetup::Create;
+        app.clipboard.copy("blocked").unwrap();
+        paste(&mut app, Id::new("passphrase"), true);
+        assert_eq!(app.passphrase.as_str(), passphrase);
+    }
+
+    #[test]
+    fn import_command_v_fills_masked_phrase_without_changing_clipboard() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let words = "test test test test test test\ntest test test test test junk";
+        app.clipboard.copy(words).unwrap();
+        let screen = || test_ui::screen(440.0, 480.0);
+        let draw = |app: &mut WalletApp, input| import_frame(app, &ctx, input);
+        let output = draw(&mut app, screen());
+        let mut click = screen();
+        test_ui::click(&mut click, test_ui::text_rect(&output, "05").center());
+        draw(&mut app, click);
+        assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(4)));
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        draw(&mut app, screen());
+        let output = draw(&mut app, screen());
+        assert_eq!(
+            app.mnemonic.phrase().unwrap().as_str(),
+            words.replace('\n', " ")
+        );
+        assert_eq!(app.clipboard.paste_text().unwrap().as_str(), words);
+        assert!(app.passphrase.is_empty() && app.repeated_passphrase.is_empty());
+        for shape in output.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                assert!(!text.galley.text().contains("test"));
+                assert!(!text.galley.text().contains("junk"));
+                assert_ne!(text.galley.text(), "Paste");
+            }
+        }
+    }
+
+    #[test]
+    fn import_can_show_words_without_revealing_passphrases_or_losing_the_draft() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let words = "test test test test test test test test test test test junk";
+        app.clipboard.copy(words).unwrap();
+        *app.passphrase = "secret fixture".into();
+        *app.repeated_passphrase = "secret fixture".into();
+        let screen = || test_ui::screen(352.0, 720.0);
+        let draw = |app: &mut WalletApp, mut input: egui::RawInput, focused| {
+            input.focused = focused;
+            import_frame(app, &ctx, input)
+        };
+        let toggle = |app: &mut WalletApp, label| {
+            let output = draw(app, screen(), true);
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&output, label).center());
+            draw(app, click, true)
+        };
+        let check = |output: &egui::FullOutput, shown| {
+            let mut visible = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let value = text.galley.text();
+                    assert!(!value.contains("secret fixture"));
+                    if matches!(value, "test" | "junk") {
+                        visible.push(value);
+                    }
+                }
+            }
+            assert_eq!(visible.join(" "), if shown { words } else { "" });
+            assert!(
+                !output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+            );
+        };
+        draw(&mut app, screen(), true);
+        ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        check(&draw(&mut app, screen(), true), false);
+        check(&toggle(&mut app, "Show"), true);
+        check(&toggle(&mut app, "Hide"), false);
+        check(&toggle(&mut app, "Show"), true);
+        check(&draw(&mut app, screen(), false), false);
+        check(&draw(&mut app, screen(), true), false);
+        check(&toggle(&mut app, "Show"), true);
+        let mut bounce = screen();
+        bounce.events = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+        check(&import_frame(&mut app, &ctx, bounce), false);
+        check(&draw(&mut app, screen(), true), false);
+        check(&toggle(&mut app, "Show"), true);
+        app.mnemonic.visible_until = Some(Instant::now());
+        check(&draw(&mut app, screen(), true), false);
+        assert_eq!(app.mnemonic.phrase().unwrap().as_str(), words);
+        assert_eq!(app.clipboard.paste_text().unwrap().as_str(), words);
+        check(&toggle(&mut app, "Show"), true);
+        app.navigate_back();
+        assert!(app.mnemonic.visible_until.is_none());
+    }
+
+    #[test]
+    fn import_grid_advances_on_space_and_replaces_only_one_word() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(440.0, 540.0);
+        let draw = |app: &mut WalletApp, input| import_frame(app, &ctx, input);
+        let output = draw(&mut app, screen());
+        let mut click = screen();
+        test_ui::click(
+            &mut click,
+            test_ui::text_rect(&output, "01").center() + egui::vec2(42.0, 0.0),
+        );
+        draw(&mut app, click);
+        let mut type_word = screen();
+        type_word.events.push(Event::Text("test ".into()));
+        draw(&mut app, type_word);
+        assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
+        app.clipboard.copy("junk").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        draw(&mut app, screen());
+        assert_eq!(app.mnemonic.words[0].as_str(), "test");
+        assert_eq!(app.mnemonic.words[1].as_str(), "junk");
+        assert_eq!(app.mnemonic.phrase().err(), Some(WalletError::Mnemonic));
+    }
+
+    #[test]
+    fn import_grid_splits_fast_typing_across_cells() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(460.0, 600.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
+        let mut input = screen();
+        input.events = ["test", " ", "j"].map(|s| Event::Text(s.into())).into();
+        import_frame(&mut app, &ctx, input);
+        assert_eq!(app.mnemonic.words[0].as_str(), "test");
+        assert_eq!(app.mnemonic.words[1].as_str(), "j");
+        assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
+        let mut more = screen();
+        more.events.push(Event::Text("unk test ".into()));
+        import_frame(&mut app, &ctx, more);
+        assert_eq!(app.mnemonic.words[1].as_str(), "junk");
+        assert_eq!(app.mnemonic.words[2].as_str(), "test");
+        assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(3)));
+    }
+
+    #[test]
+    fn import_grid_supports_all_phrase_lengths_and_preserves_words_on_bad_paste() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        for count in [12, 15, 18, 21, 24] {
+            let words = "abstract ".repeat(count);
+            app.mnemonic.paste(0, &words).unwrap();
+            assert_eq!(app.mnemonic.phrase().unwrap().as_str(), words.trim());
+            assert!(app.mnemonic.paste(0, "too few words").is_err());
+            assert!(
+                app.mnemonic
+                    .words
+                    .iter()
+                    .all(|word| word.as_str() == "abstract")
+            );
+            assert_eq!(app.mnemonic.words.len(), count);
+            assert!(app.mnemonic.phrase().is_err());
+            for width in [320.0, 380.0, 460.0] {
+                let out =
+                    test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 880.0), 16, |ui| {
+                        app.show_secrets(ui, &ctx, true);
+                    });
+                let pass = test_ui::text_rect(&out, "Passphrase (optional)");
+                for i in 1..=count {
+                    let number = test_ui::text_rect(&out, &format!("{i:02}"));
+                    assert!(number.right() < width && number.bottom() < pass.top());
+                }
+            }
+        }
+        app.wipe_draft();
+        assert_eq!(app.mnemonic.words.len(), 12);
+        assert!(app.mnemonic.words.iter().all(|word| word.is_empty()));
+    }
+
+    #[test]
+    fn import_accepts_blank_identifiers_but_rejects_malformed_ones() {
+        for (curve, label) in [
+            (Curve::Secp256k1, "Ethereum address (optional)"),
+            (Curve::Ed25519, "Ed25519 public key (hex, optional)"),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.start_wallet_setup(WalletSetup::Import);
+            app.curve = curve;
+            app.path = crate::model::account_path(curve, 0);
+            app.name = "demo".into();
+            let screen = || test_ui::screen(440.0, 480.0);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.show_details(ui))
+            };
+            let out = draw(&mut app, screen());
+            let mut click = screen();
+            test_ui::click(
+                &mut click,
+                test_ui::text_rect(&out, label).left_bottom() + egui::vec2(50.0, 20.0),
+            );
+            draw(&mut app, click);
+            let bytes = if curve == Curve::Ed25519 { 32 } else { 20 };
+            let overlong = format!("0x{}deadbeef", "11".repeat(bytes));
+            let mut paste = screen();
+            paste.events.push(Event::Paste(overlong.clone()));
+            let out = draw(&mut app, paste);
+            assert_eq!(app.expected, overlong);
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
+            draw(&mut app, click);
+            assert_eq!(app.stage, Stage::Details);
+            let padded = format!("0x{}{}", "11".repeat(bytes), " ".repeat(128));
+            for (value, stage) in [
+                (padded.as_str(), Stage::Details),
+                ("0x123", Stage::Details),
+                ("", Stage::Secrets),
+            ] {
+                app.expected = value.into();
+                let output = draw(&mut app, screen());
+                test_ui::text_rect(&output, label);
+                let mut click = screen();
+                test_ui::click(&mut click, test_ui::text_rect(&output, "Continue").center());
+                draw(&mut app, click);
+                assert_eq!(app.stage, stage);
+                assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
+            }
+        }
+    }
+
+    #[test]
+    fn import_checks_supplied_identifiers_before_saving() {
+        for (curve, expected, mismatch) in [
+            (
+                Curve::Secp256k1,
+                "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                WalletError::Address,
+            ),
+            (
+                Curve::Ed25519,
+                "0x0bf32b9f0db09672038fea36139b18f98a5f0149ef4ce0332e44b9a77e83c22d",
+                WalletError::PublicKey,
+            ),
+        ] {
+            let mut app = test_app();
+            app.start_wallet_setup(WalletSetup::Import);
+            app.curve = curve;
+            app.path = crate::model::account_path(curve, 0);
+            app.name = "demo".into();
+            app.no_passphrase = true;
+            app.mnemonic
+                .paste(
+                    0,
+                    "test test test test test test test test test test test junk",
+                )
+                .unwrap();
+            app.prepare_wallet().unwrap();
+            assert_eq!(app.identifier, expected);
+            app.expected = expected.into();
+            app.prepare_wallet().unwrap();
+            app.expected = format!("0x{}", "0".repeat(expected.len() - 2));
+            assert_eq!(app.prepare_wallet().err(), Some(mismatch));
         }
     }
 

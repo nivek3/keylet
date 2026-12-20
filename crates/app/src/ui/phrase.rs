@@ -4,7 +4,10 @@ use crate::{
     model::{Result, WalletError},
     theme,
 };
-use eframe::egui::{self, Id, TextEdit};
+use eframe::egui::{
+    self, Id, TextBuffer, TextEdit,
+    text::{CCursor, CCursorRange},
+};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -16,6 +19,7 @@ pub(super) const SEED_CLIPBOARD_NOTICE: &str =
 pub(super) const MIN_RECOVERY_CARD_HEIGHT: f32 = 0.0;
 /// Height the word grid's rows are sized against.
 const WORD_GRID_HEIGHT: f32 = 156.0;
+const CELL_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 pub(super) struct BackupConfirmation {
     pub(super) words: [Zeroizing<String>; 12],
@@ -123,11 +127,222 @@ impl PhraseReveal {
     }
 }
 
+const WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+pub(super) struct ImportPhrase {
+    pub(super) words: Vec<Zeroizing<String>>,
+    pub(super) visible_until: Option<Instant>,
+    pub(super) paste_failed: bool,
+}
+
+pub(super) const PASSPHRASE_IDS: [&str; 2] = ["passphrase", "repeat-passphrase"];
+
+pub(super) fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+    state.store(ctx, id);
+}
+
+impl Default for ImportPhrase {
+    fn default() -> Self {
+        Self {
+            words: vec![Zeroizing::default(); 12],
+            visible_until: None,
+            paste_failed: false,
+        }
+    }
+}
+
+impl ImportPhrase {
+    pub(super) fn id(index: usize) -> Id {
+        Id::new(("import-word", index))
+    }
+
+    pub(super) fn paste(&mut self, index: usize, text: &str) -> Result<()> {
+        // Keep the existing grid on failure, but never submit it as the replacement.
+        let previous_failure = std::mem::replace(&mut self.paste_failed, true);
+        let words: Vec<_> = text.split_whitespace().collect();
+        if words
+            .iter()
+            .any(|w| w.len() > 8 || !w.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(WalletError::Mnemonic);
+        }
+        if let [word] = words.as_slice() {
+            if previous_failure && self.words[index].as_str() == *word {
+                return Err(WalletError::Mnemonic);
+            }
+            self.words[index] = Zeroizing::new((*word).into());
+        } else if WORD_COUNTS.contains(&words.len()) {
+            self.words = words
+                .into_iter()
+                .map(|w| Zeroizing::new(w.into()))
+                .collect();
+        } else {
+            return Err(WalletError::Mnemonic);
+        }
+        self.paste_failed = false;
+        Ok(())
+    }
+
+    pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
+        if self.paste_failed {
+            return Err(WalletError::Mnemonic);
+        }
+        let mut phrase = Zeroizing::new(String::with_capacity(self.words.len() * 9));
+        for word in &self.words {
+            if word.is_empty() || word.len() > 8 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err(WalletError::Mnemonic);
+            }
+            if !phrase.is_empty() {
+                phrase.push(' ');
+            }
+            phrase.push_str(word);
+        }
+        Ok(phrase)
+    }
+
+    // A redraw can batch the space and the beginning of the next word.
+    // Never overwrite a populated neighbor or silently drop excess input.
+    fn split_typed_words(&mut self, index: usize) -> Option<usize> {
+        let (current, rest) = self.words[index..].split_first_mut()?;
+        let advance = current.ends_with(' ');
+        let mut parts = current.split_ascii_whitespace();
+        let Some(first) = parts.next() else {
+            current.zeroize();
+            return None;
+        };
+        let extra = parts.clone().count();
+        if rest.get(..extra)?.iter().any(|word| !word.is_empty()) {
+            return None;
+        }
+        for (dest, part) in rest.iter_mut().zip(parts) {
+            dest.push_str(part);
+        }
+        *current = Zeroizing::new(first.to_owned());
+        let next = index + extra + usize::from(advance);
+        (next > index && next < self.words.len()).then_some(next)
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        if self.visible_until.is_some_and(|deadline| now >= deadline) {
+            self.visible_until = None;
+        }
+        let mut count = self.words.len();
+        ui.horizontal(|ui| {
+            theme::label(ui, "English seed phrase");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("import-word-count")
+                    .width(96.0)
+                    .selected_text(format!("{count} words"))
+                    .show_ui(ui, |ui| {
+                        for n in WORD_COUNTS {
+                            ui.selectable_value(&mut count, n, format!("{n} words"));
+                        }
+                    });
+                let shown = self.visible_until.is_some();
+                let label = egui::RichText::new(if shown { "Hide" } else { "Show" })
+                    .size(12.0)
+                    .color(theme::palette(ui).accent_text);
+                if ui
+                    .add(
+                        egui::Button::new(label)
+                            .frame(false)
+                            .min_size(egui::vec2(48.0, 24.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.visible_until = (!shown).then(|| now + Duration::from_secs(60));
+                }
+            });
+        });
+        self.words.resize_with(count, Zeroizing::default);
+        let mut next = None;
+        word_grid(ui, count, 0.0, |ui, i, label, rect| {
+            let word = &mut self.words[i];
+            // One TextEdit owns the whole cell. The number sits in its left
+            // margin, so clicks there also set focus before keyboard input.
+            let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            let margin = egui::Margin {
+                left: (ui.next_widget_position().x - rect.left()).round() as i8,
+                ..CELL_PADDING
+            };
+            let before = (self.paste_failed
+                && (ui.memory(|m| m.has_focus(Self::id(i))) || ui.rect_contains_pointer(rect)))
+            .then(|| word.clone());
+            let field = secret_edit(
+                &mut editor,
+                Self::id(i),
+                word,
+                self.visible_until.is_some(),
+                margin,
+            )
+            .labelled_by(label);
+            if field.changed() {
+                if word.contains(' ') {
+                    next = self.split_typed_words(i);
+                }
+                if before.is_some_and(|old| old != self.words[i]) {
+                    self.paste_failed = false;
+                }
+            }
+            Some(field)
+        });
+        // Move focus after drawing all cells so the next one cannot replay this frame's text.
+        if let Some(index) = next {
+            let id = Self::id(index);
+            set_cursor(ui.ctx(), id, self.words[index].chars().count());
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        if self.paste_failed {
+            theme::footnote_tinted(
+                ui,
+                "Paste failed. Paste the full phrase again or edit a word to continue.",
+                theme::palette(ui).danger_ink,
+            );
+        }
+        if let Some(deadline) = self.visible_until {
+            let secs = (deadline - now).as_secs_f32().ceil();
+            theme::hint(
+                ui,
+                &format!("Words hide in {secs}s or when this window loses focus."),
+            );
+        } else {
+            theme::hint(ui, "Press ⌘V in any cell to paste the full phrase.");
+        }
+    }
+}
+
 pub(super) fn recovery_words(
     ui: &mut egui::Ui,
     phrase: &str,
     min_height: f32,
     color: egui::Color32,
+) {
+    let words: Vec<_> = phrase.split_whitespace().collect();
+    word_grid(ui, words.len(), min_height, |ui, i, _, _| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(words[i])
+                    .monospace()
+                    .size(13.0)
+                    .color(color),
+            )
+            .selectable(false),
+        );
+        None
+    });
+}
+
+fn word_grid(
+    ui: &mut egui::Ui,
+    count: usize,
+    min_height: f32,
+    mut draw: impl FnMut(&mut egui::Ui, usize, Id, egui::Rect) -> Option<egui::Response>,
 ) {
     let width = ui.available_width();
     let columns = if width < 340.0 {
@@ -138,9 +353,9 @@ pub(super) fn recovery_words(
         4
     };
     let cell_width = ((width - 8.0 * (columns - 1) as f32) / columns as f32).floor();
-    let cell_padding = egui::Margin::symmetric(8, 4);
+    let cell_padding = CELL_PADDING;
     let word_width = (cell_width - cell_padding.sum().x).max(60.0);
-    let rows = phrase.split_whitespace().count().div_ceil(columns).max(1) as f32;
+    let rows = count.div_ceil(columns).max(1) as f32;
     let row_gap = 6.0;
     let gaps = (rows - 1.0) * row_gap;
     let row_height = if min_height > 0.0 {
@@ -156,20 +371,23 @@ pub(super) fn recovery_words(
         ui.spacing_mut().item_spacing = egui::vec2(8.0, row_gap);
         // Controls inside a cell fill the row minus the cell's padding.
         ui.spacing_mut().interact_size.y = row_height - cell_padding.sum().y;
-        let mut words = phrase.split_whitespace().enumerate().peekable();
-        while words.peek().is_some() {
+        for first in (0..count).step_by(columns) {
             ui.horizontal(|ui| {
-                for (i, word) in words.by_ref().take(columns) {
-                    egui::Frame::new()
+                for i in first..(first + columns).min(count) {
+                    let cell = egui::Frame::new()
                         .fill(p.soft)
                         .corner_radius(6)
                         .inner_margin(cell_padding)
                         .show(ui, |ui| {
                             ui.set_width(word_width);
                             ui.set_min_height(row_height - cell_padding.sum().y);
+                            let rect = egui::Rect::from_min_size(
+                                ui.max_rect().min,
+                                egui::vec2(word_width, row_height - cell_padding.sum().y),
+                            ) + cell_padding;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.add(
+                                let number = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(format!("{:02}", i + 1))
                                             .monospace()
@@ -178,17 +396,13 @@ pub(super) fn recovery_words(
                                     )
                                     .selectable(false),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(word)
-                                            .monospace()
-                                            .size(13.0)
-                                            .color(color),
-                                    )
-                                    .selectable(false),
-                                );
-                            });
+                                draw(ui, i, number.id, rect)
+                            })
+                            .inner
                         });
+                    if let Some(field) = cell.inner {
+                        theme::focus_ring(ui, cell.response.rect, field.has_focus());
+                    }
                 }
             });
         }
@@ -276,21 +490,47 @@ pub(super) fn secret_field(
 ) -> egui::Response {
     let label = theme::label(ui, label);
     let field = theme::input_frame_ui(ui).show(ui, |ui| {
-        TextEdit::singleline(value)
-            .id(Id::new(id))
-            .password(true)
-            .frame(false)
-            .margin(egui::Margin::ZERO)
-            .desired_width(f32::INFINITY)
-            .char_limit(4096)
-            .show(ui)
+        secret_edit(ui, Id::new(id), value, false, egui::Margin::ZERO)
     });
-    theme::focus_ring(ui, field.response.rect, field.inner.response.has_focus());
-    let mut output = field.inner;
+    theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
+    field.inner.labelled_by(label.id)
+}
+
+fn secret_edit(
+    ui: &mut egui::Ui,
+    id: Id,
+    value: &mut String,
+    reveal: bool,
+    margin: egui::Margin,
+) -> egui::Response {
+    let mut editor = TextEdit::singleline(value)
+        .id(id)
+        .password(true)
+        .frame(false)
+        .margin(margin)
+        .desired_width(f32::INFINITY)
+        .char_limit(4096);
+    if margin != egui::Margin::ZERO {
+        editor = editor
+            .min_size(ui.max_rect().size())
+            .vertical_align(egui::Align::Center);
+    }
+    // Only change the painted text. Keep password mode for clipboard and widget events.
+    let mut show_word = |ui: &egui::Ui, text: &dyn TextBuffer, _: f32| {
+        ui.painter().layout_no_wrap(
+            text.as_str().to_owned(),
+            egui::FontId::monospace(13.0),
+            theme::palette(ui).ink,
+        )
+    };
+    if reveal {
+        editor = editor.layouter(&mut show_word);
+    }
+    let mut output = editor.show(ui);
     // Undo history would otherwise retain additional plaintext copies of secrets.
     output.state.clear_undoer();
     output.state.store(ui.ctx(), output.response.id);
-    output.response.labelled_by(label.id)
+    output.response
 }
 
 impl WalletApp {

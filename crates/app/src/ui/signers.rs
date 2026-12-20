@@ -37,6 +37,22 @@ pub(super) enum SignerSnippetLang {
     Cli,
 }
 
+enum ImportPreview {
+    Empty,
+    Invalid,
+    Valid { label: &'static str, value: String },
+}
+
+fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey, ImportPreview)> {
+    let key = parse_key(curve, text)?;
+    let (public, address) = key.public_key_and_address()?;
+    let (label, value) = match address {
+        Some(address) => ("Verify Solana Address", address),
+        None => ("Verify Compressed Public Key", public),
+    };
+    Ok((key, ImportPreview::Valid { label, value }))
+}
+
 pub(super) struct SignerView {
     pub(super) mode: NewSignerMode,
     pub(super) name: String,
@@ -44,6 +60,7 @@ pub(super) struct SignerView {
     pub(super) source_wallet: String,
     pub(super) path: String,
     private_key: Zeroizing<String>,
+    preview: Option<ImportPreview>,
     pub(super) exportable: bool,
     pub(super) delete_target: Option<SignerSummary>,
     pub(super) delete_confirmed: bool,
@@ -57,6 +74,7 @@ impl Default for SignerView {
             curve: Curve::Ed25519,
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
+            preview: None,
             private_key: Zeroizing::new(String::with_capacity(4096)),
             exportable: false,
             delete_target: None,
@@ -68,7 +86,38 @@ impl Default for SignerView {
 impl SignerView {
     pub(super) fn clear_import(&mut self) {
         self.private_key.zeroize();
+        self.import_changed();
+    }
+
+    fn import_changed(&mut self) {
+        self.preview = None;
         self.exportable = false;
+    }
+
+    fn import_preview(
+        &mut self,
+        validate: impl FnOnce(Curve, &str) -> crate::model::Result<(SignerKey, ImportPreview)>,
+    ) -> &ImportPreview {
+        self.preview.get_or_insert_with(|| {
+            if self.private_key.is_empty() {
+                return ImportPreview::Empty;
+            }
+            match validate(self.curve, &self.private_key) {
+                Ok((_, preview)) => preview,
+                Err(_) => ImportPreview::Invalid,
+            }
+        })
+    }
+
+    fn take_import(&mut self) -> crate::model::Result<Option<SignerKey>> {
+        // Never authorize a submission from the cached display.
+        let imported = if self.mode == NewSignerMode::Import {
+            validated_import(self.curve, &self.private_key).map(|(key, _)| Some(key))
+        } else {
+            Ok(None)
+        };
+        self.clear_import();
+        imported
     }
 
     pub(super) fn reset_form(&mut self, default_wallet: Option<&str>) {
@@ -475,17 +524,17 @@ impl WalletApp {
         }
     }
 
-    fn import_field(&mut self, ui: &mut egui::Ui, focused: bool) -> Option<SignerKey> {
+    fn import_field(&mut self, ui: &mut egui::Ui, focused: bool) {
         let view = &mut self.signer_view;
         if !focused {
             view.clear_import();
             theme::hint(ui, "Focus this window to enter a private key.");
-            return None;
+            return;
         }
         let field =
-            super::phrase::secret_field(ui, "Private Key", "signer-import", &mut view.private_key);
+            super::phrase::secret_field(ui, "Private Key", "signer-import", &mut *view.private_key);
         if field.changed() {
-            view.exportable = false;
+            view.import_changed();
             self.message.clear();
         }
         let format = match view.curve {
@@ -502,29 +551,25 @@ impl WalletApp {
                 Err(_) => self.message = "Unable to paste a private key.".into(),
             }
         }
-        if view.private_key.is_empty() {
-            theme::footnote(
-                ui,
-                "Keep the original key backed up. Paste leaves your clipboard unchanged.",
-            );
-            return None;
+        match view.import_preview(validated_import) {
+            ImportPreview::Empty => {
+                theme::footnote(
+                    ui,
+                    "Keep the original key backed up. Paste leaves your clipboard unchanged.",
+                );
+            }
+            ImportPreview::Invalid => {
+                theme::footnote_tinted(
+                    ui,
+                    "Check the private key and selected curve.",
+                    theme::palette(ui).amber,
+                );
+            }
+            ImportPreview::Valid { label, value } => {
+                theme::label(ui, label);
+                ui.add(egui::Label::new(egui::RichText::new(value.as_str()).monospace()).wrap());
+            }
         }
-        let Ok(key) = parse_key(view.curve, &view.private_key) else {
-            theme::footnote_tinted(
-                ui,
-                "Check the private key and selected curve.",
-                theme::palette(ui).amber,
-            );
-            return None;
-        };
-        let (public, address) = key.public_key_and_address().ok()?;
-        let (label, value) = match address {
-            Some(address) => ("Verify Solana Address", address),
-            None => ("Verify Compressed Public Key", public),
-        };
-        theme::label(ui, label);
-        ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
-        Some(key)
     }
 
     pub(super) fn show_new_signer(&mut self, ui: &mut egui::Ui, focused: bool) {
@@ -568,9 +613,8 @@ impl WalletApp {
             self.signer_view.clear_import();
             self.message.clear();
         }
-        let mut imported = None;
         if self.signer_view.mode == NewSignerMode::Import {
-            imported = self.import_field(ui, focused);
+            self.import_field(ui, focused);
         } else if self.signer_view.mode == NewSignerMode::Derive {
             if self.wallets.is_empty() {
                 theme::footnote_tinted(ui, "Add a wallet before deriving a signer.", p.amber);
@@ -630,7 +674,8 @@ impl WalletApp {
             NewSignerMode::Derive => ("Derive & Create", !self.wallets.is_empty()),
             NewSignerMode::Import => (
                 "Import Signer",
-                imported.is_some() && self.signer_view.request().validate().is_ok(),
+                matches!(self.signer_view.preview, Some(ImportPreview::Valid { .. }))
+                    && self.signer_view.request().validate().is_ok(),
             ),
         };
         let clicks = theme::button_bar(
@@ -642,13 +687,16 @@ impl WalletApp {
         if clicks.secondary {
             self.return_to_wallets();
         } else if clicks.default && can_submit {
-            self.create_local_signer(imported);
+            self.create_local_signer();
         }
     }
 
-    fn create_local_signer(&mut self, imported: Option<SignerKey>) {
+    fn create_local_signer(&mut self) {
         let request = self.signer_view.request();
-        self.signer_view.clear_import();
+        let Ok(imported) = self.signer_view.take_import() else {
+            self.message = "Check the private key and selected curve.".into();
+            return;
+        };
         self.prepare_authentication();
         match request.execute(&self.vault, imported) {
             Ok(created) => {
@@ -747,6 +795,54 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_preview_caches_valid_and_invalid_edits_until_reset() {
+        let mut view = SignerView::default();
+        let mut calls = 0;
+        for (text, valid) in [("11".repeat(32), true), ("invalid".into(), false)] {
+            *view.private_key = text;
+            view.import_changed();
+            for _ in 0..3 {
+                let preview = view.import_preview(|curve, text| {
+                    calls += 1;
+                    validated_import(curve, text)
+                });
+                assert_eq!(matches!(preview, ImportPreview::Valid { .. }), valid);
+                assert_eq!(matches!(preview, ImportPreview::Invalid), !valid);
+            }
+            assert_eq!(calls, if valid { 1 } else { 2 });
+        }
+        view.reset_form(None);
+        assert!(view.preview.is_none());
+        assert!(view.private_key.is_empty());
+        assert!(matches!(
+            view.import_preview(|_, _| panic!("empty key")),
+            ImportPreview::Empty
+        ));
+    }
+
+    #[test]
+    fn signer_submission_revalidates_and_clears_even_with_a_stale_preview() {
+        let mut view = SignerView {
+            mode: NewSignerMode::Import,
+            private_key: Zeroizing::new("11".repeat(32)),
+            ..SignerView::default()
+        };
+        assert!(matches!(
+            view.import_preview(validated_import),
+            ImportPreview::Valid { .. }
+        ));
+        view.private_key.push('x');
+        assert!(matches!(view.take_import(), Err(WalletError::Input)));
+        assert!(view.private_key.is_empty());
+        assert!(view.preview.is_none());
+
+        *view.private_key = "22".repeat(32);
+        assert!(view.take_import().unwrap().is_some());
+        assert!(view.private_key.is_empty());
+        assert!(view.preview.is_none());
+    }
 
     #[test]
     fn signer_subtitle_and_snippets_match_curve_and_origin() {

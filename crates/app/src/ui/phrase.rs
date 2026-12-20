@@ -583,9 +583,10 @@ impl WalletApp {
         }
         let marker = |event: &egui::Event| matches!(event, egui::Event::Paste(_));
         let leading = raw.events.iter().take_while(|e| marker(e)).count();
-        for _ in raw.events.drain(..leading) {
-            self.paste_import(ctx);
-        }
+        // Shift+Tab from the previous frame takes effect in egui's begin_pass.
+        // Resolve the target after that, before drawing this frame's editors.
+        self.import_input.pastes_next_pass += leading;
+        raw.events.drain(..leading);
         if let Some(index) = raw.events.iter().position(marker) {
             // Commit selection/focus first, paste on the next layout pass,
             // then handle any remaining events on the next frame.

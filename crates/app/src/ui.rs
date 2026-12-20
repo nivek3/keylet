@@ -1990,6 +1990,77 @@ mod tests {
     }
 
     #[test]
+    fn import_noop_backspace_keeps_failed_passphrase_blocked() {
+        for (index, field) in phrase::PASSPHRASE_IDS.into_iter().enumerate() {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.stage = Stage::Secrets;
+            app.name = "demo".into();
+            app.mnemonic
+                .paste(
+                    0,
+                    "test test test test test test test test test test test junk",
+                )
+                .unwrap();
+            *app.passphrase = "old".into();
+            *app.repeated_passphrase = "old".into();
+            let screen = || test_ui::screen(460.0, 670.0);
+            import_frame(&mut app, &ctx, screen());
+            ctx.memory_mut(|m| m.request_focus(Id::new(field)));
+            app.clipboard.copy("invalid\n").unwrap();
+            assert!(app.clipboard_gate.simulate_command_key("v", 9));
+            import_frame(&mut app, &ctx, screen());
+            assert!(app.import_input.failed_passphrases[index]);
+            let mut home = screen();
+            test_ui::press(&mut home, egui::Key::Home);
+            import_frame(&mut app, &ctx, home);
+            let mut backspace = screen();
+            test_ui::press(&mut backspace, egui::Key::Backspace);
+            let output = import_frame(&mut app, &ctx, backspace);
+            assert_eq!(app.passphrase.as_str(), "old");
+            assert_eq!(app.repeated_passphrase.as_str(), "old");
+            assert!(app.import_paste_blocked());
+            assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Paste failed"))
+            ));
+            let mut edit = screen();
+            edit.events.push(Event::Text("x".into()));
+            import_frame(&mut app, &ctx, edit);
+            assert!(!app.import_paste_blocked());
+        }
+    }
+
+    #[test]
+    fn import_paste_at_frame_start_follows_previous_shift_tab() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Secrets;
+        let screen = || test_ui::screen(460.0, 670.0);
+        import_frame(&mut app, &ctx, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new("repeat-passphrase")));
+        import_frame(&mut app, &ctx, screen());
+        let mut previous = screen();
+        previous.events.push(Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        import_frame(&mut app, &ctx, previous);
+        app.clipboard.copy("first").unwrap();
+        assert!(app.clipboard_gate.simulate_command_key("v", 9));
+        import_frame(&mut app, &ctx, screen());
+        assert_eq!(
+            ctx.memory(egui::Memory::focused),
+            Some(Id::new("passphrase"))
+        );
+        assert_eq!(app.passphrase.as_str(), "first");
+        assert!(app.repeated_passphrase.is_empty());
+    }
+
+    #[test]
     fn import_tab_before_paste_in_both_directions() {
         let ctx = test_ui::context();
         let mut app = test_app();

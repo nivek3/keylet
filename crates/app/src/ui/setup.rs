@@ -325,10 +325,15 @@ impl WalletApp {
             .into_iter()
             .enumerate()
             {
-                if secret_field(ui, label, PASSPHRASE_IDS[index], value).changed() {
-                    self.import_input.failed_passphrases[index] = false;
+                // TextEdit can report a change for Backspace at the start of the field.
+                let failed = &mut self.import_input.failed_passphrases[index];
+                let before =
+                    (*failed && ctx.input(|i| !i.events.is_empty())).then(|| value.clone());
+                secret_field(ui, label, PASSPHRASE_IDS[index], value);
+                if before.is_some_and(|old| old != *value) {
+                    *failed = false;
                 }
-                if importing && self.import_input.failed_passphrases[index] {
+                if importing && *failed {
                     theme::footnote_tinted(
                         ui,
                         "Paste failed. Paste again or edit this field to continue.",

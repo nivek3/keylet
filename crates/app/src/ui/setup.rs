@@ -300,22 +300,10 @@ impl WalletApp {
         if self.session == Session::Import {
             theme::hint(ui, &format!("{} · {}", self.curve, self.path));
         }
-        let pending = std::mem::take(&mut self.import_input.pastes_after_edit);
-        let ready = std::mem::take(&mut self.import_input.pastes_next_pass);
         if focused {
             let importing = self.setup == WalletSetup::Import;
             if importing {
-                // egui commits Shift+Tab at the start of the next pass.
-                if pending > 0 {
-                    ctx.request_discard("resolve import focus and selection before paste");
-                    self.import_input.pastes_next_pass = pending;
-                    if !ctx.will_discard() {
-                        ctx.request_repaint();
-                    }
-                }
-                for _ in 0..ready {
-                    self.paste_import(ctx);
-                }
+                self.apply_import_commands(ctx);
                 self.mnemonic.show(ui);
             }
             for (index, (label, value)) in [

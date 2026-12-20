@@ -932,6 +932,18 @@ impl Clipboard {
         Ok(())
     }
 
+    pub fn paste_text_at(&self, revision: isize) -> Result<Zeroizing<String>> {
+        if self.board.changeCount() != revision {
+            return Err(WalletError::Input);
+        }
+        let text = self.paste_text()?;
+        // Fetching a promised pasteboard type may itself run another provider.
+        if self.board.changeCount() != revision {
+            return Err(WalletError::Input);
+        }
+        Ok(text)
+    }
+
     pub fn paste_text(&self) -> Result<Zeroizing<String>> {
         let value = self
             .board
@@ -982,19 +994,21 @@ impl Clipboard {
 #[derive(Default)]
 struct PasteBatch {
     presses: usize,
-    positions: Vec<usize>,
+    positions: Vec<(usize, isize)>,
 }
 
 // Intercept before winit can read the system clipboard; egui's input hook is too late.
 pub struct ClipboardGate {
+    board: Retained<NSPasteboard>,
     monitor: Option<Retained<AnyObject>>,
     blocked: Rc<Cell<bool>>,
     pastes: Rc<RefCell<PasteBatch>>,
 }
 
 impl ClipboardGate {
-    fn unmonitored() -> Self {
+    fn unmonitored(board: Retained<NSPasteboard>) -> Self {
         Self {
+            board,
             monitor: None,
             blocked: Rc::new(Cell::new(true)),
             pastes: Rc::default(),
@@ -1002,13 +1016,14 @@ impl ClipboardGate {
     }
 
     #[cfg(test)]
-    pub fn noop() -> Self {
-        Self::unmonitored()
+    pub fn noop(clipboard: &Clipboard) -> Self {
+        Self::unmonitored(clipboard.board.clone())
     }
 
     fn key_handler(&self) -> block2::RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> {
         let blocked = Rc::clone(&self.blocked);
         let pastes = Rc::clone(&self.pastes);
+        let board = self.board.clone();
         block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid event that lives for the duration of the handler.
             let e = unsafe { event.as_ref() };
@@ -1029,9 +1044,10 @@ impl ClipboardGate {
                             NSEventModifierFlags::Control | NSEventModifierFlags::Option,
                         )
                     {
+                        let revision = board.changeCount();
                         let mut batch = pastes.borrow_mut();
                         let position = batch.presses;
-                        batch.positions.push(position);
+                        batch.positions.push((position, revision));
                     }
                     return ptr::null_mut();
                 }
@@ -1042,7 +1058,7 @@ impl ClipboardGate {
     }
 
     pub fn new() -> Result<Self> {
-        let mut gate = Self::unmonitored();
+        let mut gate = Self::unmonitored(NSPasteboard::generalPasteboard());
         let block = gate.key_handler();
         // SAFETY: AppKit retains the block; the handler only reads the event and returns it or null.
         let monitor = unsafe {
@@ -1071,14 +1087,25 @@ impl ClipboardGate {
     }
 
     // Count from the end of the batch. This keeps each ⌘V in sequence
-    // without recording the keys themselves or reading the clipboard.
-    pub fn take_pastes(&self) -> impl Iterator<Item = usize> + use<> {
+    // without retaining keys or clipboard text. Bind each intent to its own revision.
+    pub fn take_pastes(
+        &self,
+        observed_presses: usize,
+    ) -> impl Iterator<Item = (usize, Option<isize>)> + use<> {
         let batch = self.pastes.take();
         batch
             .positions
             .into_iter()
             .rev()
-            .map(move |position| batch.presses - position)
+            .map(move |(position, revision)| {
+                // An IME or another handler can consume a key before winit
+                // receives it. Never guess which side of a Tab the paste was on.
+                if batch.presses > observed_presses {
+                    (0, None)
+                } else {
+                    (batch.presses - position, Some(revision))
+                }
+            })
     }
 
     #[cfg(test)]
@@ -1177,7 +1204,8 @@ mod tests {
 
     #[test]
     fn clipboard_gate_tracks_current_page_in_every_build() {
-        let gate = ClipboardGate::noop();
+        let clipboard = Clipboard::isolated();
+        let gate = ClipboardGate::noop(&clipboard);
         for blocked in [false, true, false] {
             gate.set_blocked(blocked);
             assert_eq!(gate.blocked.get(), blocked);

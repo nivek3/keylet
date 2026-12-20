@@ -19,6 +19,7 @@ pub(super) const SEED_CLIPBOARD_NOTICE: &str =
 pub(super) const MIN_RECOVERY_CARD_HEIGHT: f32 = 0.0;
 /// Height the word grid's rows are sized against.
 const WORD_GRID_HEIGHT: f32 = 156.0;
+const CELL_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 pub(super) struct BackupConfirmation {
     pub(super) words: [Zeroizing<String>; 12],
@@ -134,25 +135,9 @@ pub(super) struct ImportPhrase {
     pub(super) paste_failed: bool,
 }
 
-#[derive(Default)]
-pub(super) struct ImportInput {
-    pub(super) failed_passphrases: [bool; 2],
-    deferred: Vec<egui::Event>,
-    pub(super) pastes_after_edit: usize,
-    pub(super) pastes_next_pass: usize,
-}
-
-impl ImportInput {
-    pub(super) fn clear_events(&mut self) {
-        self.deferred.clear();
-        self.pastes_after_edit = 0;
-        self.pastes_next_pass = 0;
-    }
-}
-
 pub(super) const PASSPHRASE_IDS: [&str; 2] = ["passphrase", "repeat-passphrase"];
 
-fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
+pub(super) fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state
         .cursor
@@ -277,12 +262,26 @@ impl ImportPhrase {
         });
         self.words.resize_with(count, Zeroizing::default);
         let mut next = None;
-        word_grid(ui, count, 0.0, |ui, i, label| {
+        word_grid(ui, count, 0.0, |ui, i, label, rect| {
             let word = &mut self.words[i];
-            let before = (self.paste_failed && ui.memory(|m| m.has_focus(Self::id(i))))
-                .then(|| word.clone());
-            let field =
-                secret_edit(ui, Self::id(i), word, self.visible_until.is_some()).labelled_by(label);
+            // One TextEdit owns the whole cell. The number sits in its left
+            // margin, so clicks there also set focus before keyboard input.
+            let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            let margin = egui::Margin {
+                left: (ui.next_widget_position().x - rect.left()).round() as i8,
+                ..CELL_PADDING
+            };
+            let before = (self.paste_failed
+                && (ui.memory(|m| m.has_focus(Self::id(i))) || ui.rect_contains_pointer(rect)))
+            .then(|| word.clone());
+            let field = secret_edit(
+                &mut editor,
+                Self::id(i),
+                word,
+                self.visible_until.is_some(),
+                margin,
+            )
+            .labelled_by(label);
             if field.changed() {
                 if word.contains(' ') {
                     next = self.split_typed_words(i);
@@ -325,7 +324,7 @@ pub(super) fn recovery_words(
     color: egui::Color32,
 ) {
     let words: Vec<_> = phrase.split_whitespace().collect();
-    word_grid(ui, words.len(), min_height, |ui, i, _| {
+    word_grid(ui, words.len(), min_height, |ui, i, _, _| {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(words[i])
@@ -343,7 +342,7 @@ fn word_grid(
     ui: &mut egui::Ui,
     count: usize,
     min_height: f32,
-    mut draw: impl FnMut(&mut egui::Ui, usize, Id) -> Option<egui::Response>,
+    mut draw: impl FnMut(&mut egui::Ui, usize, Id, egui::Rect) -> Option<egui::Response>,
 ) {
     let width = ui.available_width();
     let columns = if width < 340.0 {
@@ -354,7 +353,7 @@ fn word_grid(
         4
     };
     let cell_width = ((width - 8.0 * (columns - 1) as f32) / columns as f32).floor();
-    let cell_padding = egui::Margin::symmetric(8, 4);
+    let cell_padding = CELL_PADDING;
     let word_width = (cell_width - cell_padding.sum().x).max(60.0);
     let rows = count.div_ceil(columns).max(1) as f32;
     let row_gap = 6.0;
@@ -382,6 +381,10 @@ fn word_grid(
                         .show(ui, |ui| {
                             ui.set_width(word_width);
                             ui.set_min_height(row_height - cell_padding.sum().y);
+                            let rect = egui::Rect::from_min_size(
+                                ui.max_rect().min,
+                                egui::vec2(word_width, row_height - cell_padding.sum().y),
+                            ) + cell_padding;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let number = ui.add(
@@ -393,14 +396,11 @@ fn word_grid(
                                     )
                                     .selectable(false),
                                 );
-                                draw(ui, i, number.id)
+                                draw(ui, i, number.id, rect)
                             })
                             .inner
                         });
                     if let Some(field) = cell.inner {
-                        if cell.response.interact(egui::Sense::CLICK).clicked() {
-                            field.request_focus();
-                        }
                         theme::focus_ring(ui, cell.response.rect, field.has_focus());
                     }
                 }
@@ -489,19 +489,32 @@ pub(super) fn secret_field(
     value: &mut String,
 ) -> egui::Response {
     let label = theme::label(ui, label);
-    let field = theme::input_frame_ui(ui).show(ui, |ui| secret_edit(ui, Id::new(id), value, false));
+    let field = theme::input_frame_ui(ui).show(ui, |ui| {
+        secret_edit(ui, Id::new(id), value, false, egui::Margin::ZERO)
+    });
     theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
     field.inner.labelled_by(label.id)
 }
 
-fn secret_edit(ui: &mut egui::Ui, id: Id, value: &mut String, reveal: bool) -> egui::Response {
+fn secret_edit(
+    ui: &mut egui::Ui,
+    id: Id,
+    value: &mut String,
+    reveal: bool,
+    margin: egui::Margin,
+) -> egui::Response {
     let mut editor = TextEdit::singleline(value)
         .id(id)
         .password(true)
         .frame(false)
-        .margin(egui::Margin::ZERO)
+        .margin(margin)
         .desired_width(f32::INFINITY)
         .char_limit(4096);
+    if margin != egui::Margin::ZERO {
+        editor = editor
+            .min_size(ui.max_rect().size())
+            .vertical_align(egui::Align::Center);
+    }
     // Only change the painted text. Keep password mode for clipboard and widget events.
     let mut show_word = |ui: &egui::Ui, text: &dyn TextBuffer, _: f32| {
         ui.painter().layout_no_wrap(
@@ -520,121 +533,7 @@ fn secret_edit(ui: &mut egui::Ui, id: Id, value: &mut String, reveal: bool) -> e
     output.response
 }
 
-fn paste_passphrase(
-    ctx: &egui::Context,
-    id: Id,
-    value: &mut Zeroizing<String>,
-    clipboard: &Clipboard,
-) -> Result<()> {
-    let text = clipboard.paste_text()?;
-    if text.is_empty() || text.contains(['\n', '\r']) {
-        return Err(WalletError::Input);
-    }
-    // Keep the plaintext out of egui's shared input events and undo history.
-    let state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    let end = value.chars().count();
-    let selection = state
-        .cursor
-        .char_range()
-        .map_or(end..end, |r| r.as_sorted_char_range());
-    let start = value.byte_index_from_char_index(selection.start);
-    let stop = value.byte_index_from_char_index(selection.end);
-    let len = value.len() - (stop - start) + text.len();
-    if len > 4096 {
-        return Err(WalletError::Input);
-    }
-    let mut updated = Zeroizing::new(String::with_capacity(len));
-    updated.push_str(&value[..start]);
-    updated.push_str(&text);
-    updated.push_str(&value[stop..]);
-    *value = updated;
-    set_cursor(ctx, id, selection.start.min(end) + text.chars().count());
-    Ok(())
-}
-
 impl WalletApp {
-    // The native monitor consumes ⌘V. Keep it between the surrounding edits:
-    // paste before a following Tab, but after a preceding click or Select All.
-    pub(super) fn order_import_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // Only empty markers created here are allowed. filter_input has
-        // already removed system paste events. No marker reaches a widget.
-        let mut index = raw.events.len();
-        let mut count = 0;
-        for trailing in self.clipboard_gate.take_pastes() {
-            while count < trailing && index > 0 {
-                index -= 1;
-                if matches!(
-                    raw.events[index],
-                    egui::Event::Key { pressed: true, .. }
-                        | egui::Event::PointerButton {
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            ..
-                        }
-                ) {
-                    count += 1;
-                }
-            }
-            raw.events.insert(index, egui::Event::Paste(String::new()));
-        }
-        if !self.import_input.deferred.is_empty() {
-            self.import_input.deferred.append(&mut raw.events);
-            raw.events = std::mem::take(&mut self.import_input.deferred);
-        }
-        let marker = |event: &egui::Event| matches!(event, egui::Event::Paste(_));
-        let leading = raw.events.iter().take_while(|e| marker(e)).count();
-        // Shift+Tab from the previous frame takes effect in egui's begin_pass.
-        // Resolve the target after that, before drawing this frame's editors.
-        self.import_input.pastes_next_pass += leading;
-        raw.events.drain(..leading);
-        if let Some(index) = raw.events.iter().position(marker) {
-            // Commit selection/focus first, paste on the next layout pass,
-            // then handle any remaining events on the next frame.
-            let pastes = raw.events[index..].iter().take_while(|e| marker(e)).count();
-            self.import_input.pastes_after_edit = pastes;
-            self.import_input.deferred = raw.events.split_off(index + pastes);
-            raw.events.truncate(index);
-            if !self.import_input.deferred.is_empty() {
-                ctx.request_repaint();
-            }
-        }
-    }
-
-    pub(super) fn import_paste_blocked(&self) -> bool {
-        self.setup == super::WalletSetup::Import
-            && (self.import_input.pastes_next_pass > 0
-                || self.mnemonic.paste_failed
-                || self.import_input.failed_passphrases.contains(&true))
-    }
-
-    pub(super) fn paste_import(&mut self, ctx: &egui::Context) {
-        let Some(id) = ctx.memory(egui::Memory::focused) else {
-            return;
-        };
-        if let Some(index) = (0..self.mnemonic.words.len()).find(|&i| id == ImportPhrase::id(i)) {
-            self.message.clear();
-            match self.clipboard.paste_text() {
-                Ok(text) => {
-                    if self.mnemonic.paste(index, &text).is_ok()
-                        && let Some(word) = self.mnemonic.words.get(index)
-                    {
-                        set_cursor(ctx, id, word.chars().count());
-                    }
-                }
-                Err(_) => self.mnemonic.paste_failed = true,
-            }
-        } else if let Some(index) = PASSPHRASE_IDS.iter().position(|name| id == Id::new(name)) {
-            let value = if index == 0 {
-                &mut self.passphrase
-            } else {
-                &mut self.repeated_passphrase
-            };
-            self.import_input.failed_passphrases[index] =
-                paste_passphrase(ctx, id, value, &self.clipboard).is_err();
-            self.message.clear();
-        }
-    }
-
     pub(super) fn show_view_phrase(
         &mut self,
         ui: &mut egui::Ui,

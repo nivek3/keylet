@@ -1,5 +1,6 @@
 mod accounts;
 mod delete;
+mod import_input;
 mod phrase;
 mod settings;
 mod setup;
@@ -119,7 +120,7 @@ struct WalletApp {
     curve: Curve,
     expected: String,
     mnemonic: ImportPhrase,
-    import_input: phrase::ImportInput,
+    import_input: import_input::ImportInput,
     passphrase: Zeroizing<String>,
     repeated_passphrase: Zeroizing<String>,
     backup_confirmation: BackupConfirmation,
@@ -226,7 +227,7 @@ impl WalletApp {
         self.revealed.clear();
         self.clipboard.clear();
         self.mnemonic = ImportPhrase::default();
-        self.import_input = phrase::ImportInput::default();
+        self.import_input = import_input::ImportInput::default();
         self.passphrase.zeroize();
         self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
@@ -694,7 +695,7 @@ pub fn run(
         curve: Curve::Secp256k1,
         expected: String::new(),
         mnemonic: ImportPhrase::default(),
-        import_input: phrase::ImportInput::default(),
+        import_input: import_input::ImportInput::default(),
         passphrase: Zeroizing::new(String::new()),
         repeated_passphrase: Zeroizing::new(String::new()),
         backup_confirmation: BackupConfirmation::default(),
@@ -794,6 +795,7 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
+    mod import_events;
     use super::phrase::{backup_fields, phrase_actions, recovery_words};
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
@@ -1803,6 +1805,8 @@ mod tests {
     }
 
     fn test_app() -> WalletApp {
+        let clipboard = Clipboard::isolated();
+        let clipboard_gate = ClipboardGate::noop(&clipboard);
         WalletApp {
             vault: Vault {
                 group: "test.keylet.ui".into(),
@@ -1817,7 +1821,7 @@ mod tests {
             curve: Curve::Secp256k1,
             expected: String::new(),
             mnemonic: ImportPhrase::default(),
-            import_input: phrase::ImportInput::default(),
+            import_input: import_input::ImportInput::default(),
             passphrase: Zeroizing::new(String::new()),
             repeated_passphrase: Zeroizing::new(String::new()),
             backup_confirmation: BackupConfirmation::default(),
@@ -1831,9 +1835,9 @@ mod tests {
             signer_authentication_minutes: String::new(),
             cached_node_ttl: None,
             cached_signer_ttl: None,
-            clipboard: Clipboard::isolated(),
+            clipboard,
             export: None,
-            clipboard_gate: ClipboardGate::noop(),
+            clipboard_gate,
             secure_input: SecureInput::new(),
             session: Session::Browse,
             wallets: Vec::new(),
@@ -2169,7 +2173,7 @@ mod tests {
             ctx.memory_mut(|m| m.request_focus(id));
             assert!(app.clipboard_gate.simulate_command_key("v", 9));
             draw(app, focused);
-            assert!(app.clipboard_gate.take_pastes().next().is_none());
+            assert!(app.clipboard_gate.take_pastes(0).next().is_none());
         };
         app.clipboard.copy("fixture").unwrap();
         paste(&mut app, Id::new("wallet-search"), true);
@@ -2198,7 +2202,7 @@ mod tests {
         assert_eq!(app.repeated_passphrase.as_str(), "  new passphrase  ");
         for (key, code) in [("c", 8), ("x", 7)] {
             assert!(app.clipboard_gate.simulate_command_key(key, code));
-            assert!(app.clipboard_gate.take_pastes().next().is_none());
+            assert!(app.clipboard_gate.take_pastes(0).next().is_none());
         }
         app.clipboard.copy("invalid\npassphrase").unwrap();
         paste(&mut app, Id::new("passphrase"), true);

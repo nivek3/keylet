@@ -85,7 +85,7 @@ pub(super) fn backup_fields(ui: &mut egui::Ui, confirmation: &mut BackupConfirma
                         ui,
                         &format!("{:02}", index + 1),
                         &format!("backup-word-{index}"),
-                        &mut confirmation.words[index],
+                        &mut *confirmation.words[index],
                     );
                 });
                 if position % 3 == 2 {
@@ -132,7 +132,6 @@ const WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
 pub(super) struct ImportPhrase {
     pub(super) words: Vec<Zeroizing<String>>,
     pub(super) visible_until: Option<Instant>,
-    pub(super) paste_failed: bool,
 }
 
 pub(super) const PASSPHRASE_IDS: [&str; 2] = ["passphrase", "repeat-passphrase"];
@@ -150,9 +149,12 @@ impl Default for ImportPhrase {
         Self {
             words: vec![Zeroizing::default(); 12],
             visible_until: None,
-            paste_failed: false,
         }
     }
+}
+
+fn is_valid_word_shape(word: &str) -> bool {
+    !word.is_empty() && word.len() <= 8 && word.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 impl ImportPhrase {
@@ -160,14 +162,9 @@ impl ImportPhrase {
         Id::new(("import-word", index))
     }
 
-    pub(super) fn paste(&mut self, index: usize, text: &str) -> Result<()> {
-        // Keep the existing grid on failure, but never submit it as the replacement.
-        let previous_failure = std::mem::replace(&mut self.paste_failed, true);
+    pub(super) fn paste(&mut self, index: usize, text: &str, previous_failure: bool) -> Result<()> {
         let words: Vec<_> = text.split_whitespace().collect();
-        if words
-            .iter()
-            .any(|w| w.len() > 8 || !w.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
+        if words.iter().any(|w| !is_valid_word_shape(w)) {
             return Err(WalletError::Mnemonic);
         }
         if let [word] = words.as_slice() {
@@ -183,17 +180,13 @@ impl ImportPhrase {
         } else {
             return Err(WalletError::Mnemonic);
         }
-        self.paste_failed = false;
         Ok(())
     }
 
     pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
-        if self.paste_failed {
-            return Err(WalletError::Mnemonic);
-        }
         let mut phrase = Zeroizing::new(String::with_capacity(self.words.len() * 9));
         for word in &self.words {
-            if word.is_empty() || word.len() > 8 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if !is_valid_word_shape(word) {
                 return Err(WalletError::Mnemonic);
             }
             if !phrase.is_empty() {
@@ -226,7 +219,7 @@ impl ImportPhrase {
         (next > index && next < self.words.len()).then_some(next)
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, paste_failed: &mut bool) {
         let now = Instant::now();
         if self.visible_until.is_some_and(|deadline| now >= deadline) {
             self.visible_until = None;
@@ -271,23 +264,22 @@ impl ImportPhrase {
                 left: (ui.next_widget_position().x - rect.left()).round() as i8,
                 ..CELL_PADDING
             };
-            let before = (self.paste_failed
-                && (ui.memory(|m| m.has_focus(Self::id(i))) || ui.rect_contains_pointer(rect)))
-            .then(|| word.clone());
-            let field = secret_edit(
-                &mut editor,
-                Self::id(i),
-                word,
-                self.visible_until.is_some(),
-                margin,
-            )
-            .labelled_by(label);
+            let (field, before) = track_secret_edit(word, *paste_failed, |buffer| {
+                secret_edit(
+                    &mut editor,
+                    Self::id(i),
+                    buffer,
+                    self.visible_until.is_some(),
+                    margin,
+                )
+                .labelled_by(label)
+            });
             if field.changed() {
-                if word.contains(' ') {
+                if self.words[i].contains(' ') {
                     next = self.split_typed_words(i);
                 }
                 if before.is_some_and(|old| old != self.words[i]) {
-                    self.paste_failed = false;
+                    *paste_failed = false;
                 }
             }
             Some(field)
@@ -298,7 +290,7 @@ impl ImportPhrase {
             set_cursor(ui.ctx(), id, self.words[index].chars().count());
             ui.memory_mut(|m| m.request_focus(id));
         }
-        if self.paste_failed {
+        if *paste_failed {
             theme::footnote_tinted(
                 ui,
                 "Paste failed. Paste the full phrase again or edit a word to continue.",
@@ -482,11 +474,64 @@ pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Op
     }
 }
 
+// egui can report a change on a no-op Backspace or a replacement with the
+// original value. Snapshot only on the first mutation of a failed field and
+// compare after the entire edit, including any word splitting.
+struct TrackedSecretBuffer {
+    value: Zeroizing<String>,
+    before: Option<Zeroizing<String>>,
+}
+
+impl TextBuffer for TrackedSecretBuffer {
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.value.as_str()
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: usize) -> usize {
+        if !text.is_empty() {
+            self.before.get_or_insert_with(|| self.value.clone());
+        }
+        self.value.insert_text(text, char_index)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<usize>) {
+        if !range.is_empty() && range.start < self.value.chars().count() {
+            self.before.get_or_insert_with(|| self.value.clone());
+        }
+        self.value.delete_char_range(range);
+    }
+}
+
+pub(super) fn track_secret_edit(
+    value: &mut Zeroizing<String>,
+    failed: bool,
+    edit: impl FnOnce(&mut dyn TextBuffer) -> egui::Response,
+) -> (egui::Response, Option<Zeroizing<String>>) {
+    if !failed {
+        return (edit(&mut **value), None);
+    }
+    let mut buffer = TrackedSecretBuffer {
+        value: std::mem::take(value),
+        before: None,
+    };
+    let response = edit(&mut buffer);
+    *value = buffer.value;
+    (response, buffer.before)
+}
+
 pub(super) fn secret_field(
     ui: &mut egui::Ui,
     label: &str,
     id: &str,
-    value: &mut String,
+    value: &mut dyn TextBuffer,
 ) -> egui::Response {
     let label = theme::label(ui, label);
     let field = theme::input_frame_ui(ui).show(ui, |ui| {
@@ -499,7 +544,7 @@ pub(super) fn secret_field(
 fn secret_edit(
     ui: &mut egui::Ui,
     id: Id,
-    value: &mut String,
+    value: &mut dyn TextBuffer,
     reveal: bool,
     margin: egui::Margin,
 ) -> egui::Response {
@@ -634,6 +679,82 @@ impl WalletApp {
         if hide {
             self.revealed.clear();
             ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_ui;
+
+    #[test]
+    fn paste_and_assembly_share_word_shape_limits() {
+        let mut phrase = ImportPhrase::default();
+        phrase.paste(0, &"test ".repeat(12), false).unwrap();
+        for (word, valid) in [
+            ("", false),
+            ("a", true),
+            ("Abcdefgh", true),
+            ("abcdefghi", false),
+            ("é", false),
+            ("t3st", false),
+            ("a-b", false),
+        ] {
+            assert_eq!(is_valid_word_shape(word), valid);
+            assert_eq!(phrase.paste(0, word, false).is_ok(), valid);
+            *phrase.words[0] = word.into();
+            assert_eq!(phrase.phrase().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn failed_field_snapshots_only_the_first_real_mutation() {
+        let mut buffer = TrackedSecretBuffer {
+            value: Zeroizing::new("字a".into()),
+            before: None,
+        };
+        buffer.delete_previous_char(CCursor::new(0));
+        buffer.delete_char_range(1..1);
+        buffer.delete_next_char(CCursor::new(2));
+        buffer.insert_text("", 0);
+        assert!(buffer.before.is_none());
+        buffer.delete_char_range(0..1);
+        assert_eq!(buffer.as_str(), "a");
+        buffer.insert_text("字", 0);
+        assert_eq!(buffer.before.as_ref(), Some(&buffer.value));
+        buffer.insert_text("x", 2);
+        assert_ne!(buffer.before.as_ref(), Some(&buffer.value));
+    }
+
+    #[test]
+    fn unchanged_word_after_editing_or_splitting_keeps_paste_failure() {
+        for original in ["", "junk"] {
+            let ctx = test_ui::context();
+            let mut phrase = ImportPhrase::default();
+            *phrase.words[11] = original.into();
+            let mut failed = true;
+            let id = ImportPhrase::id(11);
+            let screen = || test_ui::screen(460., 670.);
+            test_ui::panel(&ctx, screen(), |ui| phrase.show(ui, &mut failed));
+            ctx.memory_mut(|m| m.request_focus(id));
+            set_cursor(&ctx, id, original.len());
+            let mut space = screen();
+            space.events.push(egui::Event::Text(" ".into()));
+            test_ui::panel(&ctx, space, |ui| phrase.show(ui, &mut failed));
+            assert_eq!(phrase.words[11].as_str(), original);
+            assert!(failed);
+
+            let mut undo = screen();
+            undo.events.push(egui::Event::Text("x".into()));
+            test_ui::press(&mut undo, egui::Key::Backspace);
+            test_ui::panel(&ctx, undo, |ui| phrase.show(ui, &mut failed));
+            assert_eq!(phrase.words[11].as_str(), original);
+            assert!(failed);
+            let mut edit = screen();
+            edit.events.push(egui::Event::Text("x".into()));
+            test_ui::panel(&ctx, edit, |ui| phrase.show(ui, &mut failed));
+            assert!(!failed);
         }
     }
 }

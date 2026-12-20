@@ -1,5 +1,5 @@
 use super::{
-    ImportPhrase, WalletApp, WalletSetup,
+    ImportPhrase, WalletApp,
     phrase::{PASSPHRASE_IDS, set_cursor},
 };
 use crate::model::{Result, WalletError};
@@ -38,7 +38,7 @@ fn paste_passphrase(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Paste(Option<isize>),
     Tab { backwards: bool },
@@ -50,8 +50,7 @@ enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct ImportInput {
-    pub(super) failed_passphrases: [bool; 2],
+pub(super) struct ImportInputQueue {
     pending: VecDeque<Input>,
     before: Vec<Command>,
     after: Vec<Command>,
@@ -69,39 +68,50 @@ fn is_press(event: &Event) -> bool {
     )
 }
 
-impl ImportInput {
+impl ImportInputQueue {
     pub(super) fn clear_events(&mut self) {
         self.pending.clear();
         self.before.clear();
         self.after.clear();
     }
 
-    // Merge the two input sources in reverse order. Only key-down and primary
-    // mouse-down have matching positions in the AppKit monitor.
-    fn enqueue(
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.before.is_empty() || !self.after.is_empty()
+    }
+
+    fn take_commands(&mut self) -> (Vec<Command>, bool) {
+        let commands = std::mem::replace(&mut self.before, std::mem::take(&mut self.after));
+        (commands, !self.before.is_empty())
+    }
+
+    // AppKit counts presses from the end and yields newest paste first.
+    // Emit each paste immediately before its next press, after any intervening
+    // text, IME or release events. Only the native positions need reversing.
+    fn order_frame(
         &mut self,
-        raw: &mut egui::RawInput,
+        events: &mut Vec<Event>,
+        mut remaining: usize,
         pastes: impl Iterator<Item = (usize, Option<isize>)>,
-    ) {
-        let mut pastes = pastes.peekable();
-        let mut trailing = 0;
-        let mut batch = Vec::new();
-        for event in raw.events.drain(..).rev() {
-            while let Some((_, revision)) = pastes.next_if(|(n, _)| *n == trailing) {
-                batch.push(Input::Paste(revision));
-            }
+        managed: bool,
+    ) -> bool {
+        let mut pastes = pastes.collect::<Vec<_>>().into_iter().rev().peekable();
+        for event in events.drain(..) {
             if is_press(&event) {
-                trailing += 1;
+                while let Some((_, revision)) = pastes.next_if(|&(n, _)| n >= remaining) {
+                    self.pending.push_back(Input::Paste(revision));
+                }
+                remaining -= 1;
             }
-            batch.push(Input::Widget(event));
+            self.pending.push_back(Input::Widget(event));
         }
-        batch.extend(pastes.map(|(_, revision)| Input::Paste(revision)));
-        self.pending.extend(batch.into_iter().rev());
+        self.pending
+            .extend(pastes.map(|(_, rev)| Input::Paste(rev)));
+        self.dispatch(events, managed)
     }
 
     // egui sees one contiguous run of widget edits per frame. Navigation and
     // paste on either side run in order, never as shared text/paste events.
-    fn dispatch(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, managed: bool) {
+    fn dispatch(&mut self, events: &mut Vec<Event>, managed: bool) -> bool {
         let mut editing = false;
         while let Some(input) = self.pending.pop_front() {
             let command = match input {
@@ -136,11 +146,10 @@ impl ImportInput {
                     );
                     if (edits && !self.after.is_empty()) || (editing && click) {
                         self.pending.push_front(Input::Widget(event));
-                        ctx.request_repaint();
-                        break;
+                        return true;
                     }
                     editing |= edits;
-                    raw.events.push(event);
+                    events.push(event);
                     continue;
                 }
             };
@@ -150,10 +159,11 @@ impl ImportInput {
                 self.before.push(command);
             }
         }
+        false
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Word(usize),
     Password(usize),
@@ -174,6 +184,19 @@ impl Field {
     }
 }
 
+fn tab_target(field: Field, count: usize, backwards: bool) -> Option<Field> {
+    let index = match field {
+        Field::Word(i) => i,
+        Field::Password(i) => count + i,
+    };
+    let target = index.checked_add_signed(if backwards { -1 } else { 1 })?;
+    Field::all(count).nth(target)
+}
+
+fn clamp_word_index(index: usize, count: usize) -> usize {
+    index.min(count - 1)
+}
+
 impl WalletApp {
     fn focused_import_field(&self, ctx: &egui::Context) -> Option<Field> {
         let id = ctx.memory(egui::Memory::focused)?;
@@ -183,26 +206,20 @@ impl WalletApp {
     pub(super) fn order_import_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let managed = self.focused_import_field(ctx).is_some();
         let presses = raw.events.iter().filter(|event| is_press(event)).count();
-        self.import_input
-            .enqueue(raw, self.clipboard_gate.take_pastes(presses));
-        self.import_input.dispatch(ctx, raw, managed);
-    }
-
-    pub(super) fn import_paste_blocked(&self) -> bool {
-        self.setup == WalletSetup::Import
-            && (self.mnemonic.paste_failed
-                || self.import_input.failed_passphrases.contains(&true)
-                || !self.import_input.before.is_empty()
-                || !self.import_input.after.is_empty()
-                || !self.import_input.pending.is_empty())
+        let pastes = self.clipboard_gate.take_pastes(presses);
+        if self
+            .import_input
+            .order_frame(&mut raw.events, presses, pastes, managed)
+        {
+            ctx.request_repaint();
+        }
     }
 
     pub(super) fn apply_import_commands(&mut self, ctx: &egui::Context) {
         // Resolve focus only after egui's begin_pass. Clicks, selection, typing
         // and IME updates must commit before commands that follow them.
-        let input = &mut self.import_input;
-        let commands = std::mem::replace(&mut input.before, std::mem::take(&mut input.after));
-        if !input.before.is_empty() {
+        let (commands, needs_pass) = self.import_input.take_commands();
+        if needs_pass {
             ctx.request_discard("commit import editor state before the next command");
             if !ctx.will_discard() {
                 ctx.request_repaint();
@@ -216,14 +233,7 @@ impl WalletApp {
                 Command::Paste(revision) => self.paste_import(ctx, field, revision),
                 Command::Tab { backwards } => {
                     let count = self.mnemonic.words.len();
-                    let index = match field {
-                        Field::Word(i) => i,
-                        Field::Password(i) => count + i,
-                    };
-                    let target = index
-                        .checked_add_signed(if backwards { -1 } else { 1 })
-                        .and_then(|i| Field::all(count).nth(i));
-                    if let Some(target) = target {
+                    if let Some(target) = tab_target(field, count, backwards) {
                         ctx.memory_mut(|m| m.request_focus(target.id()));
                     } else {
                         // Hand off to the adjacent non-secret widget.
@@ -248,15 +258,14 @@ impl WalletApp {
             .and_then(|revision| self.clipboard.paste_text_at(revision));
         match field {
             Field::Word(index) => {
-                if text
-                    .and_then(|value| self.mnemonic.paste(index, &value))
+                if self
+                    .paste_phrase(index, text.as_ref().ok().map(|s| s.as_str()))
                     .is_err()
                 {
-                    self.mnemonic.paste_failed = true;
                     return;
                 }
                 // Replacing the entire phrase can remove the focused cell.
-                let index = index.min(self.mnemonic.words.len() - 1);
+                let index = clamp_word_index(index, self.mnemonic.words.len());
                 let id = ImportPhrase::id(index);
                 set_cursor(ctx, id, self.mnemonic.words[index].chars().count());
                 if id != field.id() {
@@ -269,10 +278,179 @@ impl WalletApp {
                 } else {
                     &mut self.repeated_passphrase
                 };
-                self.import_input.failed_passphrases[index] = text
-                    .and_then(|text| paste_passphrase(ctx, field.id(), value, &text))
-                    .is_err();
+                let result = text.and_then(|text| paste_passphrase(ctx, field.id(), value, &text));
+                self.import_guard.record_passphrase_paste(index, result);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Command::{Paste, Tab};
+    use Field::{Password, Word};
+    use egui::Modifiers;
+
+    fn key(key: Key, modifiers: Modifiers, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click() -> Event {
+        Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn native_pastes_follow_text_ime_and_releases_between_presses() {
+        let mut queue = ImportInputQueue::default();
+        let mut events = vec![
+            key(Key::A, Modifiers::COMMAND, true),
+            Event::Text("x".into()),
+            Event::Ime(egui::ImeEvent::Commit("字".into())),
+            key(Key::A, Modifiers::COMMAND, false),
+        ];
+        let expected = events.clone();
+        events.push(key(Key::Tab, Modifiers::SHIFT, true));
+        let pastes = [(0, None), (1, Some(3)), (1, Some(2)), (2, Some(1))];
+        assert!(!queue.order_frame(&mut events, 2, pastes.into_iter(), true));
+        assert_eq!(events, expected);
+        assert_eq!(queue.take_commands(), (vec![Paste(Some(1))], true));
+        assert!(queue.has_pending());
+        assert_eq!(
+            queue.take_commands(),
+            (
+                vec![
+                    Paste(Some(2)),
+                    Paste(Some(3)),
+                    Tab { backwards: true },
+                    Paste(None)
+                ],
+                false
+            )
+        );
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn edits_across_clicks_and_deferred_commands_need_separate_frames() {
+        let mut queue = ImportInputQueue::default();
+        let selection = key(Key::A, Modifiers::COMMAND, true);
+        let ime = Event::Ime(egui::ImeEvent::Preedit("x".into()));
+        let mut events = vec![
+            click(),
+            selection.clone(),
+            key(Key::Tab, Modifiers::NONE, true),
+            ime.clone(),
+            click(),
+        ];
+        // The paste is between Cmd+A and Tab. The IME edit must wait for both.
+        assert!(queue.order_frame(&mut events, 4, [(2, Some(7))].into_iter(), false));
+        assert_eq!(events, [click(), selection]);
+        assert_eq!(queue.take_commands(), (vec![], true));
+        events.clear();
+        assert!(queue.order_frame(&mut events, 0, std::iter::empty(), true));
+        assert_eq!(events, [ime]);
+        assert_eq!(
+            queue.take_commands(),
+            (vec![Paste(Some(7)), Tab { backwards: false }], false)
+        );
+        events.clear();
+        assert!(!queue.order_frame(&mut events, 0, std::iter::empty(), true));
+        assert_eq!(events, [click()]);
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn shift_tab_select_all_and_paste_keep_order_across_frame_splits() {
+        for split in 0..4 {
+            let mut queue = ImportInputQueue::default();
+            let mut events = vec![key(Key::Tab, Modifiers::SHIFT, true)];
+            let mut commands = Vec::new();
+            let mut selected = false;
+            let select = key(Key::A, Modifiers::COMMAND, true);
+            for step in 0..3 {
+                if step == 1 {
+                    events.push(select.clone());
+                }
+                if step < 2 && split & (1 << step) == 0 {
+                    continue;
+                }
+                let presses = events.len();
+                let pastes = (step == 2).then_some((0, Some(7)));
+                assert!(!queue.order_frame(&mut events, presses, pastes.into_iter(), true));
+                let (before, again) = queue.take_commands();
+                commands.extend(before);
+                if !events.is_empty() {
+                    assert_eq!(events.as_slice(), std::slice::from_ref(&select));
+                    assert!(!selected);
+                    selected = true;
+                    assert_eq!(commands, [Tab { backwards: true }]);
+                    events.clear();
+                }
+                if again {
+                    let (after, more) = queue.take_commands();
+                    assert!(!more);
+                    commands.extend(after);
+                }
+            }
+            assert!(selected);
+            assert_eq!(commands, [Tab { backwards: true }, Paste(Some(7))]);
+            assert!(!queue.has_pending());
+        }
+    }
+
+    #[test]
+    fn repeated_tabs_cross_fields_and_stop_at_each_boundary() {
+        let mut queue = ImportInputQueue::default();
+        let mut events = [
+            Modifiers::NONE,
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            Modifiers::SHIFT,
+        ]
+        .map(|m| key(Key::Tab, m, true))
+        .to_vec();
+        assert!(!queue.order_frame(&mut events, 4, std::iter::empty(), true));
+        assert_eq!(events, [] as [Event; 0]);
+        let mut field = Word(11);
+        let (commands, again) = queue.take_commands();
+        assert!(!again);
+        let targets: Vec<_> = commands
+            .into_iter()
+            .map(|command| {
+                let Tab { backwards } = command else {
+                    panic!("expected Tab")
+                };
+                field = tab_target(field, 12, backwards).unwrap();
+                field
+            })
+            .collect();
+        assert_eq!(targets, [Password(0), Password(1), Password(0), Word(11)]);
+        assert_eq!(tab_target(Word(0), 12, true), None);
+        assert_eq!(tab_target(Password(1), 12, false), None);
+        assert_eq!(clamp_word_index(23, 12), 11);
+        assert_eq!(clamp_word_index(3, 12), 3);
+    }
+
+    #[test]
+    fn clearing_input_drops_commands_on_both_sides_and_pending_clicks() {
+        let mut queue = ImportInputQueue::default();
+        let mut events = vec![click(), click()];
+        assert!(queue.order_frame(&mut events, 2, [(1, None), (2, Some(1))].into_iter(), false));
+        assert!(queue.has_pending());
+        queue.clear_events();
+        assert!(!queue.has_pending());
+        assert_eq!(queue.take_commands(), (vec![], false));
     }
 }

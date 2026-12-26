@@ -283,12 +283,7 @@ impl WalletApp {
         let verified = matches!(entry.state, State::Verified(_));
         let copied = self.copied.filter(|_| self.clipboard.has_copy());
 
-        let ttl_mins = self.cached_signer_ttl.unwrap_or(0) / 60;
-        let session_value = if ttl_mins == 0 {
-            "Ask every time".to_owned()
-        } else {
-            format!("{ttl_mins} min window")
-        };
+        let session_value = self.authentication.session_label();
 
         theme::group(ui, |ui| {
             if let Some(pk) = &entry.public_key

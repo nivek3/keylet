@@ -340,29 +340,6 @@ impl WalletApp {
         ui.add_space(12.0);
     }
 
-    pub(super) fn open_settings(&mut self) {
-        if self.stage == Stage::Settings {
-            return;
-        }
-        self.wipe_draft();
-        self.message.clear();
-        let mut minutes = |ttl: crate::model::Result<u64>| {
-            if let Ok(seconds) = ttl {
-                (seconds / 60).to_string()
-            } else {
-                self.message = "Unable to read settings. Enter a duration to save.".into();
-                String::new()
-            }
-        };
-        self.authentication_minutes = minutes(self.vault.authentication_ttl());
-        let signer = self.vault.signer_authentication_ttl();
-        if let Ok(ttl) = signer {
-            self.cached_signer_ttl = Some(ttl);
-        }
-        self.signer_authentication_minutes = minutes(signer);
-        self.stage = Stage::Settings;
-    }
-
     fn wallet_controls(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
         let more = theme::more_button(ui);
@@ -456,7 +433,7 @@ impl WalletApp {
             && ui.button("Copy CLI Session Command").clicked()
             && let Some(entry) = self.selected_signer_entry()
         {
-            let code = SignerView::session_command(entry, self.cached_signer_ttl.unwrap_or(0));
+            let code = SignerView::session_command(entry, self.authentication.command_ttl());
             self.copy_public_text("CLI command", &code, COPY_ERROR);
             ui.close();
         }
@@ -727,6 +704,45 @@ mod tests {
         app.search = "missing".into();
         app.step_selection(true);
         assert_eq!(app.selected_wallet.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn signer_duration_and_copied_command_distinguish_unknown_from_zero() {
+        let mut app = super::super::tests::test_app();
+        app.stage = Stage::Signers;
+        app.signers.push(crate::model::SignerSummary {
+            name: "demo".into(),
+            curve: Some(Curve::Ed25519),
+            origin: Some(crate::model::SignerOrigin::Random),
+            ..Default::default()
+        });
+        for (ttl, label, command) in [
+            (None, "Unknown", "--ttl 0"),
+            (Some(0), "Ask every time", "--ttl 0"),
+            (Some(1), "1 sec window", "--ttl 1"),
+            (Some(61), "61 sec window", "--ttl 61"),
+            (Some(300), "5 min window", "--ttl 300"),
+        ] {
+            app.authentication
+                .refresh_signer(ttl.ok_or(crate::model::WalletError::Settings));
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(460., 390.);
+            let out = test_ui::panel(&ctx, screen(), |ui| app.signer_detail(ui));
+            assert!(test_ui::labels(&out).any(|value| value == label), "{ttl:?}");
+            let menu = test_ui::panel(&ctx, screen(), |ui| app.snippet_menu(ui));
+            let mut click = screen();
+            test_ui::click(
+                &mut click,
+                test_ui::text_rect(&menu, "Copy CLI Session Command").center(),
+            );
+            test_ui::panel(&ctx, click, |ui| app.snippet_menu(ui));
+            let code = app.clipboard.paste_text().unwrap();
+            assert_eq!(
+                code.lines().next().unwrap(),
+                format!("keylet signer session demo {command}")
+            );
+            app.clipboard.clear();
+        }
     }
 
     #[test]

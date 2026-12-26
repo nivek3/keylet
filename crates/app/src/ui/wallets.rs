@@ -1,18 +1,63 @@
 use super::{
-    PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
+    Back, PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
     signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
     model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
     theme::{self, ListItem, RowValue},
 };
-use eframe::egui::{self, Align, Frame, Id, Layout, Margin, RichText, ViewportCommand};
+use eframe::egui::{self, Align, Event, Frame, Id, Key, Layout, Margin, RichText, ViewportCommand};
 use std::time::Instant;
 
 pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
+
+fn command_key(event: &Event) -> Option<Key> {
+    match event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.matches_logically(egui::Modifiers::COMMAND) => Some(*key),
+        _ => None,
+    }
+}
+
+fn primary_button_released(event: &Event) -> Option<bool> {
+    match event {
+        Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pressed,
+            ..
+        } => Some(!pressed),
+        _ => None,
+    }
+}
+
+// egui hit-tests the whole pass at the last pointer position. Keep the
+// release position of a completed click, even if the mouse moved before ⌘N.
+pub(super) fn preserve_draft_click(events: &mut Vec<Event>) {
+    let mut after_click = None;
+    for (index, event) in events.iter().enumerate() {
+        if let Some(released) = primary_button_released(event) {
+            after_click = released.then_some(index + 1);
+        }
+        if matches!(command_key(event), Some(Key::N | Key::Comma)) {
+            if let Some(start) = after_click {
+                events
+                    .extract_if(start.., |event| {
+                        matches!(event, Event::PointerMoved(_))
+                            || primary_button_released(event).is_some()
+                    })
+                    .for_each(drop);
+            }
+            break;
+        }
+    }
+}
 
 fn clear_query(search: &mut String) {
     search.clear();
@@ -470,10 +515,10 @@ impl WalletApp {
                     ui.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
                 }
             }
-            if self.stage.previous().is_some()
+            if let Some(destination) = self.stage.back_destination(Back::Toolbar)
                 && theme::navigation_button(ui, "Back", None).clicked()
             {
-                self.navigate_back();
+                self.navigate_back(destination);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(10.0);
@@ -604,23 +649,55 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let shortcut = |key| {
-            ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))
-            })
-        };
-        if shortcut(egui::Key::F) {
+    fn browser_shortcuts(&mut self, ctx: &egui::Context) -> Option<PendingNavigation> {
+        let draft = self.stage.has_draft();
+        let mut find = false;
+        let mut settings = false;
+        let mut add_wallet = false;
+        let mut sidebar_first = false;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                // A sidebar row activates on release. Let it request navigation
+                // before a later shortcut can claim the discard prompt.
+                let accept = !draft || !(settings || add_wallet);
+                if draft
+                    && accept
+                    && let Some(released) = primary_button_released(event)
+                {
+                    sidebar_first = released;
+                }
+                match command_key(event) {
+                    Some(Key::F) => find = true,
+                    Some(Key::Comma) => settings |= accept,
+                    Some(Key::N) => add_wallet |= accept,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if find {
             self.sidebar_visible = true;
             ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
         }
-        if shortcut(egui::Key::Comma) && self.stage != Stage::Fatal {
-            self.request_navigation(PendingNavigation::OpenSettings);
+        if self.stage == Stage::Fatal {
+            return None;
         }
-        if shortcut(egui::Key::N) && self.stage != Stage::Fatal {
-            self.request_navigation(PendingNavigation::AddWallet);
+        for (pressed, target) in [
+            (settings, PendingNavigation::OpenSettings),
+            (add_wallet, PendingNavigation::AddWallet),
+        ] {
+            if pressed {
+                if sidebar_first {
+                    return Some(target);
+                }
+                self.request_navigation(target);
+            }
         }
+        None
+    }
 
+    pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let after_sidebar = self.browser_shortcuts(ctx);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {
@@ -644,9 +721,17 @@ impl WalletApp {
         } else {
             self.sync_search_selection();
         }
+        if let Some(target) = after_sidebar {
+            self.request_navigation(target);
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.canvas))
             .show_inside(ui, |ui| {
+                // A shortcut or sidebar click can open the dialog in this pass,
+                // before egui knows to block Back and the form's Cancel button.
+                if self.pending_navigation.is_some() {
+                    ui.disable();
+                }
                 self.content_toolbar(ui);
                 // The phrase page has its own inline countdown and clear action.
                 let toast_remaining = self
@@ -683,17 +768,10 @@ impl WalletApp {
             });
         // Handle Esc-to-back and Up/Down list stepping after widgets (e.g. search) have consumed Escape.
         if !ctx.wants_keyboard_input() && self.pending_navigation.is_none() {
-            if matches!(
-                self.stage,
-                Stage::Settings
-                    | Stage::ViewPhrase
-                    | Stage::Welcome
-                    | Stage::NewSigner
-                    | Stage::Delete
-                    | Stage::DeleteSigner
-            ) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(destination) = self.stage.back_destination(Back::Escape)
             {
-                self.navigate_back();
+                self.navigate_back(destination);
             } else if matches!(self.stage, Stage::Wallets | Stage::Signers) {
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     self.step_selection(true);

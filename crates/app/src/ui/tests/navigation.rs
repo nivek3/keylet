@@ -1,0 +1,355 @@
+use super::*;
+
+const BACK: egui::Pos2 = egui::pos2(239., 19.);
+
+fn app_frame(
+    app: &mut WalletApp,
+    ctx: &egui::Context,
+    mut input: egui::RawInput,
+) -> egui::FullOutput {
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| {
+        eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+    })
+}
+
+#[test]
+fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
+    let mut app = import_phrase::import_details(Curve::Secp256k1);
+    app.wallets.push(WalletSummary::named("other".into()));
+    let ctx = test_ui::context();
+    let screen = || test_ui::screen(920., 640.);
+    let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
+    draw(&mut app, screen());
+    app.select_wallet("other".into());
+    // The toolbar may still receive a click before the modal's first frame.
+    let mut back = screen();
+    test_ui::click(&mut back, BACK);
+    draw(&mut app, back);
+    assert_eq!(app.stage, Stage::Details);
+    for key in [egui::Key::N, egui::Key::Comma] {
+        let mut input = screen();
+        input
+            .events
+            .push(test_ui::key_event(key, egui::Modifiers::COMMAND));
+        let out = draw(&mut app, input);
+        test_ui::text_rect(&out, "Discard import?");
+        assert!(app.pending_navigation == Some(PendingNavigation::SelectWallet("other".into())));
+    }
+    let mut cancel = screen();
+    test_ui::press(&mut cancel, egui::Key::Escape);
+    draw(&mut app, cancel);
+    assert!(app.pending_navigation.is_none());
+    assert_eq!(app.stage, Stage::Details);
+    assert_eq!(app.name.complete(), Ok("demo"));
+
+    app.select_wallet("other".into());
+    draw(&mut app, screen());
+    let out = draw(&mut app, screen());
+    let mut discard = screen();
+    test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
+    draw(&mut app, discard);
+    assert_eq!(app.stage, Stage::Wallets);
+    assert_eq!(app.selected_wallet.as_deref(), Some("other"));
+    assert!(app.pending_navigation.is_none());
+}
+
+#[test]
+fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
+    enum Action {
+        ClickRow,
+        ClickBlank,
+        MoveToRow,
+        MoveToBlank,
+        Add,
+    }
+    use Action::{Add, ClickBlank, ClickRow, MoveToBlank, MoveToRow};
+
+    for (actions, destination) in [
+        (&[ClickRow, Add][..], Stage::Wallets),
+        (&[Add, ClickRow], Stage::Welcome),
+        (&[ClickRow, Add, ClickBlank], Stage::Wallets),
+        (&[ClickBlank, Add, ClickRow], Stage::Welcome),
+        (&[ClickRow, MoveToBlank, Add], Stage::Wallets),
+        (&[ClickBlank, MoveToRow, Add], Stage::Welcome),
+    ] {
+        let mut app = backup_app(import_phrase::WORDS);
+        app.wallets.push(WalletSummary::named("other".into()));
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(920., 640.);
+        let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
+            // Keep the synthetic backup window out of system secure input.
+            input.focused = false;
+            app_frame(app, &ctx, input)
+        };
+        let out = draw(&mut app, screen());
+        let mut input = screen();
+        let row = test_ui::text_rect(&out, "other").center();
+        let blank = egui::pos2(100., 600.);
+        for action in actions {
+            match action {
+                ClickRow => test_ui::click(&mut input, row),
+                ClickBlank => test_ui::click(&mut input, blank),
+                MoveToRow => input.events.push(Event::PointerMoved(row)),
+                MoveToBlank => input.events.push(Event::PointerMoved(blank)),
+                Add => input
+                    .events
+                    .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND)),
+            }
+        }
+        draw(&mut app, input);
+        let out = draw(&mut app, screen());
+        test_ui::text_rect(&out, "Discard wallet setup?");
+        assert!(app.pending.is_some());
+        let mut discard = screen();
+        test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
+        draw(&mut app, discard);
+        assert!(app.pending.is_none());
+        assert_eq!(app.stage, destination);
+        if destination == Stage::Wallets {
+            assert_eq!(app.selected_wallet.as_deref(), Some("other"));
+        }
+    }
+}
+
+#[test]
+fn first_navigation_shortcut_owns_the_prompt_across_frame_boundaries() {
+    use egui::{Key, Modifiers};
+    for (keys, target) in [
+        ([Key::N, Key::Comma], PendingNavigation::AddWallet),
+        ([Key::Comma, Key::N], PendingNavigation::OpenSettings),
+    ] {
+        for per_frame in [1, 2] {
+            let mut app = import_phrase::import_details(Curve::Secp256k1);
+            let ctx = test_ui::context();
+            for batch in keys.chunks(per_frame) {
+                let mut input = test_ui::screen(920., 640.);
+                test_ui::press(&mut input, Key::N);
+                input.events.extend(
+                    batch
+                        .iter()
+                        .map(|&key| test_ui::key_event(key, Modifiers::COMMAND | Modifiers::SHIFT)),
+                );
+                browser(&mut app, &ctx, input);
+                assert_eq!(app.stage, Stage::Details);
+                assert!(app.pending_navigation.as_ref() == Some(&target), "{keys:?}");
+                assert_eq!(ctx.input(|i| i.num_presses(Key::N)), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn exit_discards_the_unsaved_wallet_and_its_clipboard_copy() {
+    let mut app = backup_app(import_phrase::WORDS);
+    app.clipboard.copy("draft fixture").unwrap();
+    eframe::App::on_exit(&mut app, None);
+    assert!(app.pending.is_none());
+    assert!(app.clipboard.paste_text().is_err());
+}
+
+#[test]
+fn switching_wallets_defers_selection_only_during_setup() {
+    for stage in [
+        Stage::Details,
+        Stage::Secrets,
+        Stage::Reveal,
+        Stage::Backup,
+        Stage::Confirm,
+    ] {
+        let mut app = test_app();
+        app.stage = stage;
+        app.clipboard.copy("draft fixture").unwrap();
+        app.select_wallet("other".into());
+        assert_eq!(app.stage, stage);
+        assert!(app.selected_wallet.is_none());
+        assert!(app.pending_navigation == Some(PendingNavigation::SelectWallet("other".into())));
+        assert!(app.clipboard.paste_text().is_err());
+    }
+
+    for stage in [
+        Stage::Welcome,
+        Stage::Wallets,
+        Stage::Signers,
+        Stage::NewSigner,
+        Stage::DeleteSigner,
+        Stage::Settings,
+        Stage::Success(WalletOutcome::BackupVerified),
+        Stage::Success(WalletOutcome::BackupSkipped),
+        Stage::Success(WalletOutcome::Imported),
+        Stage::ViewPhrase,
+        Stage::Delete,
+        Stage::Fatal,
+    ] {
+        let mut app = test_app();
+        app.stage = stage;
+        app.select_wallet("other".into());
+        assert_eq!(app.selected_wallet.as_deref(), Some("other"), "{stage:?}");
+        assert!(app.pending_navigation.is_none());
+    }
+}
+
+fn browser(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
+    test_ui::padded_panel(ctx, input, 0, |ui| app.wallet_browser(ui, ctx, true))
+}
+
+pub(super) fn click_back(app: &mut WalletApp, ctx: &egui::Context) -> egui::FullOutput {
+    let mut click = test_ui::screen(920., 640.);
+    browser(app, ctx, click.clone());
+    test_ui::click(&mut click, BACK);
+    browser(app, ctx, click)
+}
+
+#[test]
+fn toolbar_steps_back_through_setup_while_escape_leaves_it_alone() {
+    for start in [Stage::Backup, Stage::Confirm] {
+        let mut app = backup_app(import_phrase::WORDS);
+        app.stage = start;
+        if start == Stage::Backup {
+            app.backup_visible_until = Some(Instant::now() + Duration::from_secs(60));
+        } else {
+            app.backup_confirmation.words[0].push_str("fixture");
+        }
+        app.clipboard.copy("draft fixture").unwrap();
+        let ctx = test_ui::context();
+        for (destination, title) in [
+            (Stage::Reveal, "Seed phrase"),
+            (Stage::Secrets, "New wallet"),
+            (Stage::Details, "New wallet"),
+            (Stage::Welcome, "Add to Keylet"),
+        ] {
+            let current = app.stage;
+            let mut input = test_ui::screen(920., 640.);
+            test_ui::press(&mut input, egui::Key::Escape);
+            browser(&mut app, &ctx, input);
+            assert_eq!(app.stage, current);
+
+            let out = click_back(&mut app, &ctx);
+            assert_eq!(app.stage, destination);
+            assert_eq!(labels(&out).filter(|&s| s == title).count(), 1, "{title}");
+            assert!(app.backup_confirmation.words[0].is_empty());
+            assert!(app.backup_visible_until.is_none());
+            assert!(app.clipboard.paste_text().is_err());
+            assert_eq!(
+                app.pending.as_ref().map(PendingWallet::phrase),
+                (destination == Stage::Reveal).then_some(import_phrase::WORDS)
+            );
+        }
+    }
+}
+
+#[test]
+fn opening_discard_and_cancelling_backup_in_one_frame_keeps_the_backup() {
+    let mut app = backup_app(import_phrase::WORDS);
+    let ctx = test_ui::context();
+    let mut input = test_ui::screen(920., 640.);
+    let out = browser(&mut app, &ctx, input.clone());
+    input
+        .events
+        .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND));
+    test_ui::click(&mut input, test_ui::text_rect(&out, "Cancel").center());
+    browser(&mut app, &ctx, input);
+    assert_eq!(app.stage, Stage::Reveal);
+    assert!(app.pending_navigation == Some(PendingNavigation::AddWallet));
+    assert!(app.pending.is_some());
+}
+
+#[test]
+fn toolbar_back_from_import_clears_secrets_and_preserves_the_passphrase_choice() {
+    for no_passphrase in [false, true] {
+        let (mut app, ctx) = import_phrase::import_app();
+        if no_passphrase {
+            import_phrase::click_label(&mut app, &ctx, "No passphrase");
+        } else {
+            import_phrase::type_passphrases(&mut app, &ctx, ["fixture"; 2]);
+        }
+        app.import
+            .paste_phrase(0, Some(import_phrase::WORDS))
+            .unwrap();
+        let mut input = test_ui::screen(920., 740.);
+        let form = browser(&mut app, &ctx, input.clone());
+        test_ui::text_rect(&form, "Import wallet");
+        assert!(!labels(&form).any(|s| s == "demo"));
+        test_ui::click(&mut input, BACK);
+        let out = browser(&mut app, &ctx, input);
+        test_ui::text_rect(&out, "Wallet name");
+        assert_eq!(app.import.passphrase.values(), ["", ""]);
+        assert_eq!(app.import.passphrase.validated().is_ok(), no_passphrase);
+        assert!(app.import.mnemonic.words.iter().all(|word| word.is_empty()));
+    }
+}
+
+#[test]
+fn toolbar_returns_from_auxiliary_pages_and_is_absent_on_top_level_pages() {
+    for stage in [
+        Stage::Settings,
+        Stage::ViewPhrase,
+        Stage::Delete,
+        Stage::Success(WalletOutcome::Imported),
+        Stage::Wallets,
+        Stage::Signers,
+        Stage::Fatal,
+    ] {
+        let mut app = test_app();
+        app.stage = stage;
+        if stage == Stage::Delete {
+            app.confirm_delete(vec!["demo".into()]);
+        }
+        let ctx = test_ui::context();
+        ctx.enable_accesskit();
+        let out = browser(&mut app, &ctx, test_ui::screen(920., 640.));
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let visible = tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Back"));
+        if matches!(stage, Stage::Wallets | Stage::Signers | Stage::Fatal) {
+            assert!(!visible, "{stage:?}");
+        } else {
+            assert!(visible, "{stage:?}");
+            if matches!(stage, Stage::Success(_)) {
+                let mut escape = test_ui::screen(920., 640.);
+                test_ui::press(&mut escape, egui::Key::Escape);
+                browser(&mut app, &ctx, escape);
+                assert_eq!(app.stage, stage);
+            }
+            click_back(&mut app, &ctx);
+            assert_eq!(app.stage, Stage::Wallets, "{stage:?}");
+        }
+    }
+}
+
+#[test]
+fn command_line_import_names_the_wallet_above_the_secret_fields() {
+    let (mut app, ctx) = import_phrase::import_app();
+    app.session = Session::Import;
+    let out = test_ui::panel(&ctx, test_ui::screen(640., 440.), |ui| {
+        app.page_content(ui, &ctx, true);
+    });
+    let title = test_ui::text_rect(&out, "Import wallet");
+    let wallet = test_ui::text_rect(&out, "demo");
+    assert!(title.y_range().contains(wallet.center().y));
+}
+
+#[test]
+fn leaving_signer_deletion_returns_to_signers() {
+    use crate::model::record::{Identity, Policy, Source, State};
+    let mut app = test_app();
+    app.stage = Stage::Signers;
+    app.signers.push(SignerSummary {
+        name: "demo".into(),
+        curve: Some(Curve::Ed25519),
+        public_key: Some(format!("0x{}", "11".repeat(32))),
+        state: State::Verified(Identity {
+            instance: [1; 16],
+            policy: Policy::SignOnly,
+            source: Source::Random,
+        }),
+        ..Default::default()
+    });
+    let ctx = test_ui::context();
+    click_signer_action(&mut app, &ctx, "Delete Signer…");
+    assert_eq!(app.stage, Stage::DeleteSigner);
+    click_back(&mut app, &ctx);
+    assert_eq!(app.stage, Stage::Signers);
+}

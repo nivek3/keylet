@@ -174,7 +174,7 @@ fn only_seed_words_can_be_revealed_and_focus_loss_masks_them() {
     assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
     assert_eq!(app.clipboard.paste_text().unwrap().as_str(), pasted);
     toggle(&mut app, "Show");
-    app.navigate_back();
+    app.navigate_back(Stage::Details);
     assert!(app.import.mnemonic.visible_until.is_none());
 }
 

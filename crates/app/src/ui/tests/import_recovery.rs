@@ -16,7 +16,7 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     queue_paste(&mut app, "pending");
     eframe::App::raw_input_hook(&mut app, &ctx, &mut screen());
     assert!(app.import.has_pending_input());
-    app.navigate_back();
+    app.navigate_back(Stage::Details);
     assert_eq!(app.stage, Stage::Details);
     assert_eq!(app.name.complete().unwrap(), "demo");
     assert_eq!(app.import.passphrase.validated(), Ok(""));

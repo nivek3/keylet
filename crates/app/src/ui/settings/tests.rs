@@ -590,7 +590,10 @@ fn settings_title_stays_aligned_with_the_form_when_an_error_appears() {
         let before = render(&mut app);
         app.message = "Unable to read settings. Enter a duration to save.".into();
         let after = render(&mut app);
-        let left = |out| test_ui::text_rect(out, "Settings").left();
+        let left = |out| {
+            assert_eq!(test_ui::labels(out).filter(|&s| s == "Settings").count(), 1);
+            test_ui::text_rect(out, "Settings").left()
+        };
         assert!(
             (left(&before) - left(&after)).abs() < 1.,
             "{width}: {} -> {}",

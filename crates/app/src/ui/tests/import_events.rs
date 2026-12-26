@@ -389,7 +389,7 @@ fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
         draw(&mut app, &ctx, compose);
         assert_eq!(app.import.has_pending_input(), queued);
         if leave {
-            app.navigate_back();
+            app.navigate_back(Stage::Details);
         } else {
             let mut blur = screen();
             blur.events

@@ -20,6 +20,9 @@ pub const MAX_SIGNER_PAYLOAD_BYTES: usize = 1232;
 /// Size of the prehashed digest a secp256k1 signer signs.
 pub const SECP256K1_DIGEST_BYTES: usize = 32;
 
+/// Maximum length in bytes of a wallet or signer name.
+pub const MAX_WALLET_NAME_LENGTH: usize = 64;
+
 /// Maximum length of a derivation path.
 pub const MAX_DERIVATION_PATH_LENGTH: usize = 128;
 
@@ -127,7 +130,7 @@ pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
 
 /// Check the account name accepted by both the app and the Node bridge.
 pub fn valid_wallet_name(name: &str) -> bool {
-    name.len() <= 64
+    name.len() <= MAX_WALLET_NAME_LENGTH
         && name
             .as_bytes()
             .first()

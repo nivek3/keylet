@@ -519,3 +519,30 @@ fn signer_edit_clearing_search_ends_its_composition_before_a_new_key_commit() {
         test_ui::text_rect(&out, "•••••••");
     }
 }
+
+#[test]
+fn signer_edit_search_background_only_takes_its_own_release() {
+    let ctx = test_ui::context();
+    let mut draw = signer_window(&ctx);
+    draw(screen());
+    let key = ctx
+        .read_response(Id::new("signer-import"))
+        .unwrap()
+        .rect
+        .center();
+    let search = ctx
+        .read_response(Id::new("wallet-search-background"))
+        .unwrap()
+        .rect
+        .left_center()
+        + egui::vec2(4., 0.);
+    let mut input = screen();
+    test_ui::click(&mut input, key);
+    input.events.push(Event::Text("alpha".into()));
+    test_ui::click(&mut input, search);
+    input.events.push(Event::Text("beta".into()));
+    let out = draw(input);
+    test_ui::text_rect(&out, "beta");
+    test_ui::text_rect(&out, "•••••");
+    assert!(!labels(&out).any(|s| s.contains("alpha")));
+}

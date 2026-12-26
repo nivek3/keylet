@@ -56,7 +56,7 @@ impl ImportDraft {
         result
     }
 
-    pub(super) fn show_phrase(&mut self, ui: &mut egui::Ui, edits: &EditorInput) {
+    pub(super) fn show_phrase(&mut self, ui: &mut egui::Ui, edits: &mut EditorInput) {
         let keep = self.mnemonic.header(ui);
         if keep != self.mnemonic.words.len() {
             // Only a manual change can discard part of a phrase. A complete
@@ -71,7 +71,7 @@ impl ImportDraft {
             if filled == 0 {
                 self.mnemonic.words.resize_with(keep, Zeroizing::default);
             } else {
-                self.input.clear_events();
+                self.input.clear_events(edits);
                 self.mnemonic.visible_until = None;
                 self.removal = Some(WordRemoval { keep, filled });
             }
@@ -94,10 +94,10 @@ impl ImportDraft {
         }
     }
 
-    pub(super) fn lose_focus(&mut self) {
+    pub(super) fn lose_focus(&mut self, edits: &mut EditorInput) {
         self.removal = None;
         self.mnemonic.visible_until = None;
-        self.input.clear_events();
+        self.input.clear_events(edits);
     }
 }
 
@@ -180,7 +180,13 @@ fn is_edit(event: &Event) -> bool {
 }
 
 impl WalletInputQueue {
-    fn clear_events(&mut self) {
+    fn clear_events(&mut self, edits: &mut EditorInput) {
+        if let Some(last) = self.pending.iter().rev().find_map(|input| match input {
+            Input::Widget(Event::Ime(ime)) => Some(ime),
+            _ => None,
+        }) {
+            edits.discard_queued_ime(last);
+        }
         self.pending.clear();
         self.before.clear();
         self.after.clear();
@@ -316,6 +322,10 @@ impl WalletApp {
             && raw.focused
             && self.pending_navigation.is_none()
             && !confirming;
+        if !editing {
+            self.import.input.clear_events(&mut self.wallet_edits);
+            self.clipboard_gate.clear_pastes();
+        }
         self.wallet_edits.discard_stale_ime(raw, editing);
         if confirming {
             // Keep modal keyboard navigation, but drop edits and app shortcuts.
@@ -326,8 +336,6 @@ impl WalletApp {
             });
         }
         if !editing {
-            self.import.input.clear_events();
-            self.clipboard_gate.clear_pastes();
             return;
         }
         let importing = self.stage == Stage::Secrets && self.setup == WalletSetup::Import;
@@ -564,7 +572,7 @@ mod tests {
         let mut events = vec![click(), click()];
         assert!(queue.order_frame(&mut events, 2, [(1, None), (2, Some(1))].into_iter(), false));
         assert!(queue.has_pending());
-        queue.clear_events();
+        queue.clear_events(&mut EditorInput::default());
         assert!(!queue.has_pending());
         assert_eq!(queue.take_commands(), (vec![], false));
     }

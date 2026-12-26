@@ -1,4 +1,4 @@
-use super::wallets::{SEARCH_BACKGROUND, SEARCH_ID};
+use super::wallets::{FOCUS_SEARCH, SEARCH_BACKGROUND, SEARCH_ID};
 use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
 
 pub(super) fn find_shortcut(event: &Event) -> bool {
@@ -98,6 +98,7 @@ impl EditorInput {
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.clone().any(|field| field == *id));
+        let background = ctx.read_response(Id::new(SEARCH_BACKGROUND));
         let mut rects = Vec::new();
         if ctx.input(|i| i.pointer.primary_pressed()) {
             for id in fields {
@@ -105,16 +106,29 @@ impl EditorInput {
                     rects.push((id, field.interact_rect));
                 }
             }
-            if let Some(background) = ctx.read_response(Id::new(SEARCH_BACKGROUND)) {
+            if let Some(background) = &background {
                 rects.push((search, background.interact_rect));
             }
         }
-        // The search frame focuses its editor on release. The press can
-        // belong to an earlier pass, before any of this pass's text.
-        let background_clicked = ctx.input(|i| i.pointer.primary_released())
-            && ctx
-                .read_response(Id::new(SEARCH_BACKGROUND))
-                .is_some_and(|bg| bg.clicked());
+        // A click response describes the whole pass. Match the release
+        // over the search frame, never an earlier release in a private field.
+        let search_release = background.filter(egui::Response::clicked).and_then(|bg| {
+            ctx.input(|input| {
+                input.raw.events.iter().rposition(|event| match event {
+                    Event::PointerButton {
+                        pressed: false,
+                        button: egui::PointerButton::Primary,
+                        pos,
+                        ..
+                    } => bg.interact_rect.contains(*pos),
+                    _ => false,
+                })
+            })
+        });
+        // Only the browser consumes Cmd+F. Standalone import has no sidebar.
+        let find = ctx
+            .data(|data| data.get_temp::<bool>(Id::new(FOCUS_SEARCH)))
+            .unwrap_or(false);
         self.route = false;
         let mut click = None;
         ctx.input(|input| {
@@ -137,18 +151,7 @@ impl EditorInput {
                         self.composing
                             .recipient(ime, target, input.raw.events.get(index + 1))
                     }
-                    event
-                        if find_shortcut(event)
-                            || (background_clicked
-                                && matches!(
-                                    event,
-                                    Event::PointerButton {
-                                        pressed: false,
-                                        button: egui::PointerButton::Primary,
-                                        ..
-                                    }
-                                )) =>
-                    {
+                    event if search_release == Some(index) || (find && find_shortcut(event)) => {
                         self.route = true;
                         target = Some(search);
                         click = None;
@@ -206,6 +209,16 @@ impl EditorInput {
             return true;
         }
         false
+    }
+
+    // An undispatched candidate has no editor left to receive its commit.
+    // A completed or cancelled composition needs no guard for the next edit.
+    pub(super) fn discard_queued_ime(&mut self, last: &ImeEvent) {
+        self.composing = if matches!(last, ImeEvent::Preedit(_)) {
+            Composition::Discarded
+        } else {
+            Composition::Idle
+        };
     }
 
     pub(super) fn discard_form(&mut self) {

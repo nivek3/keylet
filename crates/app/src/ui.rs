@@ -302,6 +302,7 @@ impl WalletApp {
 
     fn wipe_draft(&mut self) {
         self.signer_view.clear_import();
+        self.import.lose_focus(&mut self.wallet_edits);
         self.wallet_edits.discard_form();
         self.account_view = accounts::AccountView::default();
         self.revealed.clear();

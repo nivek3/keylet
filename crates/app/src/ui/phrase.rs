@@ -301,9 +301,13 @@ impl ImportPhrase {
                 })
             });
             if field.changed() {
-                if self.words[i].contains(' ') {
-                    // A late commit may finish a word after the user has moved on.
-                    next = self.split_typed_words(i).filter(|_| field.has_focus());
+                // A late commit can finish a different word in the same pass.
+                // Split both, but let only the focused word choose the next cell.
+                if self.words[i].contains(' ')
+                    && let Some(index) = self.split_typed_words(i)
+                    && field.has_focus()
+                {
+                    next = Some(index);
                 }
                 if before.is_some_and(|old| old != self.words[i]) {
                     *paste_failed = false;

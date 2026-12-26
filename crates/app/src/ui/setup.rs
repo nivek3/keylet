@@ -330,13 +330,13 @@ impl WalletApp {
         if focused {
             self.prepare_wallet_editors(ctx);
             if self.setup == WalletSetup::Import {
-                self.import.show_phrase(ui, &self.wallet_edits);
+                self.import.show_phrase(ui, &mut self.wallet_edits);
             }
             self.import
                 .passphrase
                 .show(ui, self.setup, &self.wallet_edits);
         } else {
-            self.import.lose_focus();
+            self.import.lose_focus(&mut self.wallet_edits);
             ui.label("Focus this window to enter wallet secrets.");
         }
         ui.add_space(20.0);

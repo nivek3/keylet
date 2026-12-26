@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::{self, Align, Frame, Id, Layout, Margin, RichText, ViewportCommand};
 use std::time::Instant;
 
-const FOCUS_SEARCH: &str = "focus-wallet-search";
+pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";

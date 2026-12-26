@@ -375,10 +375,19 @@ fn wallet_editor_keeps_private_edits_out_of_search_and_undo() {
 
 #[test]
 fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
-    for leave in [false, true] {
+    for (leave, queued) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut app, ctx) =
             wallet_editor(Stage::Secrets, WalletSetup::Import, ImportPhrase::id(0));
-        draw(&mut app, &ctx, begin_composition());
+        let mut compose = screen();
+        if queued {
+            compose.events.extend([
+                Event::Text("x".into()),
+                test_ui::key_event(Key::Tab, Modifiers::NONE),
+            ]);
+        }
+        compose.events.extend(begin_composition().events);
+        draw(&mut app, &ctx, compose);
+        assert_eq!(app.import.has_pending_input(), queued);
         if leave {
             app.navigate_back();
         } else {
@@ -399,7 +408,10 @@ fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
         ]);
         draw(&mut app, &ctx, late);
         assert_eq!(app.search, "");
-        assert!(app.import.mnemonic.words[0].is_empty());
+        assert_eq!(
+            app.import.mnemonic.words[0].as_str(),
+            if queued && !leave { "x" } else { "" }
+        );
         let mut fresh = begin_composition();
         fresh.events.extend([
             Event::Ime(ImeEvent::Disabled), // cancel
@@ -568,4 +580,46 @@ fn wallet_focus_search_background_release_accepts_fresh_text() {
     draw(&mut app, &ctx, press);
     draw(&mut app, &ctx, release);
     assert_eq!(app.search, "beta");
+}
+
+#[test]
+fn wallet_focus_only_the_active_word_can_advance_after_a_delayed_commit() {
+    let (mut app, ctx) = wallet_editor(Stage::Secrets, WalletSetup::Import, ImportPhrase::id(7));
+    draw(&mut app, &ctx, begin_composition());
+    ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
+    let mut input = screen();
+    input.events.extend([
+        Event::Ime(ImeEvent::Commit("alpha ".into())),
+        Event::Text("beta ".into()),
+    ]);
+    draw(&mut app, &ctx, input);
+    assert_eq!(app.import.mnemonic.words[7].as_str(), "alpha");
+    assert_eq!(app.import.mnemonic.words[0].as_str(), "beta");
+    assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
+}
+
+#[test]
+fn wallet_focus_cli_find_has_no_search_to_receive_input() {
+    let (mut app, ctx) = import_app();
+    app.session = Session::Import;
+    let render = |app: &mut WalletApp, events: Vec<Event>| {
+        let mut input = screen();
+        input.events = events;
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        test_ui::padded_panel(&ctx, input, 16, |ui| app.page_content(ui, &ctx, true));
+    };
+    let id = Id::new("passphrase");
+    render(&mut app, vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    render(
+        &mut app,
+        vec![
+            Event::Text("alpha".into()),
+            test_ui::key_event(Key::F, Modifiers::COMMAND),
+            Event::Text("beta".into()),
+        ],
+    );
+    render(&mut app, vec![Event::Text("gamma".into())]);
+    assert_eq!(app.import.passphrase.values()[0], "alphabetagamma");
+    assert!(ctx.memory(|m| m.has_focus(id)));
 }

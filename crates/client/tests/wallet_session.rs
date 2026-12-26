@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -92,10 +93,31 @@ impl Drop for Fixture {
 
 #[test]
 fn cancelling_a_waiter_leaves_the_active_session_reusable() {
+    check_cancelled_waiter(ResumeWaiter::WhileBusy, 0);
+}
+
+#[test]
+fn cancellation_during_handoff_preserves_the_just_returned_session() {
+    check_cancelled_waiter(ResumeWaiter::AfterRelease, 300);
+}
+
+#[test]
+fn cancellation_during_handoff_prevents_a_duration_change() {
+    check_cancelled_waiter(ResumeWaiter::AfterRelease, 0);
+}
+
+#[derive(Clone, Copy)]
+enum ResumeWaiter {
+    WhileBusy,
+    AfterRelease,
+}
+
+fn check_cancelled_waiter(when: ResumeWaiter, ttl: u64) {
     let fixture = Fixture::new();
     let helper = &fixture.helper;
     let cancel = AtomicBool::new(false);
     let (queued, waiting) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
     let (done, result) = mpsc::channel();
     thread::scope(|scope| {
         let active = scope.spawn(|| request(helper, 300, || false));
@@ -108,27 +130,56 @@ fn cancelling_a_waiter_leaves_the_active_session_reusable() {
             thread::sleep(Duration::from_millis(5));
         }
 
-        scope.spawn(|| {
-            let start = Instant::now();
-            let response = request(helper, 0, || {
-                // Signal a poll well after the initial discovery checks.
-                if start.elapsed() >= Duration::from_millis(30) {
-                    queued.send(()).unwrap();
+        let cancelled = &cancel;
+        scope.spawn(move || {
+            let checks = Cell::new(0);
+            let response = request(helper, ttl, || {
+                // Skip both discovery checks and the initial attempt to acquire
+                // the busy session. Pause a later queue poll with a stale answer.
+                checks.set(checks.get() + 1);
+                let sampled = cancelled.load(Ordering::Acquire);
+                if !sampled && checks.get() > 3 {
+                    queued.send(()).expect("announce waiter");
+                    paused.recv_timeout(LIMIT).expect("resume queue poll");
                 }
-                cancel.load(Ordering::Acquire)
+                sampled
             });
-            done.send(response).unwrap();
+            done.send(response).expect("deliver waiter result");
         });
-        let observed = waiting.recv_timeout(LIMIT);
+        waiting.recv_timeout(LIMIT).expect("observe queue poll");
         cancel.store(true, Ordering::Release);
-        let before_release = result.recv_timeout(Duration::from_millis(500));
-        fixture.release();
-        active.join().unwrap().unwrap();
-        assert_eq!(before_release, Ok(Err(WalletError::Cancelled.into())));
-        observed.unwrap();
+        let finish_active = || {
+            fixture.release();
+            active
+                .join()
+                .expect("active thread")
+                .expect("active request");
+        };
+        let resume_waiter = || {
+            resume.send(()).expect("resume waiter");
+            assert_eq!(
+                result.recv_timeout(Duration::from_millis(500)),
+                Ok(Err(WalletError::Cancelled.into())),
+                "waiter must cancel promptly"
+            );
+        };
+        match when {
+            ResumeWaiter::WhileBusy => {
+                resume_waiter();
+                finish_active();
+            }
+            ResumeWaiter::AfterRelease => {
+                finish_active();
+                resume_waiter();
+            }
+        }
     });
-    request(helper, 300, || false).unwrap();
-    assert_eq!(fixture.history(), "start helper 300\nrequest\nrequest\n");
+    request(helper, 300, || false).expect("subsequent request");
+    assert_eq!(
+        fixture.history(),
+        "start helper 300\nrequest\nrequest\n",
+        "cancelled waiter must preserve the session"
+    );
 }
 
 #[test]

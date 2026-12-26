@@ -151,8 +151,11 @@ fn unlock(
     cancelled: impl Fn() -> bool,
 ) -> BridgeResult<KeyPair> {
     let mut lease = SessionLease::acquire(&cancelled)?;
-    // Only a successful request returns a session. On error or unwind the
-    // local process is reaped before the lease wakes the next caller.
+    // The last poll may predate the handoff. Check before taking or replacing
+    // the previous caller's healthy session so cancellation returns it intact.
+    helper::check_cancelled(&cancelled)?;
+    // Once taken, only put the session back on success. On error or unwind
+    // the local process is reaped before the lease wakes the next caller.
     let mut session = lease.take_or_start(helper, selection.authentication_ttl, &cancelled)?;
     let key = session.read_key(selection, helper::TIMEOUT, cancelled)?;
     lease.reusable = Some(session);
@@ -509,12 +512,7 @@ mod tests {
 
     #[test]
     fn wallet_rechecks_cancellation_before_launch() {
-        let checked = Cell::new(false);
-        let result = unlock(
-            Path::new("/dev/null/not-an-executable"),
-            &ed_selection(),
-            || checked.replace(true),
-        );
+        let result = AppSession::start(Path::new("/dev/null/not-an-executable"), 300, &|| true);
         assert_eq!(result.err(), Some(WalletError::Cancelled.into()));
     }
 

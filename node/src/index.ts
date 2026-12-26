@@ -96,9 +96,12 @@ const MAX_SIGNER_PAYLOAD_BYTES = 1232;
 
 function payloadHex(payload: unknown): string {
   if (isUint8Array(payload)) {
-    const size = payload.byteLength;
+    // Read and copy the actual view, even if a subclass shadows its metadata.
+    const size = Reflect.get(Uint8Array.prototype, 'byteLength', payload);
     if (size >= 1 && size <= MAX_SIGNER_PAYLOAD_BYTES) {
-      return `0x${Buffer.from(payload.buffer, payload.byteOffset, size).toString('hex')}`;
+      const bytes = Buffer.alloc(size);
+      bytes.set(payload);
+      return `0x${bytes.toString('hex')}`;
     }
   } else if (
     typeof payload === 'string' &&

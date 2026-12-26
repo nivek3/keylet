@@ -47,13 +47,17 @@ pub(crate) fn click(input: &mut RawInput, pos: egui::Pos2) {
 }
 
 pub(crate) fn press(input: &mut RawInput, key: egui::Key) {
-    input.events.push(egui::Event::Key {
+    input.events.push(key_event(key, egui::Modifiers::NONE));
+}
+
+pub(crate) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
         key,
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+        modifiers,
+    }
 }
 
 pub(crate) fn labels(out: &FullOutput) -> impl Iterator<Item = &str> {

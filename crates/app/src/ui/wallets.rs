@@ -255,7 +255,7 @@ impl WalletApp {
             return;
         }
         let entry = &self.account_view.cached;
-        if self.name != entry.name {
+        if self.name.complete() != Ok(entry.name.as_str()) {
             self.revealed.clear();
         }
         theme::detail_header(ui, ListItem::Wallet(&entry.name), "Ethereum and Solana");
@@ -317,8 +317,9 @@ impl WalletApp {
             self.message = self.copy_wallet_address(&request, label);
         }
         if show_phrase {
-            self.name.clone_from(&self.account_view.cached.name);
-            self.selected_wallet = Some(self.name.clone());
+            let entry = &self.account_view.cached;
+            self.name = entry.name.as_str().into();
+            self.selected_wallet = Some(entry.name.clone());
             self.wipe_draft();
             self.message.clear();
             self.stage = Stage::ViewPhrase;

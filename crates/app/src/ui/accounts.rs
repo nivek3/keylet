@@ -5,7 +5,7 @@ use crate::{
     model::{
         Curve, ETH_DERIVATION_PATH, KeyRequest, Result, WalletError, WalletSummary, account_path,
     },
-    theme,
+    theme::{self, PublicInput},
 };
 use eframe::egui;
 
@@ -30,8 +30,8 @@ pub(super) struct AccountView {
     mode: AccountsViewMode,
     selected_cached_index: u32,
     full_path: bool,
-    index: String,
-    path: String,
+    index: PublicInput,
+    path: PublicInput,
     /// Public addresses cached for this wallet's first account indices.
     pub(super) cached: WalletSummary,
     /// The address most recently copied from this row.
@@ -80,12 +80,13 @@ impl AccountView {
             }
             AccountsViewMode::Custom if self.full_path => None,
             AccountsViewMode::Custom => {
-                if self.index.len() > MAX_INDEX_DIGITS
-                    || !self.index.bytes().all(|byte| byte.is_ascii_digit())
+                let index = self.index.complete()?;
+                if index.len() > MAX_INDEX_DIGITS
+                    || !index.bytes().all(|byte| byte.is_ascii_digit())
                 {
                     return Err(WalletError::Input);
                 }
-                let index = self.index.parse::<u32>().map_err(|_| WalletError::Input)?;
+                let index = index.parse::<u32>().map_err(|_| WalletError::Input)?;
                 if index >= 0x8000_0000 {
                     return Err(WalletError::Input);
                 }
@@ -95,7 +96,10 @@ impl AccountView {
         let request = KeyRequest {
             name: self.cached.name.clone(),
             curve: self.curve,
-            path: index.map_or_else(|| self.path.clone(), |i| account_path(self.curve, i)),
+            path: match index {
+                Some(i) => account_path(self.curve, i),
+                None => self.path.complete()?.to_owned(),
+            },
         };
         request.validate()?;
         Ok(AccountSelection {
@@ -125,16 +129,10 @@ impl AccountView {
             "Account index"
         };
         let request = theme::form_row(ui, label, |ui| {
-            // Keep an overflow character so validation never accepts a truncated prefix.
             let field = if self.full_path {
-                theme::text_field(
-                    ui,
-                    &mut self.path,
-                    wallet_crypto::MAX_DERIVATION_PATH_LENGTH + 1,
-                    f32::INFINITY,
-                )
+                theme::text_field(ui, &mut self.path, f32::INFINITY)
             } else {
-                theme::text_field(ui, &mut self.index, MAX_INDEX_DIGITS + 1, 96.0)
+                theme::text_field(ui, &mut self.index, 96.0)
             };
             if network.changed() || mode.changed() || field.changed() {
                 self.message.clear();
@@ -234,10 +232,10 @@ impl AccountView {
             let row_label = format!("Account {index}");
             if theme::address_row(ui, &row_label, address, is_copied).clicked() {
                 self.selected_cached_index = index;
-                self.index = index.to_string();
+                self.index = index.to_string().into();
                 clicked = self.request().ok();
                 if let Some(request) = &clicked {
-                    self.path.clone_from(&request.path);
+                    self.path = request.path.as_str().into();
                 }
             }
         }
@@ -303,7 +301,7 @@ impl AccountView {
         });
         let path = clicked?;
         self.full_path = true;
-        self.path.clone_from(path);
+        self.path = path.as_str().into();
         self.request().ok()
     }
 
@@ -322,7 +320,7 @@ impl AccountView {
                     72.0,
                 );
                 if self.curve != prev {
-                    self.path = account_path(self.curve, 0);
+                    self.path = account_path(self.curve, 0).into();
                     self.message.clear();
                 }
             }
@@ -477,6 +475,43 @@ mod tests {
     }
 
     #[test]
+    fn partial_corrections_cannot_copy_or_generate_snippets_for_a_shorter_account() {
+        use egui::{Event, Key, Modifiers};
+        let path = format!("m{}/10'", "/0'".repeat(41));
+        for (full_path, valid, expected) in [
+            (false, "2147483647", "m/44'/60'/0'/0/2147483647"),
+            (true, path.as_str(), path.as_str()),
+        ] {
+            for corrected in [false, true] {
+                let mut view = custom_view();
+                view.full_path = full_path;
+                let field = if full_path {
+                    view.curve = Curve::Ed25519;
+                    view.path = crate::model::SOL_DERIVATION_PATH.into();
+                    crate::model::SOL_DERIVATION_PATH
+                } else {
+                    "0"
+                };
+                let mut events = vec![
+                    test_ui::key_event(Key::A, Modifiers::COMMAND),
+                    Event::Paste(format!("{valid}89")),
+                    test_ui::key_event(Key::Backspace, Modifiers::NONE),
+                ];
+                if corrected {
+                    events.push(test_ui::key_event(Key::Backspace, Modifiers::NONE));
+                }
+                let (_, action) = edit_with_events(&mut view, field, events);
+                assert_eq!(
+                    action.as_ref().map(|r| r.path.as_str()),
+                    corrected.then_some(expected)
+                );
+                assert_eq!(view.snippet(Sdk::Node).is_some(), corrected);
+                assert_eq!(view.snippet(Sdk::Python).is_some(), corrected);
+            }
+        }
+    }
+
+    #[test]
     fn pasted_index_cannot_be_truncated_to_another_account() {
         for (text, valid) in [
             ("2147483647", true),
@@ -485,19 +520,18 @@ mod tests {
             ("000000000012345", false),
         ] {
             let mut view = custom_view();
-            let select_all = egui::Event::Key {
-                key: egui::Key::A,
-                pressed: true,
-                repeat: false,
-                physical_key: None,
-                modifiers: egui::Modifiers::COMMAND,
-            };
+            let select_all = test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND);
             let (_, action) = edit_with_events(
                 &mut view,
                 "0",
                 vec![select_all, egui::Event::Paste(text.into())],
             );
-            assert_eq!(action.is_some(), valid, "{text} became {}", view.index);
+            assert_eq!(
+                action.is_some(),
+                valid,
+                "{text} became {}",
+                view.index.complete().unwrap()
+            );
             assert_eq!(view.can_snippet(), valid);
             assert_eq!(view.snippet(Sdk::Node).is_some(), valid);
             assert_eq!(view.snippet(Sdk::Python).is_some(), valid);
@@ -574,7 +608,7 @@ mod tests {
                 let mut edit = screen();
                 test_ui::press(&mut edit, egui::Key::Backspace);
                 draw(&mut view, edit);
-                assert_eq!(view.index, "");
+                assert_eq!(view.index.complete().unwrap(), "");
                 assert!(!view.can_snippet());
                 assert!(view.snippet(Sdk::Node).is_none());
                 assert!(view.snippet(Sdk::Python).is_none());
@@ -662,7 +696,10 @@ mod tests {
         let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
         let mut view = custom_view();
         view.set_cached(summary.clone());
-        assert_eq!((view.curve, view.index.as_str()), (Curve::Secp256k1, "0"));
+        assert_eq!(
+            (view.curve, view.index.complete().unwrap()),
+            (Curve::Secp256k1, "0")
+        );
         for (curve, index, expected) in [
             (
                 Curve::Secp256k1,
@@ -688,7 +725,7 @@ mod tests {
         }
         view.curve = Curve::Ed25519;
         // Beyond the cached range or off the standard path, the key must be read.
-        view.index = (crate::model::CACHED_ACCOUNTS).to_string();
+        view.index = (crate::model::CACHED_ACCOUNTS).to_string().into();
         assert!(view.known_address().is_none());
         view.full_path = true;
         view.path = "m/44'/501'/0'/1'".into();
@@ -773,7 +810,7 @@ mod tests {
         view.message = "Address copied.".into();
         view.set_cached(WalletSummary::named("second".into()));
         assert_eq!(view.request().unwrap().name, "second");
-        assert_eq!(view.index, "0");
+        assert_eq!(view.index.complete().unwrap(), "0");
         assert!(view.known_address().is_none());
         assert_eq!(view.message, "");
     }

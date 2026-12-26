@@ -61,25 +61,37 @@ fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
         };
         let (out, _) = draw(&mut auth, screen());
         let position = test_ui::text_rect(&out, field).center();
-        for text in [
-            format!("{}15", "0".repeat(19)),
-            format!("{:<25}x", "15"),
-            "307445734561825861".into(),
-            "307445734561825860".into(),
+        for (text, correction) in [
+            (
+                format!("{}15x", "0".repeat(19)),
+                Some(egui::Modifiers::NONE),
+            ),
+            (
+                format!("15 {}", "x".repeat(64 * 1024)),
+                Some(egui::Modifiers::ALT),
+            ),
+            (format!("{}15", "0".repeat(19)), None),
+            (format!("{:<25}x", "15"), None),
+            ("307445734561825861".into(), None),
+            ("307445734561825860".into(), None),
         ] {
             let mut click = screen();
             test_ui::click(&mut click, position);
             draw(&mut auth, click);
             let mut input = screen();
-            input.events.push(egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::COMMAND,
-            });
+            input
+                .events
+                .push(test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND));
             input.events.push(egui::Event::Paste(text.clone()));
-            draw(&mut auth, input);
+            if let Some(modifiers) = correction {
+                input
+                    .events
+                    .push(test_ui::key_event(egui::Key::Backspace, modifiers));
+            }
+            let (edited, _) = draw(&mut auth, input);
+            if correction == Some(egui::Modifiers::ALT) {
+                test_ui::text_rect(&edited, "15 ");
+            }
             let (out, _) = draw(&mut auth, screen());
             let mut click = screen();
             test_ui::click(&mut click, test_ui::text_rect(&out, "Save").center());
@@ -96,6 +108,201 @@ fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
     }
 }
 
+fn minute_form<'a>(
+    ctx: &'a egui::Context,
+    store: &'a Store,
+) -> impl Fn(&mut AuthenticationReuse, Vec<egui::Event>) -> egui::FullOutput + 'a {
+    |auth, events| {
+        let mut input = test_ui::screen(460., 440.);
+        input.events = events;
+        input.predicted_dt = 1.0;
+        test_ui::padded_panel(ctx, input, 16, |ui| {
+            assert!(auth.show(ui, store).is_none());
+        })
+    }
+}
+
+#[test]
+fn arrow_selection_never_redirects_an_edit_to_the_other_duration() {
+    use egui::{Event, Key, Modifiers};
+    for (target, arrow, node, signer) in [
+        ("88", Key::ArrowUp, 77, 5),
+        ("77", Key::ArrowDown, 5, 88),
+        ("88", Key::ArrowLeft, 77, 85),
+        ("77", Key::ArrowRight, 57, 88),
+    ] {
+        for same_frame in [true, false] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let rect = test_ui::text_rect(&draw(&mut auth, vec![]), target);
+            let mut click = egui::RawInput::default();
+            test_ui::click(
+                &mut click,
+                if target == "88" {
+                    rect.right_center()
+                } else {
+                    rect.left_center()
+                },
+            );
+            if !same_frame {
+                draw(&mut auth, std::mem::take(&mut click.events));
+            }
+            click
+                .events
+                .push(test_ui::key_event(arrow, Modifiers::SHIFT));
+            draw(&mut auth, click.events);
+            draw(&mut auth, vec![Event::Text("5".into())]);
+            auth.save(&store).unwrap();
+            assert_eq!(
+                store.writes.take(),
+                [("node", node * 60), ("signer", signer * 60)],
+                "{arrow:?}, same frame: {same_frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reverse_selection_must_not_save_the_ime_candidate_after_a_long_commit() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+    for focus_with_preedit in [false, true] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let initial = draw(&mut auth, vec![]);
+        let mut focus = egui::RawInput::default();
+        test_ui::click(
+            &mut focus,
+            test_ui::text_rect(&initial, "88").right_center(),
+        );
+        if !focus_with_preedit {
+            draw(&mut auth, std::mem::take(&mut focus.events));
+        }
+        focus.events.extend([
+            test_ui::key_event(Key::ArrowLeft, Modifiers::SHIFT),
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("15".into())),
+        ]);
+        draw(&mut auth, focus.events);
+        draw(
+            &mut auth,
+            vec![
+                Event::Ime(ImeEvent::Disabled),
+                Event::Ime(ImeEvent::Commit("5".repeat(64 * 1024))),
+                Event::Ime(ImeEvent::Disabled),
+            ],
+        );
+        draw(
+            &mut auth,
+            vec![test_ui::key_event(Key::Backspace, Modifiers::NONE)],
+        );
+        assert!(auth.save(&store).is_err());
+        // Cancelling a candidate over a full selection is not a replacement.
+        draw(
+            &mut auth,
+            vec![
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("3".into())),
+                Event::Ime(ImeEvent::Disabled),
+            ],
+        );
+        assert!(auth.save(&store).is_err());
+        assert!(store.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn ime_can_commit_a_short_duration_after_a_long_candidate() {
+    use egui::{Event, ImeEvent};
+    let mut store = Store::new();
+    store.signer = Ok(60);
+    let mut auth = AuthenticationReuse::default();
+    auth.open(&store);
+    let ctx = test_ui::context();
+    let draw = minute_form(&ctx, &store);
+    let initial = draw(&mut auth, vec![]);
+    let mut focus = egui::RawInput::default();
+    test_ui::click(&mut focus, test_ui::text_rect(&initial, "1").right_center());
+    draw(&mut auth, focus.events);
+    draw(
+        &mut auth,
+        vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("a".repeat(1024))),
+        ],
+    );
+    assert_eq!(auth.signer_minutes.complete(), Ok("1"));
+    let commit = vec![
+        Event::Ime(ImeEvent::Commit("5".into())),
+        Event::Ime(ImeEvent::Disabled),
+    ];
+    draw(&mut auth, commit.clone());
+    ctx.input(|input| assert_eq!(input.events, commit));
+    assert_eq!(auth.save(&store), Ok(()));
+    assert_eq!(store.writes.take(), [("node", 4620), ("signer", 900)]);
+}
+
+#[test]
+fn undo_cannot_restore_a_dropped_suffix_as_a_complete_duration() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+    let store = Store::new();
+    let mut auth = AuthenticationReuse::default();
+    auth.open(&store);
+    let ctx = test_ui::context();
+    let draw = minute_form(&ctx, &store);
+    let initial = draw(&mut auth, vec![]);
+    let mut focus = egui::RawInput::default();
+    test_ui::click(&mut focus, test_ui::text_rect(&initial, "88").center());
+    draw(&mut auth, focus.events);
+
+    let select_all = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+    let undo = || test_ui::key_event(Key::Z, Modifiers::COMMAND);
+    draw(
+        &mut auth,
+        vec![select_all(), Event::Text("9".into()), undo()],
+    );
+    assert_eq!(auth.signer_minutes.complete(), Ok("88"));
+
+    draw(
+        &mut auth,
+        vec![
+            select_all(),
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Commit(format!("15 {}", "a".repeat(64 * 1024)))),
+            Event::Ime(ImeEvent::Disabled),
+        ],
+    );
+    let partial = draw(
+        &mut auth,
+        vec![test_ui::key_event(Key::Backspace, Modifiers::ALT)],
+    );
+    test_ui::text_rect(&partial, "15 ");
+    let badge = test_ui::text_rect(&partial, "!").center();
+    let has_hint = |out| test_ui::labels(out).any(|text| text.contains("Clear or replace"));
+    assert!(!has_hint(&partial));
+    draw(&mut auth, vec![Event::PointerMoved(badge)]);
+    draw(&mut auth, vec![]);
+    assert!(has_hint(&draw(&mut auth, vec![])));
+    draw(&mut auth, vec![undo()]);
+    assert!(auth.save(&store).is_err());
+    assert!(store.writes.borrow().is_empty());
+    assert_eq!(auth.command_ttl(), 5280);
+
+    let corrected = draw(
+        &mut auth,
+        vec![select_all(), Event::Paste("3".into()), undo()],
+    );
+    assert!(!test_ui::labels(&corrected).any(|text| text == "!"));
+    assert_eq!(auth.save(&store), Ok(()));
+    assert_eq!(store.writes.take(), [("node", 4620), ("signer", 180)]);
+}
+
 #[test]
 fn loading_a_failed_read_clears_a_previously_known_signer() {
     let mut auth = AuthenticationReuse::default();
@@ -107,8 +314,8 @@ fn loading_a_failed_read_clears_a_previously_known_signer() {
         auth.open(&store),
         "Unable to read settings. Enter a duration to save."
     );
-    assert_eq!(auth.node_minutes, "77");
-    assert_eq!(auth.signer_minutes, "");
+    assert_eq!(auth.node_minutes.complete().unwrap(), "77");
+    assert_eq!(auth.signer_minutes.complete().unwrap(), "");
     assert_eq!(auth.session_label(), "Unknown");
     assert_eq!(auth.command_ttl(), 0);
 }
@@ -125,8 +332,8 @@ fn partial_save_reports_both_settings_and_adopts_readback_before_retry() {
         "Node auth saved. Current duration is 77 min. Signer auth save failed. Current duration is 5 min."
     );
     assert_eq!(store.writes.take(), [("node", 4620), ("signer", 5280)]);
-    assert_eq!(auth.node_minutes, "77");
-    assert_eq!(auth.signer_minutes, "5");
+    assert_eq!(auth.node_minutes.complete().unwrap(), "77");
+    assert_eq!(auth.signer_minutes.complete().unwrap(), "5");
     assert_eq!(auth.command_ttl(), 300);
     assert_eq!(auth.session_label(), "5 min window");
 
@@ -138,8 +345,8 @@ fn partial_save_reports_both_settings_and_adopts_readback_before_retry() {
         "Node auth save failed. Current duration is 0 min. Signer auth save skipped. Current duration is unknown."
     );
     assert_eq!(store.writes.take(), [("node", 4620)]);
-    assert_eq!(auth.node_minutes, "0");
-    assert_eq!(auth.signer_minutes, "");
+    assert_eq!(auth.node_minutes.complete().unwrap(), "0");
+    assert_eq!(auth.signer_minutes.complete().unwrap(), "");
     assert_eq!(auth.command_ttl(), 0);
     assert_eq!(auth.session_label(), "Unknown");
 
@@ -158,15 +365,15 @@ fn non_minute_seconds_are_never_rounded_into_a_valid_draft() {
     store.signer = Ok(61);
     assert!(auth.open(&store).contains("Enter whole minutes"));
     assert_eq!(auth.command_ttl(), 61);
-    assert_eq!(auth.signer_minutes, "");
+    assert_eq!(auth.signer_minutes.complete().unwrap(), "");
     assert!(auth.save(&store).is_err());
     assert!(store.writes.borrow().is_empty());
 
     store.node = Err(WalletError::Settings);
     store.signer = Ok(0);
     assert!(auth.open(&store).contains("Unable to read settings"));
-    assert_eq!(auth.node_minutes, "");
-    assert_eq!(auth.signer_minutes, "0");
+    assert_eq!(auth.node_minutes.complete().unwrap(), "");
+    assert_eq!(auth.signer_minutes.complete().unwrap(), "0");
     assert_eq!(auth.session_label(), "Ask every time");
 }
 

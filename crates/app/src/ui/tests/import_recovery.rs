@@ -18,7 +18,7 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     assert!(app.import.has_pending_input());
     app.navigate_back();
     assert_eq!(app.stage, Stage::Details);
-    assert_eq!(app.name, "demo");
+    assert_eq!(app.name.complete().unwrap(), "demo");
     assert_eq!(app.import.passphrase.validated(), Ok(""));
     assert_eq!(app.import.passphrase.values(), ["", ""]);
     assert_eq!(app.import.mnemonic.words.len(), 12);
@@ -76,9 +76,9 @@ fn filled_import() -> (WalletApp, egui::Context) {
 #[test]
 fn expected_identifier_mismatch_allows_retry_without_reentering_secrets() {
     let (mut app, _ctx) = filled_import();
-    app.expected = format!("0x{}", "00".repeat(20));
+    app.expected = format!("0x{}", "00".repeat(20)).into();
     assert_eq!(app.prepare_wallet().err(), Some(WalletError::Address));
-    app.expected.clear();
+    app.expected = PublicInput::default();
     assert_eq!(app.prepare_wallet().unwrap().passphrase, "old");
 }
 

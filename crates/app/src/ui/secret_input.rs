@@ -1,14 +1,12 @@
 use crate::model::{MAX_SECRET_BYTES, Result, WalletError};
 use eframe::egui::{
-    Event, Id, ImeEvent, Response, TextBuffer, TextEdit, Ui,
+    Id, Response, TextBuffer, TextEdit, Ui,
     util::undoer::{Settings, Undoer},
 };
 use zeroize::{Zeroize, Zeroizing};
 
 // Keep room for a final UTF-8 character so a one-character overflow is editable.
 const CAPACITY: usize = MAX_SECRET_BYTES + char::MAX.len_utf8();
-
-pub(super) const INCOMPLETE_INPUT: &str = "Input too long. Clear or replace this entire field.";
 
 #[derive(Default, Zeroize)]
 pub(super) struct SecretInput {
@@ -94,34 +92,8 @@ pub(super) fn secret_input_field(
     }));
     state.store(ui.ctx(), field_id);
 
-    // egui can collapse a composition selection on focus changes and discard
-    // the commit. Feed only committed text through the normal editing path,
-    // moving strings back afterwards so other widgets see the original events.
-    let mut ime = Vec::new();
-    ui.input_mut(|input| {
-        for (index, event) in input.events.iter_mut().enumerate() {
-            let text = match event {
-                Event::Ime(ImeEvent::Commit(text)) => std::mem::take(text),
-                Event::Ime(_) => String::new(),
-                _ => continue,
-            };
-            ime.push((index, std::mem::replace(event, Event::Text(text))));
-        }
-    });
     // SecretInput must see the entire insertion before egui can truncate it.
-    let response = super::phrase::secret_field(ui, label, id, value, usize::MAX);
-    if !ime.is_empty() {
-        ui.input_mut(|input| {
-            for (index, mut original) in ime {
-                let slot = &mut input.events[index];
-                if let (Event::Ime(ImeEvent::Commit(commit)), Event::Text(text)) =
-                    (&mut original, &mut *slot)
-                {
-                    *commit = std::mem::take(text);
-                }
-                *slot = original;
-            }
-        });
-    }
-    response
+    crate::theme::with_ime_commits(ui, |ui| {
+        super::phrase::secret_field(ui, label, id, value, usize::MAX)
+    })
 }

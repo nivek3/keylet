@@ -1,5 +1,5 @@
 use super::phrase::{set_cursor, track_secret_edit};
-use super::secret_input::{INCOMPLETE_INPUT, SecretInput, secret_input_field};
+use super::secret_input::{SecretInput, secret_input_field};
 use crate::{
     model::{MAX_SECRET_BYTES, Result, WalletError, WalletSetup, check_passphrase},
     theme,
@@ -62,7 +62,7 @@ impl PassphraseDraft {
                 field.paste_failed = false;
             }
             if field.value.complete().is_err() {
-                theme::footnote_tinted(ui, INCOMPLETE_INPUT, theme::palette(ui).danger_ink);
+                theme::footnote_tinted(ui, theme::INCOMPLETE_INPUT, theme::palette(ui).danger_ink);
             }
             if importing && field.paste_failed {
                 theme::footnote_tinted(

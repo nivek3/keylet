@@ -85,7 +85,10 @@ impl WalletApp {
                 if index_failed {
                     let _ = writeln!(std::io::stderr(), "{DELETE_INDEX_WARNING}");
                 }
-                let output = crate::emit(&serde_json::json!({"name":self.name}));
+                let output = self
+                    .name
+                    .complete()
+                    .and_then(|name| crate::emit(&serde_json::json!({"name":name})));
                 self.cli_result.set(Some(output));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }

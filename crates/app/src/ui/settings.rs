@@ -1,7 +1,7 @@
 use super::{Stage, Vault, WalletApp};
 use crate::{
     model::{Result, WalletError},
-    theme::{self, Appearance, RowValue},
+    theme::{self, Appearance, PublicInput, RowValue},
 };
 use eframe::egui;
 
@@ -27,8 +27,8 @@ impl ReuseStore for Vault {
 
 #[derive(Default)]
 pub(super) struct AuthenticationReuse {
-    node_minutes: String,
-    signer_minutes: String,
+    node_minutes: PublicInput,
+    signer_minutes: PublicInput,
     // Only a read or a successful save can change the session shown and copied.
     signer_seconds: Option<u64>,
 }
@@ -41,10 +41,11 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-fn minute_draft(seconds: Option<u64>) -> String {
+fn minute_draft(seconds: Option<u64>) -> PublicInput {
     seconds
         .filter(|s| s.is_multiple_of(60))
         .map_or_else(String::new, |s| (s / 60).to_string())
+        .into()
 }
 
 fn save_status(write: Option<Result<()>>, current: Option<u64>) -> String {
@@ -57,14 +58,8 @@ fn save_status(write: Option<Result<()>>, current: Option<u64>) -> String {
     format!("{status}. Current duration is {current}")
 }
 
-// Retain one overflow character. Reject it before trimming, even if it is padding.
-const MINUTE_INPUT_LIMIT: usize = 20 + 1;
-
-pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
-    if minutes.chars().count() >= MINUTE_INPUT_LIMIT {
-        return Err(WalletError::Input);
-    }
-    let minutes = minutes.trim();
+pub(super) fn authentication_seconds(input: &PublicInput) -> Result<u64> {
+    let minutes = input.trimmed(20)?;
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(WalletError::Input);
     }
@@ -75,7 +70,7 @@ pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
         .ok_or(WalletError::Input)
 }
 
-fn minute_field(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
+fn minute_field(ui: &mut egui::Ui, value: &mut PublicInput, presets: &[u64]) {
     let p = theme::palette(ui);
     let current = authentication_seconds(value)
         .ok()
@@ -95,10 +90,10 @@ fn minute_field(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
             .min_size(egui::vec2(30.0, 24.0)),
         );
         if chip.clicked() {
-            *value = minutes.to_string();
+            *value = minutes.to_string().into();
         }
     }
-    theme::text_field(ui, value, MINUTE_INPUT_LIMIT, 56.0);
+    theme::text_field(ui, value, 56.0);
     ui.label(egui::RichText::new("min").color(p.muted));
 }
 
@@ -131,7 +126,8 @@ impl AuthenticationReuse {
         let (node, signer) = self.reload(store);
         if node.is_none() || signer.is_none() {
             "Unable to read settings. Enter a duration to save.".into()
-        } else if self.node_minutes.is_empty() || self.signer_minutes.is_empty() {
+        } else if self.node_minutes.complete() == Ok("") || self.signer_minutes.complete() == Ok("")
+        {
             "A saved duration is not in whole minutes. Enter whole minutes to save.".into()
         } else {
             String::new()

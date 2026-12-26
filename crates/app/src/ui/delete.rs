@@ -1,4 +1,4 @@
-use super::{Session, WalletApp};
+use super::{DeletePlan, Result, Session, WalletApp, WalletSummary};
 use crate::{catalog::Catalog, model::WalletError, theme};
 use eframe::egui::{self, ViewportCommand};
 use std::io::Write;
@@ -73,24 +73,13 @@ impl WalletApp {
 
     fn finish_delete(&mut self, ctx: &egui::Context) {
         self.prepare_authentication();
-        let vault = &self.vault;
-        let wallets = &mut self.wallets;
-        let catalog = Catalog::for_group(&vault.group).ok();
-        let mut index_failed = false;
-        let result = self
-            .deletion
-            .as_mut()
-            .ok_or(WalletError::Input)
-            .and_then(|plan| {
-                plan.execute(|name| {
-                    let updated = Catalog::remove_after(catalog.as_ref(), name, |name| {
-                        vault.delete_authenticated(name)
-                    })?;
-                    wallets.retain(|entry| entry.name != name);
-                    index_failed |= !updated;
-                    Ok(())
-                })
-            });
+        let catalog = Catalog::for_group(&self.vault.group).ok();
+        let (result, index_failed) = delete_wallets(
+            self.deletion.as_mut(),
+            catalog.as_ref(),
+            &mut self.wallets,
+            |name| self.vault.delete_authenticated(name),
+        );
         match result {
             Ok(()) if self.session == Session::Delete => {
                 if index_failed {
@@ -113,5 +102,62 @@ impl WalletApp {
             }
             self.message.push_str(DELETE_INDEX_WARNING);
         }
+    }
+}
+
+// Keep a cache warning even if authentication stops the batch at a later name.
+fn delete_wallets(
+    plan: Option<&mut DeletePlan>,
+    catalog: Option<&Catalog>,
+    wallets: &mut Vec<WalletSummary>,
+    mut delete: impl FnMut(&str) -> Result<()>,
+) -> (Result<()>, bool) {
+    let Some(plan) = plan else {
+        return (Err(WalletError::Input), false);
+    };
+    let mut index_failed = false;
+    let result = plan.execute(|name| {
+        index_failed |= !Catalog::remove_after(catalog, name, &mut delete)?;
+        wallets.retain(|entry| entry.name != name);
+        Ok(())
+    });
+    (result, index_failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallet_deletion_keeps_progress_and_cache_warning_on_cancellation() {
+        let mut plan = DeletePlan::new(vec!["a".into(), "b".into(), "c".into()]).unwrap();
+        let mut wallets: Vec<_> = plan
+            .remaining
+            .iter()
+            .cloned()
+            .map(WalletSummary::named)
+            .collect();
+        plan.confirmed = true;
+        let mut calls = Vec::new();
+        let (result, index_failed) = delete_wallets(Some(&mut plan), None, &mut wallets, |name| {
+            calls.push(name.to_owned());
+            if name == "b" {
+                return Err(WalletError::Cancelled);
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(WalletError::Cancelled));
+        assert!(index_failed);
+        assert_eq!(calls, ["a", "b"]);
+        assert_eq!(plan.deleted, 1);
+        assert_eq!(plan.remaining, ["b", "c"]);
+        assert!(!plan.confirmed);
+        assert_eq!(
+            wallets,
+            [
+                WalletSummary::named("b".into()),
+                WalletSummary::named("c".into())
+            ]
+        );
     }
 }

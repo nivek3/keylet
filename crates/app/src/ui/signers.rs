@@ -169,14 +169,44 @@ impl SignerView {
             },
         }
     }
+}
 
-    pub(super) fn snippet(signer: &SignerSummary, sdk: Sdk) -> String {
-        let name = &signer.name;
-        let (node, python) = if signer.curve == Some(Curve::Secp256k1) {
-            ("digest32Bytes", "digest_32_bytes")
-        } else {
-            ("serializedSolanaMessage", "message_bytes")
-        };
+pub(super) struct SignerExamples<'a> {
+    name: &'a str,
+    node: &'static str,
+    python: &'static str,
+    cli: &'static str,
+    footnote: &'static str,
+}
+
+impl<'a> SignerExamples<'a> {
+    pub(super) fn new(entry: &'a SignerSummary) -> Option<Self> {
+        if entry.state == State::Unavailable {
+            return None;
+        }
+        let name = &entry.name;
+        Some(match entry.curve? {
+            Curve::Secp256k1 => Self {
+                name,
+                node: "digest32Bytes",
+                python: "digest_32_bytes",
+                cli: "32-byte digest hex",
+                footnote: "Keylet returns a 33-byte compressed public key and signs 32-byte digests blindly.",
+            },
+            Curve::Ed25519 => Self {
+                name,
+                node: "serializedSolanaMessage",
+                python: "message_bytes",
+                cli: "1..1232 bytes hex",
+                footnote: "Keylet signs raw payloads blindly without decoding transactions.",
+            },
+        })
+    }
+
+    pub(super) fn snippet(&self, sdk: Sdk) -> String {
+        let Self {
+            name, node, python, ..
+        } = self;
         match sdk {
             Sdk::Node => format!(
                 "import {{ signWithSigner }} from 'keylet';\nconst {{ signature, publicKey }} = await signWithSigner({{\n  name: '{name}',\n  payload: {node},\n}});"
@@ -187,13 +217,9 @@ impl SignerView {
         }
     }
 
-    pub(super) fn session_command(signer: &SignerSummary, ttl: u64) -> String {
-        let name = &signer.name;
-        let payload = if signer.curve == Some(Curve::Secp256k1) {
-            "32-byte digest hex"
-        } else {
-            "1..1232 bytes hex"
-        };
+    pub(super) fn session_command(&self, ttl: u64) -> String {
+        let name = self.name;
+        let payload = self.cli;
         format!(
             "keylet signer session {name} --ttl {ttl}\n# stdin: {{\"payload\":\"0x<{payload}>\"}}"
         )
@@ -384,11 +410,10 @@ impl WalletApp {
             }
         });
 
-        let footnote = if entry.curve == Some(Curve::Secp256k1) {
-            "Keylet returns a 33-byte compressed public key and signs 32-byte digests blindly."
-        } else {
-            "Keylet signs raw payloads blindly without decoding transactions."
-        };
+        let footnote = SignerExamples::new(entry).map_or(
+            "Verify this signer to see its curve and copy SDK and CLI examples.",
+            |examples| examples.footnote,
+        );
         theme::footnote(ui, footnote);
 
         ui.add_space(16.0);
@@ -843,9 +868,10 @@ mod tests {
             origin: Some(SignerOrigin::Random),
         };
         assert_eq!(signer_subtitle(&ed), "Ed25519 · Random");
-        assert!(SignerView::snippet(&ed, Sdk::Node).contains("signWithSigner"));
-        assert!(SignerView::snippet(&ed, Sdk::Python).contains("sign_with_signer"));
-        assert!(SignerView::session_command(&ed, 300).contains("--ttl 300"));
+        let examples = SignerExamples::new(&ed).unwrap();
+        assert!(examples.snippet(Sdk::Node).contains("signWithSigner"));
+        assert!(examples.snippet(Sdk::Python).contains("sign_with_signer"));
+        assert!(examples.session_command(300).contains("--ttl 300"));
 
         let evm = SignerSummary {
             state: crate::model::record::State::Cached,

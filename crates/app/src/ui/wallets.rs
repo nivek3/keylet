@@ -1,6 +1,6 @@
 use super::{
     PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
-    signers::{SignerView, signer_subtitle},
+    signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
     model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
@@ -410,30 +410,44 @@ impl WalletApp {
     fn snippet_menu(&mut self, ui: &mut egui::Ui) {
         const COPY_ERROR: &str = "Unable to copy the snippet.";
         ui.set_min_width(190.0);
-        let signer = self.stage == Stage::Signers;
-        let enabled = signer || (self.sync_account_view() && self.account_view.can_snippet());
+        let (enabled, signer) = match self.stage {
+            Stage::Wallets => (
+                self.sync_account_view() && self.account_view.can_snippet(),
+                None,
+            ),
+            Stage::Signers => {
+                let examples = self.selected_signer_entry().and_then(SignerExamples::new);
+                if examples.is_none() {
+                    theme::hint(ui, "Verify this signer first.");
+                }
+                (examples.is_some(), examples)
+            }
+            _ => return,
+        };
         for (sdk, title, label) in [
             (Sdk::Node, "Copy Node.js Snippet", "Node.js snippet"),
             (Sdk::Python, "Copy Python Snippet", "Python snippet"),
         ] {
             if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
-                let code = if signer {
-                    self.selected_signer_entry()
-                        .map(|entry| SignerView::snippet(entry, sdk))
-                } else {
+                let code = if self.stage == Stage::Wallets {
                     self.account_view.snippet(sdk)
+                } else {
+                    signer.as_ref().map(|examples| examples.snippet(sdk))
                 };
                 if let Some(code) = code {
                     self.copy_public_text(label, &code, COPY_ERROR);
                     ui.close();
+                    return;
                 }
             }
         }
-        if signer
-            && ui.button("Copy CLI Session Command").clicked()
-            && let Some(entry) = self.selected_signer_entry()
+        if self.stage == Stage::Signers
+            && ui
+                .add_enabled(enabled, egui::Button::new("Copy CLI Session Command"))
+                .clicked()
+            && let Some(examples) = signer
         {
-            let code = SignerView::session_command(entry, self.authentication.command_ttl());
+            let code = examples.session_command(self.authentication.command_ttl());
             self.copy_public_text("CLI command", &code, COPY_ERROR);
             ui.close();
         }
@@ -672,7 +686,120 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ui;
+    use crate::{
+        model::{SignerSummary, record::State},
+        test_ui,
+    };
+
+    const SIGNER_EXAMPLES: [&str; 3] = [
+        "Copy Node.js Snippet",
+        "Copy Python Snippet",
+        "Copy CLI Session Command",
+    ];
+
+    #[test]
+    fn open_snippet_menu_follows_the_filtered_signer_before_copying() {
+        for curve in [None, Some(Curve::Secp256k1)] {
+            let mut app = super::super::tests::test_app();
+            app.stage = Stage::Signers;
+            app.signers = [("alpha", Some(Curve::Ed25519)), ("beta", curve)]
+                .map(|(name, curve)| SignerSummary {
+                    name: name.into(),
+                    curve,
+                    ..Default::default()
+                })
+                .into();
+            app.clipboard.copy("keep me").unwrap();
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(742., 538.);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+            };
+            draw(&mut app, screen());
+            let mut click = screen();
+            test_ui::click(&mut click, egui::pos2(654., 19.));
+            draw(&mut app, click);
+            let menu = draw(&mut app, screen());
+            let mut click = screen();
+            test_ui::click(
+                &mut click,
+                test_ui::text_rect(&menu, "Copy Python Snippet").center(),
+            );
+            app.search = "beta".into();
+            let filtered = draw(&mut app, click);
+            let copied = app.clipboard.paste_text().unwrap();
+            if curve.is_some() {
+                assert!(
+                    copied.contains(r#"sign_with_signer(name="beta", payload=digest_32_bytes)"#)
+                );
+            } else {
+                assert_eq!(copied.as_str(), "keep me");
+                test_ui::text_rect(&filtered, "Verify");
+                test_ui::text_rect(&filtered, "Verify this signer first.");
+                assert!(
+                    test_ui::labels(&filtered)
+                        .any(|label| label.contains("Verify this signer to see its curve"))
+                );
+                assert!(!test_ui::labels(&filtered).any(
+                    |label| label.contains("raw payloads") || label.contains("32-byte digests")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn signer_snippets_follow_verification_and_ignore_unavailable_curve_metadata() {
+        use crate::model::record::{Identity, Policy, Source};
+        let mut app = super::super::tests::test_app();
+        app.stage = Stage::Signers;
+        app.signers.push(SignerSummary {
+            name: "demo".into(),
+            ..Default::default()
+        });
+        app.authentication.refresh_signer(Ok(61));
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(300., 160.);
+        let verified = State::Verified(Identity {
+            instance: [1; 16],
+            policy: Policy::SignOnly,
+            source: Source::Random,
+        });
+        let ed = [
+            "payload: serializedSolanaMessage",
+            "payload=message_bytes",
+            "1..1232 bytes hex",
+        ];
+        let secp = [
+            "payload: digest32Bytes",
+            "payload=digest_32_bytes",
+            "32-byte digest hex",
+        ];
+        for (state, curve, expected) in [
+            (State::Cached, None, None),
+            (verified, Some(Curve::Secp256k1), Some(secp)),
+            (State::Cached, Some(Curve::Ed25519), Some(ed)),
+            (State::Unavailable, Some(Curve::Ed25519), None),
+        ] {
+            app.signers[0].state = state;
+            app.signers[0].curve = curve;
+            for (i, title) in SIGNER_EXAMPLES.into_iter().enumerate() {
+                app.clipboard.copy("keep me").unwrap();
+                let menu = test_ui::panel(&ctx, screen(), |ui| app.snippet_menu(ui));
+                let mut click = screen();
+                test_ui::click(&mut click, test_ui::text_rect(&menu, title).center());
+                test_ui::panel(&ctx, click, |ui| app.snippet_menu(ui));
+                let copied = app.clipboard.paste_text().unwrap();
+                if let Some(hints) = expected {
+                    assert!(copied.contains(hints[i]), "{title}: {copied:?}");
+                    if title == "Copy CLI Session Command" {
+                        assert!(copied.starts_with("keylet signer session demo --ttl 61\n"));
+                    }
+                } else {
+                    assert_eq!(copied.as_str(), "keep me", "{state:?}: {title}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn arrow_keys_wrap_across_visible_rows_even_when_names_overlap() {

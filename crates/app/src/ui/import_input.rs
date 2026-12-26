@@ -185,7 +185,7 @@ impl WalletInputQueue {
             Input::Widget(Event::Ime(ime)) => Some(ime),
             _ => None,
         }) {
-            edits.discard_queued_ime(last);
+            edits.discard_ime(last);
         }
         self.pending.clear();
         self.before.clear();
@@ -317,24 +317,27 @@ impl WalletApp {
     }
 
     pub(super) fn order_wallet_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let on_form = matches!(self.stage, Stage::Secrets | Stage::Confirm);
         let confirming = self.import.removal.is_some();
-        let editing = matches!(self.stage, Stage::Secrets | Stage::Confirm)
-            && raw.focused
-            && self.pending_navigation.is_none()
-            && !confirming;
+        let editing = on_form && raw.focused && self.pending_navigation.is_none() && !confirming;
         if !editing {
             self.import.input.clear_events(&mut self.wallet_edits);
             self.clipboard_gate.clear_pastes();
+            if on_form {
+                // A focus change can arrive with the first candidate. Account
+                // for it after queued edits, before any editor can register it.
+                raw.events.retain(|event| match event {
+                    Event::Ime(ime) => {
+                        self.wallet_edits.discard_ime(ime);
+                        false
+                    }
+                    Event::Text(_) => false,
+                    Event::Key { modifiers, .. } if confirming => !modifiers.command,
+                    _ => true,
+                });
+            }
         }
         self.wallet_edits.discard_stale_ime(raw, editing);
-        if confirming {
-            // Keep modal keyboard navigation, but drop edits and app shortcuts.
-            raw.events.retain(|event| match event {
-                Event::Text(_) | Event::Ime(_) => false,
-                Event::Key { modifiers, .. } => !modifiers.command,
-                _ => true,
-            });
-        }
         if !editing {
             return;
         }

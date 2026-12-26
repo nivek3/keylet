@@ -213,7 +213,7 @@ impl EditorInput {
 
     // An undispatched candidate has no editor left to receive its commit.
     // A completed or cancelled composition needs no guard for the next edit.
-    pub(super) fn discard_queued_ime(&mut self, last: &ImeEvent) {
+    pub(super) fn discard_ime(&mut self, last: &ImeEvent) {
         self.composing = if matches!(last, ImeEvent::Preedit(_)) {
             Composition::Discarded
         } else {

@@ -623,3 +623,35 @@ fn wallet_focus_cli_find_has_no_search_to_receive_input() {
     assert_eq!(app.import.passphrase.values()[0], "alphabetagamma");
     assert!(ctx.memory(|m| m.has_focus(id)));
 }
+
+#[test]
+fn wallet_editor_ignores_composition_started_while_losing_focus() {
+    for modal in [false, true] {
+        let (mut app, ctx) =
+            wallet_editor(Stage::Secrets, WalletSetup::Create, Id::new("passphrase"));
+        let mut interrupted = begin_composition();
+        if modal {
+            app.pending_navigation = Some(PendingNavigation::OpenSettings);
+        } else {
+            interrupted
+                .events
+                .extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        }
+        draw(&mut app, &ctx, interrupted);
+        app.pending_navigation = None;
+        let mut find = screen();
+        find.events
+            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        draw(&mut app, &ctx, find);
+        let mut late = screen();
+        late.events.extend([
+            Event::Ime(ImeEvent::Disabled),
+            Event::Ime(ImeEvent::Commit("alpha".into())),
+            Event::Ime(ImeEvent::Disabled),
+            Event::Text("beta".into()),
+        ]);
+        draw(&mut app, &ctx, late);
+        assert_eq!(app.import.passphrase.values(), [""; 2]);
+        assert_eq!(app.search, "beta");
+    }
+}

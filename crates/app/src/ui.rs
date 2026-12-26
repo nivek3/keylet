@@ -76,8 +76,7 @@ impl Stage {
             Self::Details => Some(Self::Welcome),
             Self::Secrets => Some(Self::Details),
             Self::Reveal => Some(Self::Secrets),
-            Self::Backup => Some(Self::Reveal),
-            Self::Confirm => Some(Self::Backup),
+            Self::Backup | Self::Confirm => Some(Self::Reveal),
             _ => Some(Self::Wallets),
         }
     }
@@ -125,6 +124,7 @@ struct WalletApp {
     passphrase: Zeroizing<String>,
     repeated_passphrase: Zeroizing<String>,
     backup_confirmation: BackupConfirmation,
+    backup_visible_until: Option<Instant>,
     no_passphrase: bool,
     pending: Option<PendingWallet>,
     revealed: PhraseReveal,
@@ -233,6 +233,7 @@ impl WalletApp {
         self.passphrase.zeroize();
         self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
+        self.backup_visible_until = None;
         self.pending = None;
         self.pending_navigation = None;
     }
@@ -269,6 +270,7 @@ impl WalletApp {
         if matches!(self.stage, Stage::Backup | Stage::Confirm) {
             self.clipboard.clear();
             self.backup_confirmation.clear();
+            self.backup_visible_until = None;
         } else {
             self.wipe_draft();
         }
@@ -702,6 +704,7 @@ pub fn run(
         passphrase: Zeroizing::new(String::new()),
         repeated_passphrase: Zeroizing::new(String::new()),
         backup_confirmation: BackupConfirmation::default(),
+        backup_visible_until: None,
         no_passphrase: false,
         pending: None,
         revealed: PhraseReveal::default(),
@@ -968,7 +971,7 @@ mod tests {
             (Stage::Secrets, Stage::Details),
             (Stage::Reveal, Stage::Secrets),
             (Stage::Backup, Stage::Reveal),
-            (Stage::Confirm, Stage::Backup),
+            (Stage::Confirm, Stage::Reveal),
             (Stage::ViewPhrase, Stage::Wallets),
             (Stage::Settings, Stage::Wallets),
             (Stage::Delete, Stage::Wallets),
@@ -1259,6 +1262,60 @@ mod tests {
             test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
             assert_eq!(app.stage, Stage::Reveal);
             assert!(!app.clipboard.has_copy());
+        }
+    }
+
+    #[test]
+    fn backup_requires_show_again_after_expiry_or_focus_loss() {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::Reveal;
+        app.setup = WalletSetup::Create;
+        app.pending = Some(PendingWallet::new(
+            StoredWallet {
+                version: 1,
+                mnemonic: "test test test test test test test test test test test junk".into(),
+                passphrase: String::new(),
+            },
+            app.setup,
+        ));
+        let screen = || test_ui::screen(590., 540.);
+        let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            test_ui::padded_panel(&ctx, input, 16, |ui| {
+                app.content(ui, &ctx, ctx.input(|i| i.focused));
+            })
+        };
+        let visible = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="junk"))
+        };
+        for event in ["timeout", "blur", "fast switch"] {
+            let masked = draw(&mut app, screen());
+            assert!(!visible(&masked));
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&masked, "Show").center());
+            let start = Instant::now();
+            draw(&mut app, click);
+            assert!(visible(&draw(&mut app, screen())));
+            let deadline = app.backup_visible_until.unwrap();
+            assert!(
+                (start + Duration::from_secs(60)..=Instant::now() + Duration::from_secs(60))
+                    .contains(&deadline)
+            );
+            let mut input = screen();
+            match event {
+                "timeout" => app.backup_visible_until = Some(Instant::now()),
+                "blur" => input.focused = false,
+                _ => input
+                    .events
+                    .extend([Event::WindowFocused(false), Event::WindowFocused(true)]),
+            }
+            assert!(!visible(&draw(&mut app, input)), "{event}");
+            assert!(!visible(&draw(&mut app, screen())), "{event}");
+            assert_eq!(app.stage, Stage::Reveal);
+            assert!(app.pending.as_ref().unwrap().for_save().is_err());
         }
     }
 
@@ -1764,6 +1821,7 @@ mod tests {
             passphrase: Zeroizing::new(String::new()),
             repeated_passphrase: Zeroizing::new(String::new()),
             backup_confirmation: BackupConfirmation::default(),
+            backup_visible_until: None,
             no_passphrase: false,
             pending: None,
             revealed: PhraseReveal::default(),

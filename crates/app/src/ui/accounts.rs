@@ -24,6 +24,8 @@ pub(super) enum WalletSnippetLang {
     Python,
 }
 
+const MAX_INDEX_DIGITS: usize = 10;
+
 pub(super) struct AccountView {
     wallet: String,
     curve: Curve,
@@ -86,7 +88,9 @@ impl AccountView {
         let path = if self.full_path {
             self.path.clone()
         } else {
-            if self.index.is_empty() || !self.index.bytes().all(|byte| byte.is_ascii_digit()) {
+            if self.index.len() > MAX_INDEX_DIGITS
+                || !self.index.bytes().all(|byte| byte.is_ascii_digit())
+            {
                 return Err(WalletError::Input);
             }
             let index = self.index.parse::<u32>().map_err(|_| WalletError::Input)?;
@@ -121,10 +125,16 @@ impl AccountView {
             "Account index"
         };
         let request = theme::form_row(ui, label, |ui| {
+            // Keep an overflow character so validation never accepts a truncated prefix.
             let field = if self.full_path {
-                theme::text_field(ui, &mut self.path, 128, f32::INFINITY)
+                theme::text_field(
+                    ui,
+                    &mut self.path,
+                    wallet_crypto::MAX_DERIVATION_PATH_LENGTH + 1,
+                    f32::INFINITY,
+                )
             } else {
-                theme::text_field(ui, &mut self.index, 10, 96.0)
+                theme::text_field(ui, &mut self.index, MAX_INDEX_DIGITS + 1, 96.0)
             };
             if network.changed() || mode.changed() || field.changed() {
                 self.message.clear();
@@ -451,6 +461,14 @@ mod tests {
         field_text: &str,
         typed: &str,
     ) -> (egui::FullOutput, Option<KeyRequest>) {
+        edit_with_events(view, field_text, vec![egui::Event::Text(typed.into())])
+    }
+
+    fn edit_with_events(
+        view: &mut AccountView,
+        field_text: &str,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<KeyRequest>) {
         let ctx = test_ui::context();
         let screen = || test_ui::screen(560.0, 300.0);
         let mut draw = |input| {
@@ -469,12 +487,43 @@ mod tests {
         );
         draw(focus);
         let mut edit = screen();
-        edit.events.push(egui::Event::Text(typed.into()));
+        edit.events = events;
         let (edited, _) = draw(edit);
         let mut copy = screen();
         test_ui::click(&mut copy, test_ui::text_rect(&edited, "Copy").center());
         let (_, action) = draw(copy);
         (edited, action)
+    }
+
+    #[test]
+    fn pasted_index_cannot_be_truncated_to_another_account() {
+        for (text, valid) in [
+            ("2147483647", true),
+            ("2147483648", false),
+            ("21474836470", false),
+            ("000000000012345", false),
+        ] {
+            let mut view = account_view();
+            view.mode = AccountsViewMode::Custom;
+            let select_all = egui::Event::Key {
+                key: egui::Key::A,
+                pressed: true,
+                repeat: false,
+                physical_key: None,
+                modifiers: egui::Modifiers::COMMAND,
+            };
+            let (_, action) = edit_with_events(
+                &mut view,
+                "0",
+                vec![select_all, egui::Event::Paste(text.into())],
+            );
+            assert_eq!(action.is_some(), valid, "{text} became {}", view.index);
+            assert_eq!(view.snippet(WalletSnippetLang::Node).is_some(), valid);
+            assert_eq!(view.snippet(WalletSnippetLang::Python).is_some(), valid);
+            if let Some(request) = action {
+                assert_eq!(request.path, "m/44'/60'/0'/0/2147483647");
+            }
+        }
     }
 
     #[test]

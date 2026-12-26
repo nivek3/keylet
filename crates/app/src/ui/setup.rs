@@ -13,6 +13,7 @@ use crate::{
     theme::{self, Action},
 };
 use eframe::egui::{self, Id, ViewportCommand};
+use std::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 const IDENTIFIER_INPUT_LIMIT: usize = 128;
@@ -468,32 +469,35 @@ impl WalletApp {
             self.save_without_verification();
         } else if focused && (clicks.default || card.inner.clicked()) {
             self.message.clear();
+            self.backup_visible_until = Some(Instant::now() + super::phrase::REVEAL_DURATION);
             self.stage = Stage::Backup;
         }
     }
 
     pub(super) fn show_backup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        if !focused
+            || self
+                .backup_visible_until
+                .is_none_or(|end| Instant::now() >= end)
+        {
+            self.backup_visible_until = None;
+            self.stage = Stage::Reveal;
+            // A click intended for Continue must never activate Skip on the new page.
+            ui.add_enabled_ui(false, |ui| self.show_reveal(ui, false));
+            ctx.request_repaint();
+            return;
+        }
         theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
-        let phrase = self
-            .pending
-            .as_ref()
-            .filter(|_| focused)
-            .map(PendingWallet::phrase);
+        let phrase = self.pending.as_ref().map(PendingWallet::phrase);
         theme::group(ui, |ui| phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT));
         ui.add_space(16.0);
         let clicks = theme::button_bar(
             ui,
-            Some(Action::primary("Continue").enabled(focused)),
+            Some(Action::primary("Continue")),
             Some("Cancel"),
             Action::secondary("Hide"),
         );
-        let copy = if !focused {
-            theme::footnote(ui, "Seed phrase hidden while this window is inactive.");
-            false
-        } else if !macos::Clipboard::CAN_COPY_PHRASE {
-            theme::footnote(ui, PREVIEW_BACKUP_NOTICE);
-            false
-        } else {
+        let copy = if macos::Clipboard::CAN_COPY_PHRASE {
             let copied = self.copied == Some("Seed phrase") && self.clipboard.has_copy();
             theme::footnote_action(
                 ui,
@@ -505,6 +509,9 @@ impl WalletApp {
                 if copied { "Copied" } else { "Copy" },
             )
             .clicked()
+        } else {
+            theme::footnote(ui, PREVIEW_BACKUP_NOTICE);
+            false
         };
         if copy && let Some(pending) = &self.pending {
             match self.clipboard.copy_phrase(pending.phrase()) {
@@ -516,13 +523,15 @@ impl WalletApp {
                 Err(_) => self.message = SEED_COPY_ERROR.into(),
             }
         }
-        if clicks.leading && focused {
+        if clicks.leading {
+            self.backup_visible_until = None;
             self.message.clear();
             self.clipboard.clear();
             self.backup_confirmation.shuffle();
             self.stage = Stage::Confirm;
         }
         if clicks.default {
+            self.backup_visible_until = None;
             // Masks the words only; a copy stays until its 60-second clear.
             self.message.clear();
             self.stage = Stage::Reveal;

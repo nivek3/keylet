@@ -11,6 +11,7 @@ use eframe::egui::{
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
+pub(super) const REVEAL_DURATION: Duration = Duration::from_secs(60);
 pub(super) const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
 pub(super) const PREVIEW_BACKUP_NOTICE: &str = "You can’t copy seed phrases in this preview. Write the words down in order and keep them offline.";
 pub(super) const SEED_CLIPBOARD_NOTICE: &str =
@@ -105,7 +106,7 @@ impl PhraseReveal {
     pub(super) fn show(&mut self, phrase: String, now: Instant) {
         self.clear();
         self.phrase = Zeroizing::new(phrase);
-        self.deadline = Some(now + Duration::from_secs(60));
+        self.deadline = Some(now + REVEAL_DURATION);
     }
 
     pub(super) fn clear(&mut self) {

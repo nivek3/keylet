@@ -37,16 +37,12 @@ jobs:
           cache-dependency-path: node/pnpm-lock.yaml
       - name: Install Node development dependencies
         run: pnpm --dir node install --frozen-lockfile --ignore-scripts
-      - name: Check TypeScript
-        run: |
-          pnpm --dir node exec tsc -p tsconfig.json
-          pnpm --dir node run check
+      - name: Check TypeScript and packaging
+        run: bash scripts/check-native.sh --portable
       - name: Audit Rust dependencies
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
           cargo audit
-      - name: Packaging tests
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
 
   macos:
     if: github.event.repository.private == false
@@ -77,17 +73,8 @@ jobs:
           env-vars: MACOSX_DEPLOYMENT_TARGET
       - name: Install Node development dependencies
         run: pnpm --dir node install --frozen-lockfile --ignore-scripts
-      # Lints are configured in .cargo/config.toml.
-      - name: Format and lint
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Rust tests
-        run: cargo test --workspace --locked
-      - name: Build Node addon and declarations
-        run: pnpm --dir node run build
-      - name: Node integration tests
-        run: pnpm --dir node test
+      - name: Run macOS checks
+        run: bash scripts/check-native.sh --all
 
   python:
     if: github.event.repository.private == false

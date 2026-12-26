@@ -485,7 +485,8 @@ impl WalletApp {
     }
 
     pub(super) fn clear_search(&mut self) {
-        let composing = self.end_search_composition();
+        let composing = self.signer_view.edits.end_search_composition()
+            | self.wallet_edits.end_search_composition();
         if !self.search.is_empty() || composing {
             clear_query(&mut self.search);
             // Navigation can clear the query after the sidebar has rendered.
@@ -526,24 +527,30 @@ impl WalletApp {
         if std::mem::take(&mut self.reset_search_editor) {
             reset_search_editor(ui.ctx());
         }
-        let search = self.signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
-            if app.blocks_clipboard() {
-                return wallet_search(ui, &mut app.search);
+        let id = Id::new(SEARCH_ID);
+        self.prepare_signer_editor(ui, Some(id));
+        let blocked = self.blocks_clipboard();
+        let edits = if self.stage == Stage::NewSigner {
+            &mut self.signer_view.edits
+        } else {
+            &mut self.wallet_edits
+        };
+        let search = edits.show(ui, id, |ui| {
+            if blocked {
+                return wallet_search(ui, &mut self.search);
             }
-            theme::ordered_editor(ui, Id::new(SEARCH_ID), |ui, _| {
-                wallet_search(ui, &mut app.search)
-            })
+            theme::ordered_editor(ui, id, |ui, _| wallet_search(ui, &mut self.search))
         });
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
-        let had_candidate = self.search_had_candidate(&search);
+        let had_candidate = edits.search_had_candidate(&search);
         let escape = (had_candidate || !self.search.is_empty())
             && (search.has_focus() || search.lost_focus())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape {
             self.clear_search();
         } else if search.changed() && self.search.is_empty() {
-            self.end_search_composition();
+            edits.end_search_composition();
         }
         if escape || search.changed() {
             self.revealed.clear();
@@ -614,6 +621,7 @@ impl WalletApp {
             self.request_navigation(PendingNavigation::AddWallet);
         }
 
+        self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {
             egui::SidePanel::left("wallet-sidebar")

@@ -1,0 +1,309 @@
+use super::wallets::{SEARCH_BACKGROUND, SEARCH_ID};
+use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
+
+struct Edit {
+    index: usize,
+    owner: Id,
+    click: Option<egui::Vec2>,
+}
+
+#[derive(Default)]
+enum Composition {
+    #[default]
+    Idle,
+    Editing(Id),
+    Discarded,
+}
+
+impl Composition {
+    fn recipient(
+        &mut self,
+        ime: &ImeEvent,
+        target: Option<Id>,
+        next: Option<&Event>,
+    ) -> Option<Id> {
+        match ime {
+            ImeEvent::Enabled => *self = Self::Idle,
+            ImeEvent::Preedit(_) => {
+                if let Self::Idle = self
+                    && let Some(id) = target
+                {
+                    *self = Self::Editing(id);
+                }
+            }
+            ImeEvent::Disabled => {
+                // macOS can clear marked text immediately before Commit.
+                if !matches!(next, Some(Event::Ime(ImeEvent::Commit(_)))) {
+                    *self = Self::Idle;
+                }
+            }
+            ImeEvent::Commit(_) => {
+                return match std::mem::take(self) {
+                    Self::Editing(id) => Some(id),
+                    Self::Idle => target,
+                    Self::Discarded => None,
+                };
+            }
+        }
+        None
+    }
+}
+
+/// The current pass records indices into egui's raw events, never field
+/// contents. Only the editor owning a composition can receive its commit.
+#[derive(Default)]
+pub(super) struct EditorInput {
+    composing: Composition,
+    search_candidate: bool,
+    pass: Option<u64>,
+    edits: Vec<Edit>,
+    target: Option<Id>,
+    route: bool,
+    tab: Option<Id>,
+}
+
+impl EditorInput {
+    pub(super) fn discard(&mut self, key: Id) {
+        // A late commit still belongs to the discarded draft, never to
+        // whichever public editor takes focus after the window returns.
+        if matches!(self.composing, Composition::Editing(id) if id == key) {
+            self.composing = Composition::Discarded;
+        }
+        self.edits.retain(|edit| edit.owner != key);
+        if self.tab == Some(key) {
+            self.tab = None;
+        }
+    }
+
+    // egui resolves focus before giving a TextEdit the entire pass. Track the
+    // recipient of each edit once, before search or any form field runs.
+    pub(super) fn prepare(
+        &mut self,
+        ctx: &egui::Context,
+        fields: impl Iterator<Item = Id> + Clone,
+    ) {
+        let pass = ctx.cumulative_pass_nr();
+        if self.pass.replace(pass) == Some(pass) {
+            return;
+        }
+        self.edits.clear();
+        self.tab = None;
+        let search = Id::new(SEARCH_ID);
+        let fields = fields.chain([search]);
+        let mut target = ctx
+            .memory(egui::Memory::focused)
+            .filter(|id| fields.clone().any(|field| field == *id));
+        let mut rects = Vec::new();
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            for id in fields {
+                if let Some(field) = ctx.read_response(id) {
+                    rects.push((id, field.interact_rect));
+                }
+            }
+            if let Some(background) = ctx.read_response(Id::new(SEARCH_BACKGROUND)) {
+                rects.push((search, background.interact_rect));
+            }
+        }
+        self.route = false;
+        let mut click = None;
+        ctx.input(|input| {
+            for (index, event) in input.raw.events.iter().enumerate() {
+                let owner = match event {
+                    Event::PointerButton {
+                        pressed: true,
+                        button: egui::PointerButton::Primary,
+                        pos,
+                        ..
+                    } => {
+                        self.route = true;
+                        let hit = rects.iter().find(|(_, rect)| rect.contains(*pos));
+                        target = hit.map(|&(id, _)| id);
+                        click = hit.map(|&(_, rect)| *pos - rect.min);
+                        None
+                    }
+                    Event::Ime(ime) => {
+                        self.route = true;
+                        self.composing
+                            .recipient(ime, target, input.raw.events.get(index + 1))
+                    }
+                    Event::Key {
+                        key: Key::F,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_logically(egui::Modifiers::COMMAND) => {
+                        self.route = true;
+                        target = Some(search);
+                        click = None;
+                        None
+                    }
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.shift && !self.edits.is_empty() => {
+                        self.route = true;
+                        self.tab = target;
+                        None
+                    }
+                    Event::Text(_) | Event::Key { pressed: true, .. } => target,
+                    _ => None,
+                };
+                if let Some(owner) = owner {
+                    self.edits.push(Edit {
+                        index,
+                        owner,
+                        click: click.filter(|_| target == Some(owner)),
+                    });
+                }
+            }
+        });
+        self.target = target;
+    }
+}
+
+fn committed_text(event: &mut Event) -> Option<&mut String> {
+    match event {
+        Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) => Some(text),
+        _ => None,
+    }
+}
+
+impl EditorInput {
+    // A cancelled preedit and the Escape that dismissed it can be delivered
+    // separately. Remember that search was composing until the user edits
+    // again or leaves search, without keeping the provisional text.
+    pub(super) fn search_had_candidate(&mut self, search: &egui::Response) -> bool {
+        let previous = self.search_candidate;
+        self.search_candidate = search.has_focus()
+            && !search.changed()
+            && (previous || matches!(self.composing, Composition::Editing(id) if id == search.id));
+        previous
+    }
+
+    pub(super) fn end_search_composition(&mut self) -> bool {
+        self.search_candidate = false;
+        if matches!(self.composing, Composition::Editing(id) if id == Id::new(SEARCH_ID)) {
+            self.composing = Composition::Idle;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn discard_form(&mut self) {
+        self.end_search_composition();
+        if let Composition::Editing(id) = self.composing {
+            self.discard(id);
+        }
+    }
+
+    // A late commit from a discarded draft must not reach a public editor.
+    // A new IME session belongs to the new page.
+    pub(super) fn discard_stale_ime(&mut self, raw: &mut egui::RawInput, active: bool) {
+        if !active {
+            self.discard_form();
+        }
+        let composing = &mut self.composing;
+        let mut events = raw.events.iter_mut().peekable();
+        while matches!(composing, Composition::Discarded) {
+            let Some(event) = events.next() else { break };
+            if let Event::Ime(ime) = event {
+                composing.recipient(ime, None, events.peek().map(|next| &**next));
+                if !matches!(ime, ImeEvent::Enabled) {
+                    *event = Event::Text(String::new());
+                }
+            }
+        }
+    }
+
+    pub(super) fn prepared(&self, ctx: &egui::Context) -> bool {
+        self.pass == Some(ctx.cumulative_pass_nr())
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        matches!(self.composing, Composition::Editing(_))
+    }
+
+    pub(super) fn intermediate_click(&self, id: Id) -> Option<egui::Vec2> {
+        if self.target == Some(id) {
+            return None;
+        }
+        self.edits.iter().find(|edit| edit.owner == id)?.click
+    }
+
+    pub(super) fn show<T>(&self, ui: &mut Ui, id: Id, draw: impl FnOnce(&mut Ui) -> T) -> T {
+        let ctx = ui.ctx().clone();
+        if !self.route || !self.prepared(&ctx) {
+            return draw(ui);
+        }
+        let focused = ctx.memory(egui::Memory::focused);
+        let finish_previous =
+            self.target != Some(id) && self.edits.iter().any(|edit| edit.owner == id);
+        let tab = self.tab == Some(id);
+        let focus_search = id == Id::new(SEARCH_ID)
+            && self.target == Some(id)
+            && (!ctx.input(|i| i.pointer.primary_pressed())
+                || ctx
+                    .read_response(Id::new(SEARCH_BACKGROUND))
+                    .is_some_and(|bg| bg.clicked()));
+
+        // Move only this editor's commits into its input. Keep the original
+        // event list intact even if a widget consumes a key while editing.
+        let mut slots = Vec::new();
+        let (original, pointer) = ctx.input_mut(|input| {
+            let original = std::mem::take(&mut input.events);
+            for edit in self.edits.iter().filter(|edit| edit.owner == id) {
+                let event = &mut input.raw.events[edit.index];
+                if let Some(text) = committed_text(event) {
+                    slots.push(edit.index);
+                    input.events.push(Event::Text(std::mem::take(text)));
+                } else if matches!(event, Event::Key { .. }) {
+                    input.events.push(event.clone());
+                }
+            }
+            (
+                original,
+                (finish_previous || focus_search).then(|| std::mem::take(&mut input.pointer)),
+            )
+        });
+        // Keep the previous selection while finishing that editor. For a
+        // trailing Tab, let egui advance focus only after the edit.
+        if finish_previous || focus_search || tab {
+            ctx.memory_mut(|m| {
+                if tab {
+                    m.move_focus(egui::FocusDirection::None);
+                }
+                m.request_focus(id);
+            });
+        }
+        let result = draw(ui);
+        ctx.memory_mut(|m| {
+            if finish_previous {
+                m.surrender_focus(id);
+                if let Some(restore) = focused.filter(|old| *old != id) {
+                    m.request_focus(restore);
+                }
+            }
+            if tab {
+                m.move_focus(egui::FocusDirection::Next);
+                m.interested_in_focus(id, ui.layer_id());
+            }
+        });
+        ctx.input_mut(|input| {
+            if let Some(pointer) = pointer {
+                input.pointer = pointer;
+            }
+            for (slot, text) in slots
+                .into_iter()
+                .zip(input.events.iter_mut().filter_map(committed_text))
+            {
+                if let Some(original) = committed_text(&mut input.raw.events[slot]) {
+                    *original = std::mem::take(text);
+                }
+            }
+            input.events = original;
+        });
+        result
+    }
+}

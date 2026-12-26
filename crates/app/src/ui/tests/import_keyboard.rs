@@ -1,15 +1,26 @@
 use super::import_phrase::*;
 use super::*;
+use egui::ImeEvent;
+
+fn preedit(text: &str) -> [Event; 2] {
+    [
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit(text.into())),
+    ]
+}
+
+fn commit(text: impl Into<String>) -> [Event; 2] {
+    [
+        Event::Ime(ImeEvent::Commit(text.into())),
+        Event::Ime(ImeEvent::Disabled),
+    ]
+}
 
 fn secret_text(value: String, ime: bool) -> egui::RawInput {
-    use egui::ImeEvent;
     let mut input = screen();
     if ime {
-        input.events.extend([
-            Event::Ime(ImeEvent::Enabled),
-            Event::Ime(ImeEvent::Preedit("a".into())),
-            Event::Ime(ImeEvent::Commit(value)),
-        ]);
+        input.events.extend(preedit("a"));
+        input.events.push(Event::Ime(ImeEvent::Commit(value)));
     } else {
         input.events.push(Event::Text(value));
     }
@@ -26,7 +37,7 @@ fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
             (&ascii, ["x", "y"], false),
             (&ascii, ["x", "y"], true),
             (&ascii, ["xy", "zw"], false),
-            (&ascii, ["xy", "zw"], true),
+            (&ascii, ["xy", "xy"], true),
             (&multibyte, ["x", "x"], false),
             (&multibyte, ["𠮷", "𠮷"], true),
         ] {
@@ -40,6 +51,12 @@ fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
                     test_ui::press(&mut input, egui::Key::Backspace);
                 }
                 import_frame(&mut app, &ctx, input);
+            }
+            for (value, suffix) in app.import.passphrase.values().into_iter().zip(suffixes) {
+                assert_eq!(
+                    value.len(),
+                    4096 + suffix.chars().next().unwrap().len_utf8()
+                );
             }
             assert!(
                 app.import.passphrase.validated().is_err(),
@@ -65,13 +82,12 @@ fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
 
 #[test]
 fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
-    use egui::ImeEvent;
     let prefix = "z".repeat(4096);
     for (click, initial) in [(true, "b"), (true, ""), (false, "b")] {
-        for suffixes in [["x", "y"], ["", ""]] {
+        for (suffix, split) in [("x", true), ("𠮷", false), ("", true), ("", false)] {
             let (mut app, ctx) = import_app();
             type_passphrases(&mut app, &ctx, [initial; 2]);
-            for (i, suffix) in suffixes.into_iter().enumerate() {
+            for (i, id) in passphrase::PASSPHRASE_IDS.into_iter().enumerate() {
                 let mut input = screen();
                 if click {
                     let out = import_frame(&mut app, &ctx, screen());
@@ -82,28 +98,30 @@ fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
                         input.events.extend(select_all_input().events);
                     }
                 } else {
-                    let id = Id::new(passphrase::PASSPHRASE_IDS[i]);
-                    ctx.memory_mut(|m| m.request_focus(id));
+                    ctx.memory_mut(|m| m.request_focus(Id::new(id)));
                     input = key_input(egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
                 }
-                input.events.extend([
-                    Event::Ime(ImeEvent::Enabled),
-                    Event::Ime(ImeEvent::Preedit("a".into())),
-                ]);
-                let composing = import_frame(&mut app, &ctx, input);
-                assert!(composing.platform_output.ime.is_some());
-                let mut commit = screen();
-                commit.events.extend([
-                    Event::Ime(ImeEvent::Commit(format!("{prefix}{suffix}"))),
-                    Event::Ime(ImeEvent::Disabled),
-                ]);
-                import_frame(&mut app, &ctx, commit);
+                input.events.extend(preedit("a"));
+                if split {
+                    let composing = import_frame(&mut app, &ctx, input);
+                    assert!(composing.platform_output.ime.is_some());
+                    assert_eq!(app.import.passphrase.values()[i], initial);
+                    input = screen();
+                } else {
+                    // AppKit may send Disabled immediately before the commit.
+                    input.events.push(Event::Ime(ImeEvent::Disabled));
+                }
+                input.events.extend(commit(format!("{prefix}{suffix}")));
+                import_frame(&mut app, &ctx, input);
+                let value = app.import.passphrase.values()[i];
+                assert_eq!(value.len(), 4096 + suffix.len());
+                assert_eq!(value.strip_prefix(&prefix), Some(suffix));
                 assert!(ctx.input(|state| state.events.iter().any(|event| {
                     matches!(event, Event::Ime(ImeEvent::Commit(text)) if text.strip_prefix(&prefix) == Some(suffix))
                 })));
             }
             let result = app.import.passphrase.validated();
-            if suffixes[0].is_empty() {
+            if suffix.is_empty() {
                 assert!(result.is_ok_and(|value| value == prefix), "click={click}");
             } else {
                 assert!(result.is_err(), "click={click}");
@@ -114,25 +132,18 @@ fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
 
 #[test]
 fn long_ime_preedit_can_commit_a_passphrase_at_the_byte_limit() {
-    use egui::ImeEvent;
     let (mut app, ctx) = import_app();
     let prefix = "a".repeat(4093);
     type_passphrases(&mut app, &ctx, [&prefix; 2]);
     for (id, split) in passphrase::PASSPHRASE_IDS.into_iter().zip([true, false]) {
         ctx.memory_mut(|m| m.request_focus(Id::new(id)));
         let mut input = screen();
-        input.events.extend([
-            Event::Ime(ImeEvent::Enabled),
-            Event::Ime(ImeEvent::Preedit("zhongguo".into())),
-        ]);
+        input.events.extend(preedit("zhongguo"));
         if split {
             import_frame(&mut app, &ctx, input);
             input = screen();
         }
-        input.events.extend([
-            Event::Ime(ImeEvent::Commit("中".into())),
-            Event::Ime(ImeEvent::Disabled),
-        ]);
+        input.events.extend(commit("中"));
         import_frame(&mut app, &ctx, input);
     }
     let result = app.import.passphrase.validated();
@@ -152,13 +163,8 @@ fn incomplete_passphrases_require_clearing_or_full_replacement() {
         test_ui::press(&mut edit, egui::Key::Backspace);
         if ime {
             // Ignoring a long candidate must not undo an earlier lost suffix.
-            use egui::ImeEvent;
-            edit.events.extend([
-                Event::Ime(ImeEvent::Enabled),
-                Event::Ime(ImeEvent::Preedit("zhongguo".into())),
-                Event::Ime(ImeEvent::Commit("中".into())),
-                Event::Ime(ImeEvent::Disabled),
-            ]);
+            edit.events.extend(preedit("zhongguo"));
+            edit.events.extend(commit("中"));
             test_ui::press(&mut edit, egui::Key::Backspace);
         }
         let out = import_frame(&mut app, &ctx, edit);

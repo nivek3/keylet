@@ -57,7 +57,7 @@ static SESSION: OnceLock<Mutex<Option<AppSession>>> = OnceLock::new();
 
 /// Validates the selection and requests its key pair from the registered app.
 ///
-/// The cancellation predicate runs while holding the session lock.
+/// The cancellation predicate can run while holding the session lock.
 ///
 /// # Errors
 ///
@@ -86,7 +86,7 @@ fn request(
     cancelled: impl Fn() -> bool,
 ) -> BridgeResult<KeyPair> {
     let selection = validation::wallet(input)?;
-    let helper = discover()?;
+    let helper = helper::discover(discover, &cancelled)?;
     unlock(&helper, &selection, cancelled)
 }
 
@@ -99,9 +99,7 @@ fn unlock(
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| WalletError::Keychain)?;
-    if cancelled() {
-        return Err(ClientError::Wallet(WalletError::Cancelled));
-    }
+    helper::check_cancelled(&cancelled)?;
     let reusable = match session.as_mut() {
         Some(app) if app.path == helper && app.ttl == selection.authentication_ttl => {
             app.process.running()?
@@ -110,7 +108,11 @@ fn unlock(
     };
     if !reusable {
         *session = None;
-        *session = Some(AppSession::start(helper, selection.authentication_ttl)?);
+        *session = Some(AppSession::start(
+            helper,
+            selection.authentication_ttl,
+            &cancelled,
+        )?);
     }
     let result = session.as_mut().ok_or(WalletError::Transport)?.read_key(
         selection,
@@ -131,7 +133,7 @@ struct AppSession {
 }
 
 impl AppSession {
-    fn start(helper: &Path, ttl: u64) -> BridgeResult<Self> {
+    fn start(helper: &Path, ttl: u64, cancelled: &impl Fn() -> bool) -> BridgeResult<Self> {
         let (secret, child_secret) = UnixStream::pair().map_err(|_| WalletError::Transport)?;
         secret
             .set_nonblocking(true)
@@ -149,7 +151,7 @@ impl AppSession {
                 Ok(())
             });
         }
-        let process = HelperProcess::spawn(&mut command)?;
+        let process = HelperProcess::spawn(&mut command, cancelled)?;
         drop(child_secret);
         Ok(Self {
             path: helper.to_path_buf(),
@@ -167,7 +169,7 @@ impl AppSession {
     ) -> BridgeResult<KeyPair> {
         let request =
             json!({"name": selection.name, "curve": selection.curve, "path": selection.path});
-        self.process.write_line(&request)?;
+        self.process.write_line(&request, &cancelled)?;
         let mut key = Zeroizing::new(Vec::with_capacity(32));
         let (out, err) = self.process.read_line(
             Reply::Wallet {
@@ -308,13 +310,14 @@ mod tests {
 
     #[test]
     fn wallet_selection_is_validated_before_discovery() {
+        let input = json!({"name":"test", "curve":"secp256k1"});
+        assert_discovery(WalletError::Cancelled.into(), |discover| {
+            request(&input, discover, || true)
+        });
         let check = |input: &Value, expected| {
             assert_discovery(expected, |discover| request(input, discover, || false));
         };
-        check(
-            &json!({"name":"test", "curve":"secp256k1"}),
-            ClientError::AppNotFound,
-        );
+        check(&input, ClientError::AppNotFound);
         for input in [
             json!({"name":"test"}),
             json!({"name":"test", "curve":"p256"}),
@@ -444,7 +447,7 @@ mod tests {
                 reply.to_string().replace('"', "\\\"")
             ));
             let selection = ed_selection();
-            let result = AppSession::start(&helper, selection.authentication_ttl)
+            let result = AppSession::start(&helper, selection.authentication_ttl, &|| false)
                 .unwrap()
                 .read_key(&selection, Duration::from_secs(2), || false);
             assert_eq!(
@@ -461,13 +464,50 @@ mod tests {
         let (root, helper) = fixture("/bin/sleep 2\n");
         let selection = ed_selection();
         let start = Instant::now();
-        let result = AppSession::start(&helper, selection.authentication_ttl)
+        let result = AppSession::start(&helper, selection.authentication_ttl, &|| false)
             .unwrap()
             .read_key(&selection, Duration::from_millis(40), || false);
         // Report the actual code if this ever fails (seen once on CI).
         assert_eq!(result.err(), Some(ClientError::AuthenticationTimeout));
         assert!(start.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallet_rechecks_cancellation_before_launch() {
+        let checked = Cell::new(false);
+        let result = unlock(
+            Path::new("/dev/null/not-an-executable"),
+            &ed_selection(),
+            || checked.replace(true),
+        );
+        assert_eq!(result.err(), Some(WalletError::Cancelled.into()));
+    }
+
+    #[test]
+    fn wallet_never_sends_a_cancelled_frame() {
+        let (root, helper) = fixture(
+            r#"read -r line
+case "$line" in
+    *cancelled*) echo INVALID_INPUT >&2 ;;
+    *) echo NOT_FOUND >&2 ;;
+esac
+exit 1
+"#,
+        );
+        let mut selection = ed_selection();
+        let mut session =
+            AppSession::start(&helper, selection.authentication_ttl, &|| false).unwrap();
+        let timeout = Duration::from_secs(2);
+        selection.name = "cancelled".into();
+        assert_eq!(
+            session.read_key(&selection, timeout, || true).err(),
+            Some(WalletError::Cancelled.into())
+        );
+        // The fixture reports which request reached it first.
+        let result = session.read_key(&ed_selection(), timeout, || false);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.err(), Some(WalletError::Missing.into()));
     }
 
     #[test]

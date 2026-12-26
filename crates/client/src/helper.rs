@@ -4,7 +4,7 @@ use super::{BridgeResult, ClientError, ClientError::InvalidHelperResponse, error
 use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -14,6 +14,23 @@ use zeroize::Zeroizing;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STDERR_BYTES: usize = 1_024;
+
+pub(super) fn check_cancelled(cancelled: &impl Fn() -> bool) -> BridgeResult<()> {
+    if cancelled() {
+        return Err(WalletError::Cancelled.into());
+    }
+    Ok(())
+}
+
+pub(super) fn discover(
+    executable: impl FnOnce() -> BridgeResult<PathBuf>,
+    cancelled: &impl Fn() -> bool,
+) -> BridgeResult<PathBuf> {
+    check_cancelled(cancelled)?;
+    let path = executable();
+    check_cancelled(cancelled)?;
+    path
+}
 
 /// A helper command with a minimal environment; secrets never come from the environment.
 pub(super) fn command(helper: &Path) -> Command {
@@ -58,6 +75,7 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> BridgeRe
 /// Only the wallet protocol has a separate, private, fixed-length channel.
 pub(super) enum Reply<'a> {
     Signer,
+    PublicKey,
     Wallet {
         socket: &'a mut UnixStream,
         key: &'a mut Zeroizing<Vec<u8>>,
@@ -74,7 +92,11 @@ impl Drop for HelperProcess {
 }
 
 impl HelperProcess {
-    pub(super) fn spawn(command: &mut Command) -> BridgeResult<Self> {
+    pub(super) fn spawn(
+        command: &mut Command,
+        cancelled: &impl Fn() -> bool,
+    ) -> BridgeResult<Self> {
+        check_cancelled(cancelled)?;
         let child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -95,9 +117,14 @@ impl HelperProcess {
             .is_none())
     }
 
-    pub(super) fn write_line(&mut self, frame: &serde_json::Value) -> BridgeResult<()> {
+    pub(super) fn write_line(
+        &mut self,
+        frame: &serde_json::Value,
+        cancelled: &impl Fn() -> bool,
+    ) -> BridgeResult<()> {
         let stdin = self.0.stdin.as_mut().ok_or(WalletError::Transport)?;
         let line = format!("{frame}\n");
+        check_cancelled(cancelled)?;
         stdin
             .write_all(line.as_bytes())
             .map_err(|_| WalletError::Transport.into())
@@ -111,17 +138,15 @@ impl HelperProcess {
     ) -> BridgeResult<(Vec<u8>, Vec<u8>)> {
         let (limit, interval_ms) = match reply {
             Reply::Wallet { .. } => (2_048, 10),
-            Reply::Signer => (4_096, 5),
+            Reply::Signer | Reply::PublicKey => (4_096, 5),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let deadline = Instant::now() + timeout;
         loop {
-            if cancelled() {
-                return Err(WalletError::Cancelled.into());
-            }
+            check_cancelled(&cancelled)?;
             let key_done = match &mut reply {
                 Reply::Wallet { socket, key } => drain(*socket, key, 32)?,
-                Reply::Signer => true,
+                Reply::Signer | Reply::PublicKey => true,
             };
             let stdout = self.0.stdout.as_mut().ok_or(WalletError::Transport)?;
             let stderr = self.0.stderr.as_mut().ok_or(WalletError::Transport)?;
@@ -131,14 +156,7 @@ impl HelperProcess {
                 Reply::Wallet { key, .. } if key.len() == 32 && out.last() == Some(&b'\n') => {
                     return Ok((out, err));
                 }
-                Reply::Signer if let Some(end) = out.iter().position(|&byte| byte == b'\n') => {
-                    // One request yields one line; anything after it is a protocol error.
-                    if end + 1 != out.len() {
-                        return Err(InvalidHelperResponse);
-                    }
-                    out.truncate(end);
-                    return Ok((out, err));
-                }
+                Reply::Signer if out.contains(&b'\n') => break,
                 _ => {}
             }
             if let Some(status) = self.0.try_wait().map_err(|_| WalletError::Transport)?
@@ -146,16 +164,24 @@ impl HelperProcess {
                 && out_done
                 && err_done
             {
-                return Err(if status.success() {
-                    InvalidHelperResponse
-                } else {
-                    reported_error(&err)
-                });
+                if !status.success() {
+                    return Err(reported_error(&err));
+                }
+                // Only the one-shot command requires both a successful exit and EOF.
+                if matches!(reply, Reply::PublicKey) {
+                    break;
+                }
+                return Err(InvalidHelperResponse);
             }
             if Instant::now() >= deadline {
                 return Err(ClientError::AuthenticationTimeout);
             }
             thread::sleep(Duration::from_millis(interval_ms));
         }
+        // Both signer commands require exactly one newline-terminated frame.
+        if out.pop() != Some(b'\n') || out.contains(&b'\n') {
+            return Err(InvalidHelperResponse);
+        }
+        Ok((out, err))
     }
 }

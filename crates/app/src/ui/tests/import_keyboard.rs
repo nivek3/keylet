@@ -67,12 +67,10 @@ fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
 fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
     use egui::ImeEvent;
     let prefix = "z".repeat(4096);
-    for click in [false, true] {
+    for (click, initial) in [(true, "b"), (true, ""), (false, "b")] {
         for suffixes in [["x", "y"], ["", ""]] {
             let (mut app, ctx) = import_app();
-            if !click {
-                type_passphrases(&mut app, &ctx, ["b"; 2]);
-            }
+            type_passphrases(&mut app, &ctx, [initial; 2]);
             for (i, suffix) in suffixes.into_iter().enumerate() {
                 let mut input = screen();
                 if click {
@@ -80,6 +78,9 @@ fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
                     let label = ["Passphrase (optional)", "Confirm passphrase"][i];
                     let pos = test_ui::text_rect(&out, label).left_bottom();
                     test_ui::click(&mut input, pos + egui::vec2(50.0, 20.0));
+                    if !initial.is_empty() {
+                        input.events.extend(select_all_input().events);
+                    }
                 } else {
                     let id = Id::new(passphrase::PASSPHRASE_IDS[i]);
                     ctx.memory_mut(|m| m.request_focus(id));
@@ -89,13 +90,17 @@ fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
                     Event::Ime(ImeEvent::Enabled),
                     Event::Ime(ImeEvent::Preedit("a".into())),
                 ]);
-                import_frame(&mut app, &ctx, input);
+                let composing = import_frame(&mut app, &ctx, input);
+                assert!(composing.platform_output.ime.is_some());
                 let mut commit = screen();
                 commit.events.extend([
                     Event::Ime(ImeEvent::Commit(format!("{prefix}{suffix}"))),
                     Event::Ime(ImeEvent::Disabled),
                 ]);
                 import_frame(&mut app, &ctx, commit);
+                assert!(ctx.input(|state| state.events.iter().any(|event| {
+                    matches!(event, Event::Ime(ImeEvent::Commit(text)) if text.strip_prefix(&prefix) == Some(suffix))
+                })));
             }
             let result = app.import.passphrase.validated();
             if suffixes[0].is_empty() {

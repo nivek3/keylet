@@ -94,29 +94,32 @@ pub(super) fn secret_input_field(
     }));
     state.store(ui.ctx(), field_id);
 
-    // A masked field only needs the composition cursor. egui can otherwise
-    // leave the temporary candidate in place of a commit after a focus change
-    // or a backwards selection. Move candidates aside for this widget only.
-    let mut hidden = Vec::new();
+    // egui can collapse a composition selection on focus changes and discard
+    // the commit. Feed only committed text through the normal editing path,
+    // moving strings back afterwards so other widgets see the original events.
+    let mut ime = Vec::new();
     ui.input_mut(|input| {
         for (index, event) in input.events.iter_mut().enumerate() {
-            if matches!(event, Event::Ime(ImeEvent::Preedit(_))) {
-                hidden.push((
-                    index,
-                    std::mem::replace(event, Event::Ime(ImeEvent::Enabled)),
-                ));
-            }
+            let text = match event {
+                Event::Ime(ImeEvent::Commit(text)) => std::mem::take(text),
+                Event::Ime(_) => String::new(),
+                _ => continue,
+            };
+            ime.push((index, std::mem::replace(event, Event::Text(text))));
         }
     });
     // SecretInput must see the entire insertion before egui can truncate it.
     let response = super::phrase::secret_field(ui, label, id, value, usize::MAX);
-    if !hidden.is_empty() {
+    if !ime.is_empty() {
         ui.input_mut(|input| {
-            for (index, event) in hidden {
-                // egui removes all IME events on focus changes.
-                if let Some(slot @ Event::Ime(ImeEvent::Enabled)) = input.events.get_mut(index) {
-                    *slot = event;
+            for (index, mut original) in ime {
+                let slot = &mut input.events[index];
+                if let (Event::Ime(ImeEvent::Commit(commit)), Event::Text(text)) =
+                    (&mut original, &mut *slot)
+                {
+                    *commit = std::mem::take(text);
                 }
+                *slot = original;
             }
         });
     }

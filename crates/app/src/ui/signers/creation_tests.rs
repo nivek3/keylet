@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{
-        Result, SignerKey, StoredWallet, derive_signer,
+        ETH_DERIVATION_PATH, Result, SignerKey, StoredWallet, derive_signer,
         record::{Identity, Record},
     },
     signer::{CreationVault, parse_create},

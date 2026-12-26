@@ -128,8 +128,6 @@ impl WalletApp {
                         .is_ok()
                         .then(|| self.vault.set_signer_authentication_ttl(signer));
                     if signer_result == Some(Ok(())) {
-                        self.cached_node_ttl = Some(node);
-                        self.cached_signer_ttl = Some(signer);
                         self.message.clear();
                         self.show_wallets();
                         self.show_toast("Settings saved");
@@ -153,10 +151,9 @@ impl WalletApp {
 
         // Keychain & catalog card
         theme::section(ui, "Keychain & catalog");
-        let group = self.vault.group.clone();
         let has_wallets = !self.wallets.is_empty();
         let (sync_clicked, delete_all_clicked) = theme::group(ui, |ui| {
-            theme::field_row(ui, "Access group", RowValue::Mono(&group), None);
+            theme::field_row(ui, "Access group", RowValue::Mono(&self.vault.group), None);
             theme::group_separator(ui);
             let sync = theme::field_row(
                 ui,
@@ -179,12 +176,7 @@ impl WalletApp {
             self.sync_wallets();
         }
         if delete_all_clicked {
-            self.confirm_delete(
-                self.wallets
-                    .iter()
-                    .map(|entry| entry.name.clone())
-                    .collect(),
-            );
+            self.confirm_delete_all();
         }
         ui.add_space(12.0);
     }

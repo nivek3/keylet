@@ -3,7 +3,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{DeserializeOwned, IntoDeserializer},
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use wallet_crypto::Curve;
 
 pub(super) fn request<T: DeserializeOwned>(input: &Value, error: ClientError) -> BridgeResult<T> {
@@ -14,13 +14,12 @@ pub(super) fn request<T: DeserializeOwned>(input: &Value, error: ClientError) ->
 }
 
 pub(super) fn reply<T: DeserializeOwned>(line: &[u8], err: &[u8]) -> BridgeResult<T> {
-    let invalid = ClientError::InvalidHelperResponse;
-    if !err.iter().all(u8::is_ascii_whitespace) {
-        return Err(invalid);
+    // Require an object (Serde structs also accept arrays). Decode directly
+    // so a map cannot silently overwrite a repeated field.
+    if !err.iter().all(u8::is_ascii_whitespace) || !line.trim_ascii_start().starts_with(b"{") {
+        return Err(ClientError::InvalidHelperResponse);
     }
-    // Require a JSON object. Struct deserializers also accept JSON arrays.
-    let object: Map<String, Value> = serde_json::from_slice(line).map_err(|_| invalid)?;
-    serde_json::from_value(Value::Object(object)).map_err(|_| invalid)
+    serde_json::from_slice(line).map_err(|_| ClientError::InvalidHelperResponse)
 }
 
 // With serde(default), a missing field is None. Present values must decode as T.

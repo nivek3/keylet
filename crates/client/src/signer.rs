@@ -7,7 +7,8 @@
 use super::{
     BridgeResult, ClientError,
     ClientError::{InvalidHelperResponse, InvalidSignerRequest},
-    drain, helper_command, nonblocking, protocol, reported_error,
+    helper::{self, HelperProcess, Reply, TIMEOUT},
+    protocol,
 };
 use k256::ecdsa::{
     RecoveryId, Signature as EcdsaSignature, VerifyingKey, signature::hazmat::PrehashVerifier,
@@ -16,10 +17,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    io::Write,
-    os::fd::AsRawFd,
-    path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio},
+    path::PathBuf,
+    process::Stdio,
     sync::{Condvar, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -30,12 +29,6 @@ use wallet_crypto::{
     valid_wallet_name,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(120);
-// Bound buffered helper output before trusting any of it.
-const MAX_STDOUT_BYTES: usize = 4_096;
-const MAX_STDERR_BYTES: usize = 1_024;
-// Check for output, exit, or cancellation between nonblocking reads.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Most signer sessions kept per process. The least recently used one closes first.
 const MAX_SESSIONS: usize = 8;
 
@@ -129,7 +122,7 @@ fn idle_session_to_close(slots: &mut Slots, key: &SessionKey) -> Option<SessionK
     for (other, slot) in slots {
         let Some(session) = slot else { continue };
         // Check the requested key too, even if the timer has not run yet.
-        if !matches!(session.process.child.try_wait(), Ok(None))
+        if session.process.running() != Ok(true)
             || session.remaining(other, now) == Some(Duration::ZERO)
         {
             return Some(other.clone());
@@ -344,15 +337,15 @@ fn sign_with(
     let mut process = if let Some(session) = lease.session.take() {
         session.process
     } else {
-        let mut args = vec!["signer".to_owned(), "session".to_owned(), key.name.clone()];
+        let mut command = helper::command(&key.helper);
+        command.args(["signer", "session", &key.name]);
         if let Some(ttl) = key.ttl {
-            args.extend(["--ttl".to_owned(), ttl.to_string()]);
+            command.arg("--ttl").arg(ttl.to_string());
         }
-        HelperProcess::start(&key.helper, &args, Stdio::piped())?
+        HelperProcess::spawn(&mut command)?
     };
-    let frame = json!({ "payload": encode_hex(&payload) });
-    process.write_line(&frame.to_string())?;
-    let (line, err) = process.read_line(TIMEOUT, &cancelled)?;
+    process.write_line(&json!({ "payload": encode_hex(&payload) }))?;
+    let (line, err) = process.read_line(Reply::Signer, TIMEOUT, cancelled)?;
     let signature = parse_signature(&key.name, &payload, &line, &err)?;
     if pool.can_retain(ttl) {
         lease.session = Some(Session {
@@ -371,9 +364,12 @@ fn public_key_with(
     let PublicKeyInput { name } = protocol::request(input, InvalidSignerRequest)?;
     check_name(&name)?;
     let helper = discover()?;
-    let args = ["signer".to_owned(), "public-key".to_owned(), name.clone()];
-    let mut process = HelperProcess::start(&helper, &args, Stdio::null())?;
-    let (line, err) = process.read_line(TIMEOUT, &cancelled)?;
+    let mut process = HelperProcess::spawn(
+        helper::command(&helper)
+            .args(["signer", "public-key", &name])
+            .stdin(Stdio::null()),
+    )?;
+    let (line, err) = process.read_line(Reply::Signer, TIMEOUT, cancelled)?;
     let response: SignerReply = protocol::reply(&line, &err)?;
     if response.signature.is_some() || response.recovery_id.is_some() {
         return Err(InvalidHelperResponse);
@@ -500,108 +496,13 @@ fn parse_signature(name: &str, payload: &[u8], line: &[u8], err: &[u8]) -> Bridg
     })
 }
 
-/// A helper process that answers one JSON line per request on stdout.
-struct HelperProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-}
-
-impl Drop for HelperProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl HelperProcess {
-    fn start(helper: &Path, args: &[String], stdin: Stdio) -> BridgeResult<Self> {
-        let mut command = helper_command(helper);
-        command
-            .args(args)
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|_| ClientError::HelperStartFailed)?;
-        let streams = (|| {
-            let stdout = child.stdout.take().ok_or(WalletError::Transport)?;
-            let stderr = child.stderr.take().ok_or(WalletError::Transport)?;
-            for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-                nonblocking(fd)?;
-            }
-            Ok((child.stdin.take(), stdout, stderr))
-        })();
-        match streams {
-            Ok((stdin, stdout, stderr)) => Ok(Self {
-                child,
-                stdin,
-                stdout,
-                stderr,
-            }),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
-            }
-        }
-    }
-
-    fn write_line(&mut self, line: &str) -> BridgeResult<()> {
-        let stdin = self.stdin.as_mut().ok_or(WalletError::Transport)?;
-        writeln!(stdin, "{line}")
-            .and_then(|()| stdin.flush())
-            .map_err(|_| WalletError::Transport.into())
-    }
-
-    /// Reads exactly one newline-terminated response and any stderr seen so far.
-    fn read_line(
-        &mut self,
-        timeout: Duration,
-        cancelled: &impl Fn() -> bool,
-    ) -> BridgeResult<(Vec<u8>, Vec<u8>)> {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let deadline = Instant::now() + timeout;
-        loop {
-            if cancelled() {
-                return Err(ClientError::Wallet(WalletError::Cancelled));
-            }
-            let out_done = drain(&mut self.stdout, &mut out, MAX_STDOUT_BYTES)?;
-            let err_done = drain(&mut self.stderr, &mut err, MAX_STDERR_BYTES)?;
-            if let Some(end) = out.iter().position(|byte| *byte == b'\n') {
-                // One request yields one line; anything after it is a protocol error.
-                if end + 1 != out.len() {
-                    return Err(InvalidHelperResponse);
-                }
-                out.truncate(end);
-                return Ok((out, err));
-            }
-            if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Transport)?
-                && out_done
-                && err_done
-            {
-                return Err(if status.success() {
-                    InvalidHelperResponse
-                } else {
-                    reported_error(&err)
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(ClientError::AuthenticationTimeout);
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::fixture;
     use k256::ecdsa::SigningKey as EcdsaKey;
     use solana_ed25519::ed_sigs::SigningKey as EdKey;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, path::Path};
 
     const DIGEST: [u8; 32] = [7; 32];
 
@@ -759,14 +660,6 @@ mod tests {
         );
     }
 
-    fn fixture(script: &str) -> (PathBuf, PathBuf) {
-        let root = crate::tests::folder();
-        let helper = root.join("helper.sh");
-        fs::write(&helper, format!("#!/bin/sh\n{script}")).unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        (root, helper)
-    }
-
     // Session tests share the process-wide cache, and eviction is global.
     static SESSION_TESTS: Mutex<()> = Mutex::new(());
 
@@ -877,7 +770,7 @@ done"#
         ));
         let sign = |ttl: u64| {
             let input = json!({"name": "bounded", "payload": encode_hex(&DIGEST), "authTTL": ttl});
-            sign_for_test(&input, helper.clone(), || false).map(drop)
+            sign_with(&input, || Ok(helper.clone()), || false).map(drop)
         };
         let starts = || {
             fs::read_to_string(helper.with_extension("sh.starts"))
@@ -929,7 +822,7 @@ done"#
             if let Some(ttl) = ttl {
                 input["authTTL"] = json!(ttl);
             }
-            sign_for_test(&input, helper.clone(), || false)
+            sign_with(&input, || Ok(helper.clone()), || false)
         };
         let starts = || fs::read_to_string(helper.with_extension("sh.starts")).unwrap();
         for _ in 0..3 {
@@ -964,36 +857,55 @@ done"#
             "[ \"$*\" = 'signer public-key sol' ] || {{ echo INVALID_INPUT >&2; exit 1; }}\necho '{}'\n",
             Value::Object(public.clone())
         ));
-        let key = public_key_for_test(&json!({"name": "sol"}), helper.clone(), || false).unwrap();
+        let read = |input: &Value| public_key_with(input, || Ok(helper.clone()), || false);
+        let key = read(&json!({"name": "sol"})).unwrap();
         assert_eq!(
             (key.curve, key.public_key.as_str()),
             (Curve::Ed25519, public["publicKey"].as_str().unwrap())
         );
         assert_eq!(
-            public_key_for_test(&json!({"name": "other"}), helper, || false).err(),
+            read(&json!({"name": "other"})).err(),
             Some(ClientError::Wallet(WalletError::Input))
         );
         assert_eq!(
-            public_key_for_test(&json!({"name": "sol", "x": 1}), PathBuf::new(), || false).err(),
+            read(&json!({"name": "sol", "x": 1})).err(),
             Some(InvalidSignerRequest)
         );
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
+    fn signer_rejects_extra_lines_and_oversized_output() {
+        for script in [
+            r"printf 'one\ntwo\n'",
+            r"printf '%4096d\n' 0",
+            "printf '%1025d' 0 >&2",
+        ] {
+            let mut process =
+                HelperProcess::spawn(helper::command(Path::new("/bin/sh")).args(["-c", script]))
+                    .unwrap();
+            assert_eq!(
+                process.read_line(Reply::Signer, Duration::from_secs(2), || false),
+                Err(InvalidHelperResponse)
+            );
+        }
+    }
+
+    #[test]
     fn stalled_signer_times_out_and_cancellation_stops_waiting() {
         let (root, helper) = fixture("/bin/sleep 2\n");
-        let args = ["signer".to_owned()];
         let start = Instant::now();
-        let mut process = HelperProcess::start(&helper, &args, Stdio::piped()).unwrap();
+        let mut process = HelperProcess::spawn(helper::command(&helper).arg("signer")).unwrap();
         assert_eq!(
             process
-                .read_line(Duration::from_millis(40), &|| false)
+                .read_line(Reply::Signer, Duration::from_millis(40), || false)
                 .err(),
             Some(ClientError::AuthenticationTimeout)
         );
         assert_eq!(
-            process.read_line(Duration::from_secs(5), &|| true).err(),
+            process
+                .read_line(Reply::Signer, Duration::from_secs(5), || true)
+                .err(),
             Some(ClientError::Wallet(WalletError::Cancelled))
         );
         assert!(start.elapsed() < Duration::from_secs(1));

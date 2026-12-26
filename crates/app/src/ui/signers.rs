@@ -1,12 +1,12 @@
 #[cfg(test)]
 mod creation_tests;
-use super::{PendingNavigation, Stage, WalletApp};
+use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
     catalog::SignerCatalog,
     macos::AuthContext,
     model::{
-        Curve, ETH_DERIVATION_PATH, SOL_DERIVATION_PATH, SignerKey, SignerOrigin, SignerSummary,
-        WalletError,
+        Curve, SOL_DERIVATION_PATH, SignerKey, SignerOrigin, SignerSummary, WalletError,
+        account_path,
         record::{Policy, Source, State},
     },
     signer::{Create, parse_key},
@@ -21,20 +21,20 @@ enum SignerCopyField {
     SolanaAddress,
 }
 
+enum DetailAction {
+    Copy(SignerCopyField),
+    Verify,
+    Export,
+    Navigate(PendingNavigation),
+    Delete,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum NewSignerMode {
     #[default]
     Random,
     Derive,
     Import,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum SignerSnippetLang {
-    #[default]
-    Node,
-    Python,
-    Cli,
 }
 
 enum ImportPreview {
@@ -152,43 +152,40 @@ impl SignerView {
         }
     }
 
-    pub(super) fn snippet(
-        signer: &SignerSummary,
-        lang: SignerSnippetLang,
-        signer_ttl_secs: u64,
-    ) -> String {
+    pub(super) fn snippet(signer: &SignerSummary, sdk: Sdk) -> String {
         let name = &signer.name;
-        let is_ed = signer.curve != Some(Curve::Secp256k1);
-        match lang {
-            SignerSnippetLang::Node => {
-                let payload = if is_ed {
-                    "serializedSolanaMessage"
-                } else {
-                    "digest32Bytes"
-                };
-                format!(
-                    "import {{ signWithSigner }} from 'keylet';\nconst {{ signature, publicKey }} = await signWithSigner({{\n  name: '{name}',\n  payload: {payload},\n}});"
-                )
-            }
-            SignerSnippetLang::Python => {
-                let payload = if is_ed {
-                    "message_bytes"
-                } else {
-                    "digest_32_bytes"
-                };
-                format!(
-                    "from keylet import sign_with_signer\nres = sign_with_signer(name=\"{name}\", payload={payload})"
-                )
-            }
-            SignerSnippetLang::Cli => format!(
-                "keylet signer session {name} --ttl {signer_ttl_secs}\n# stdin: {{\"payload\":\"0x<{}>\"}}",
-                if is_ed {
-                    "1..1232 bytes hex"
-                } else {
-                    "32-byte digest hex"
-                }
+        let (node, python) = if signer.curve == Some(Curve::Secp256k1) {
+            ("digest32Bytes", "digest_32_bytes")
+        } else {
+            ("serializedSolanaMessage", "message_bytes")
+        };
+        match sdk {
+            Sdk::Node => format!(
+                "import {{ signWithSigner }} from 'keylet';\nconst {{ signature, publicKey }} = await signWithSigner({{\n  name: '{name}',\n  payload: {node},\n}});"
+            ),
+            Sdk::Python => format!(
+                "from keylet import sign_with_signer\nres = sign_with_signer(name=\"{name}\", payload={python})"
             ),
         }
+    }
+
+    pub(super) fn session_command(signer: &SignerSummary, ttl: u64) -> String {
+        let name = &signer.name;
+        let payload = if signer.curve == Some(Curve::Secp256k1) {
+            "32-byte digest hex"
+        } else {
+            "1..1232 bytes hex"
+        };
+        format!(
+            "keylet signer session {name} --ttl {ttl}\n# stdin: {{\"payload\":\"0x<{payload}>\"}}"
+        )
+    }
+}
+
+fn curve_label(curve: Curve) -> &'static str {
+    match curve {
+        Curve::Ed25519 => "Ed25519",
+        Curve::Secp256k1 => "secp256k1",
     }
 }
 
@@ -196,11 +193,7 @@ pub(super) fn signer_subtitle(entry: &SignerSummary) -> String {
     if entry.state == State::Unavailable {
         return "Unavailable".into();
     }
-    let curve = match entry.curve {
-        Some(Curve::Ed25519) => "Ed25519",
-        Some(Curve::Secp256k1) => "secp256k1",
-        None => "Signer",
-    };
+    let curve = entry.curve.map_or("Signer", curve_label);
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random",
         Some(SignerOrigin::Imported) => " · Imported",
@@ -211,11 +204,7 @@ pub(super) fn signer_subtitle(entry: &SignerSummary) -> String {
 }
 
 fn detail_subtitle(entry: &SignerSummary) -> String {
-    let curve = match entry.curve {
-        Some(Curve::Ed25519) => "Ed25519",
-        Some(Curve::Secp256k1) => "secp256k1",
-        None => "Not synced",
-    };
+    let curve = entry.curve.map_or("Not synced", curve_label);
     let origin = match &entry.origin {
         Some(SignerOrigin::Random) => " · Random on this Mac",
         Some(SignerOrigin::Imported) => " · Imported private key",
@@ -243,45 +232,45 @@ impl WalletApp {
         self.request_navigation(PendingNavigation::SelectSigner(name));
     }
 
-    pub(super) fn visible_signers(&self) -> impl Iterator<Item = &SignerSummary> {
+    pub(super) fn visible_signers(&self) -> impl DoubleEndedIterator<Item = &SignerSummary> {
         self.signers
             .iter()
             .filter(|entry| entry.matches(&self.search))
     }
 
+    pub(super) fn matching_signer(&self, name: &str) -> Option<&SignerSummary> {
+        self.signers
+            .iter()
+            .find(|entry| entry.name == name && entry.matches(&self.search))
+    }
+
     pub(super) fn selected_signer_entry(&self) -> Option<&SignerSummary> {
-        self.visible_signers()
-            .find(|entry| Some(&entry.name) == self.selected_signer.as_ref())
+        self.selected_signer
+            .as_deref()
+            .and_then(|name| self.matching_signer(name))
             .or_else(|| self.visible_signers().next())
     }
 
     pub(super) fn signer_detail(&mut self, ui: &mut egui::Ui) {
-        let Some(entry) = self.selected_signer_entry().cloned() else {
-            if self.search.trim().is_empty() {
-                self.signer_empty_state(ui);
-            } else {
-                self.empty_state(ui);
-            }
+        let Some(entry) = self.selected_signer_entry() else {
+            self.empty_state(ui, Stage::Signers);
             return;
         };
         if entry.state == State::Unavailable {
-            theme::signer_detail_header(ui, &entry.name, "Unavailable");
+            theme::detail_header(ui, theme::ListItem::Signer(&entry.name), "Unavailable");
             theme::footnote(
                 ui,
                 "This record could not be verified. The original item and cache were left untouched.",
             );
             return;
         }
-        let subtitle = detail_subtitle(&entry);
-        theme::signer_detail_header(ui, &entry.name, &subtitle);
+        let subtitle = detail_subtitle(entry);
+        theme::detail_header(ui, theme::ListItem::Signer(&entry.name), &subtitle);
         ui.add_space(14.0);
 
-        let mut export_clicked = false;
+        let mut action = None;
+        let verified = matches!(entry.state, State::Verified(_));
         let copied = self.copied.filter(|_| self.clipboard.has_copy());
-        let mut copy_field: Option<SignerCopyField> = None;
-        let mut verify_clicked = false;
-        let mut open_settings = false;
-        let mut jump_wallet: Option<String> = None;
 
         let ttl_mins = self.cached_signer_ttl.unwrap_or(0) / 60;
         let session_value = if ttl_mins == 0 {
@@ -292,11 +281,11 @@ impl WalletApp {
 
         theme::group(ui, |ui| {
             if let Some(pk) = &entry.public_key
-                && matches!(entry.state, State::Verified(_))
+                && verified
             {
                 let is_copied = copied == Some("Public key");
                 if theme::address_row(ui, "Public Key", pk, is_copied).clicked() {
-                    copy_field = Some(SignerCopyField::PublicKey);
+                    action = Some(DetailAction::Copy(SignerCopyField::PublicKey));
                 }
             } else if theme::field_row(
                 ui,
@@ -306,15 +295,15 @@ impl WalletApp {
             )
             .clicked()
             {
-                verify_clicked = true;
+                action = Some(DetailAction::Verify);
             }
             if let Some(addr) = &entry.address
-                && matches!(entry.state, State::Verified(_))
+                && verified
             {
                 theme::group_separator(ui);
                 let is_copied = copied == Some("Solana address");
                 if theme::address_row(ui, "Solana Address", addr, is_copied).clicked() {
-                    copy_field = Some(SignerCopyField::SolanaAddress);
+                    action = Some(DetailAction::Copy(SignerCopyField::SolanaAddress));
                 }
             }
             theme::group_separator(ui);
@@ -338,10 +327,13 @@ impl WalletApp {
                         theme::field_row(ui, "Backup", backup, Some("Export"))
                     })
                     .inner;
-                export_clicked = !busy
+                if !busy
                     && response
                         .on_disabled_hover_text("Finish the previous clipboard task first")
-                        .clicked();
+                        .clicked()
+                {
+                    action = Some(DetailAction::Export);
+                }
             } else {
                 theme::field_row(ui, "Backup", backup, None);
             }
@@ -357,12 +349,14 @@ impl WalletApp {
                 )
                 .clicked()
                 {
-                    jump_wallet = Some(wallet.clone());
+                    action = Some(DetailAction::Navigate(PendingNavigation::SelectWallet(
+                        wallet.clone(),
+                    )));
                 }
                 theme::group_separator(ui);
             }
             if theme::disclosure_row(ui, "Signing Session", Some(&session_value), false).clicked() {
-                open_settings = true;
+                action = Some(DetailAction::Navigate(PendingNavigation::OpenSettings));
             }
             theme::group_separator(ui);
             if theme::field_row(
@@ -373,7 +367,7 @@ impl WalletApp {
             )
             .clicked()
             {
-                verify_clicked = true;
+                action = Some(DetailAction::Verify);
             }
         });
 
@@ -384,65 +378,37 @@ impl WalletApp {
         };
         theme::footnote(ui, footnote);
 
-        if export_clicked {
-            self.clipboard_gate.set_blocked(true);
-            self.export = Some(crate::export::ExportController::new(
-                entry.name.clone(),
-                Some(entry),
-            ));
-            ui.ctx().request_repaint();
-            return;
-        }
-        if let Some(field) = copy_field {
-            self.copy_signer_field(&entry, field);
-        }
-        if verify_clicked {
-            self.refresh_signer_public_key(&entry);
-        }
-        if open_settings {
-            self.open_settings();
-            return;
-        }
-        if let Some(wallet_name) = jump_wallet {
-            self.select_wallet(wallet_name);
-            return;
-        }
-
         ui.add_space(16.0);
         let delete = theme::group(ui, |ui| theme::destructive_row(ui, "Delete Signer…")).inner;
         if delete.clicked() {
-            if entry.public_key.is_some() && matches!(entry.state, State::Verified(_)) {
+            action = Some(DetailAction::Delete);
+        }
+        ui.add_space(12.0);
+
+        let Some(action) = action else { return };
+        let entry = entry.clone();
+        match action {
+            DetailAction::Navigate(target) => self.request_navigation(target),
+            DetailAction::Copy(field) => self.copy_signer_field(&entry, field),
+            DetailAction::Verify => self.refresh_signer_public_key(&entry),
+            DetailAction::Export => {
+                self.clipboard_gate.set_blocked(true);
+                self.export = Some(crate::export::ExportController::new(
+                    entry.name.clone(),
+                    Some(entry),
+                ));
+                ui.ctx().request_repaint();
+            }
+            DetailAction::Delete if verified && entry.public_key.is_some() => {
                 self.signer_view.delete_target = Some(entry);
                 self.signer_view.delete_confirmed = false;
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
-            } else {
+            }
+            DetailAction::Delete => {
                 self.message = "Verify this signer from Keychain before deleting so its public key can be confirmed.".into();
             }
         }
-        ui.add_space(12.0);
-    }
-
-    fn signer_empty_state(&mut self, ui: &mut egui::Ui) {
-        let p = theme::palette(ui);
-        ui.add_space((ui.available_height() * 0.22).clamp(24.0, 120.0));
-        ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("No Signers").font(theme::medium_font(20.0)));
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(
-                        "Create a signer on this Mac. Signing only is the default.",
-                    )
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(14.0);
-            if theme::primary(ui, "New Signer").clicked() {
-                self.start_new_signer();
-            }
-        });
     }
 
     fn remember_signer(&mut self, summary: SignerSummary) {
@@ -451,21 +417,36 @@ impl WalletApp {
         self.signers.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
-    fn copy_signer_field(&mut self, entry: &SignerSummary, field: SignerCopyField) {
+    fn signer_error(&mut self, entry: &SignerSummary, error: WalletError) {
+        if error == WalletError::Corrupt {
+            self.remember_signer(SignerSummary {
+                name: entry.name.clone(),
+                state: State::Unavailable,
+                ..SignerSummary::default()
+            });
+        }
+        self.message = format!("Unable to verify signer ({error}).");
+    }
+
+    fn verify_signer(&mut self, entry: &SignerSummary, reason: &str) -> Option<SignerSummary> {
         self.prepare_authentication();
-        let context = AuthContext::new(
-            &format!("verify and copy the public key of signer {}", entry.name),
-            false,
-        );
-        let verified = match self
+        let context = AuthContext::new(reason, false);
+        match self
             .vault
             .refresh_signer(&entry.name, Some(entry), &context)
         {
-            Ok(summary) => summary,
+            Ok(summary) => Some(summary),
             Err(error) => {
                 self.signer_error(entry, error);
-                return;
+                None
             }
+        }
+    }
+
+    fn copy_signer_field(&mut self, entry: &SignerSummary, field: SignerCopyField) {
+        let reason = format!("verify and copy the public key of signer {}", entry.name);
+        let Some(verified) = self.verify_signer(entry, &reason) else {
+            return;
         };
         if entry.conflicts_with(&verified) {
             self.remember_signer(verified);
@@ -481,46 +462,21 @@ impl WalletApp {
             self.message = "Unable to read the requested signer value.".into();
             return;
         };
-        if self.clipboard.copy(value).is_ok() {
-            self.copied = Some(label);
-            self.message.clear();
-        } else {
-            self.message = "Unable to copy to clipboard.".into();
-        }
-    }
-
-    fn signer_error(&mut self, entry: &SignerSummary, error: WalletError) {
-        if error == WalletError::Corrupt {
-            self.remember_signer(SignerSummary {
-                name: entry.name.clone(),
-                state: State::Unavailable,
-                ..SignerSummary::default()
-            });
-        }
-        self.message = format!("Unable to verify signer ({error}).");
+        self.copy_public_text(label, value, "Unable to copy to clipboard.");
     }
 
     fn refresh_signer_public_key(&mut self, entry: &SignerSummary) {
-        self.prepare_authentication();
-        let context = AuthContext::new(
-            &format!("read the public key of signer \"{}\"", entry.name),
-            false,
-        );
-        match self
-            .vault
-            .refresh_signer(&entry.name, Some(entry), &context)
-        {
-            Ok(summary) => {
-                let changed = entry.conflicts_with(&summary);
-                self.remember_signer(summary);
-                if changed {
-                    self.message = "Cached details conflict with Keychain. Review the verified signer before taking another action.".into();
-                } else {
-                    self.message.clear();
-                    self.show_toast("Signer verified");
-                }
-            }
-            Err(error) => self.signer_error(entry, error),
+        let reason = format!("read the public key of signer \"{}\"", entry.name);
+        let Some(summary) = self.verify_signer(entry, &reason) else {
+            return;
+        };
+        let changed = entry.conflicts_with(&summary);
+        self.remember_signer(summary);
+        if changed {
+            self.message = "Cached details conflict with Keychain. Review the verified signer before taking another action.".into();
+        } else {
+            self.message.clear();
+            self.show_toast("Signer verified");
         }
     }
 
@@ -602,10 +558,7 @@ impl WalletApp {
         )
         .changed();
         if curve_changed {
-            self.signer_view.path = match self.signer_view.curve {
-                Curve::Ed25519 => SOL_DERIVATION_PATH.into(),
-                Curve::Secp256k1 => ETH_DERIVATION_PATH.into(),
-            };
+            self.signer_view.path = account_path(self.signer_view.curve, 0);
         }
         ui.add_space(8.0);
 
@@ -855,11 +808,9 @@ mod tests {
             origin: Some(SignerOrigin::Random),
         };
         assert_eq!(signer_subtitle(&ed), "Ed25519 · Random");
-        assert!(SignerView::snippet(&ed, SignerSnippetLang::Node, 0).contains("signWithSigner"));
-        assert!(
-            SignerView::snippet(&ed, SignerSnippetLang::Python, 0).contains("sign_with_signer")
-        );
-        assert!(SignerView::snippet(&ed, SignerSnippetLang::Cli, 300).contains("--ttl 300"));
+        assert!(SignerView::snippet(&ed, Sdk::Node).contains("signWithSigner"));
+        assert!(SignerView::snippet(&ed, Sdk::Python).contains("sign_with_signer"));
+        assert!(SignerView::session_command(&ed, 300).contains("--ttl 300"));
 
         let evm = SignerSummary {
             state: crate::model::record::State::Cached,

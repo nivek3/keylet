@@ -4,7 +4,7 @@ use crate::model::record::Policy;
 use crate::{
     catalog::SignerCatalog,
     emit,
-    macos::{self, AuthContext, AuthenticationSession, Vault},
+    macos::{self, AuthContext, Vault},
     model::{self, Curve, Result, SignerKey, SignerOrigin, SignerSummary, WalletError},
 };
 pub(crate) use create::Create;
@@ -15,7 +15,6 @@ use sha3::{Digest, Sha3_256};
 use solana_ed25519::ed_sigs::SigningKey;
 use std::{
     io::Read,
-    os::fd::FromRawFd,
     time::{Duration, Instant},
 };
 use wallet_crypto::{MAX_SIGNER_PAYLOAD_BYTES, SECP256K1_DIGEST_BYTES, decode_hex, encode_hex};
@@ -72,12 +71,7 @@ struct SessionRequest {
 }
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<u8>> {
-    // Serde also accepts positional arrays for structs. Require a JSON object,
-    // retaining the derived deserializer's duplicate and unknown field checks.
-    if !frame.trim_ascii_start().starts_with(b"{") {
-        return Err(WalletError::Input);
-    }
-    let request: SessionRequest = serde_json::from_slice(frame).map_err(|_| WalletError::Input)?;
+    let request: SessionRequest = crate::decode_request(frame)?;
     let payload = decode_hex(&request.payload).ok_or(WalletError::Input)?;
     if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
         return Err(WalletError::Input);
@@ -230,12 +224,10 @@ fn session_reason(name: &str, payload: &[u8], ttl: u64) -> String {
 
 fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
     macos::initialize_accessory()?;
-    let mut auth = AuthenticationSession::default();
+    let mut input = crate::session_input(&std::io::stdin())?;
     let mut pinned = Selection::default();
-    // Read unbuffered so polling the descriptor sees every byte not yet consumed.
-    // SAFETY: fd 0 is this process's stdin and nothing else here reads it; ManuallyDrop keeps the File from closing it.
-    let mut input = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
-    while let Some(frame) = crate::read_frame(&mut *input, &mut auth, Some(0), MAX_FRAME_BYTES)? {
+    while let Some(frame) = crate::read_frame(&mut input, MAX_FRAME_BYTES)? {
+        let auth = &mut input.get_mut().auth;
         let payload = parse_frame(&frame)?;
         objc2::rc::autoreleasepool(|_| -> Result<()> {
             // The saved setting is an upper bound and also applies to running sessions.

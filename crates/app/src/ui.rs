@@ -58,6 +58,12 @@ enum Stage {
     Fatal,
 }
 
+#[derive(Clone, Copy)]
+enum Back {
+    Toolbar,
+    Escape,
+}
+
 impl Stage {
     fn page_column(self, ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         let max_width = match self {
@@ -87,15 +93,19 @@ impl Stage {
         )
     }
 
-    fn previous(self) -> Option<Self> {
+    fn back_destination(self, via: Back) -> Option<Self> {
         match self {
             Self::Wallets | Self::Signers | Self::Fatal => None,
             Self::DeleteSigner => Some(Self::Signers),
+            Self::Welcome | Self::NewSigner | Self::Settings | Self::ViewPhrase | Self::Delete => {
+                Some(Self::Wallets)
+            }
+            _ if matches!(via, Back::Escape) => None,
             Self::Details => Some(Self::Welcome),
             Self::Secrets => Some(Self::Details),
             Self::Reveal => Some(Self::Secrets),
             Self::Backup | Self::Confirm => Some(Self::Reveal),
-            _ => Some(Self::Wallets),
+            Self::Success(_) => Some(Self::Wallets),
         }
     }
 }
@@ -335,28 +345,23 @@ impl WalletApp {
         Ok(())
     }
 
-    fn navigate_back(&mut self) {
-        let Some(previous) = self.stage.previous() else {
-            self.revealed.clear();
-            self.sidebar_visible = true;
-            return;
-        };
-        // Keep the unsaved backup when stepping back within its confirmation flow.
-        if matches!(self.stage, Stage::Backup | Stage::Confirm) {
-            self.clipboard.clear();
-            self.backup_confirmation.clear();
-            self.backup_visible_until = None;
-        } else {
-            let choice = self.import.passphrase.choice_only();
-            self.wipe_draft();
-            self.import.passphrase = choice;
+    fn navigate_back(&mut self, destination: Stage) {
+        match destination {
+            Stage::Wallets => return self.show_wallets(),
+            Stage::Reveal => {
+                // Mask the backup without discarding the unsaved wallet.
+                self.clipboard.clear();
+                self.backup_confirmation.clear();
+                self.backup_visible_until = None;
+            }
+            _ => {
+                let choice = self.import.passphrase.choice_only();
+                self.wipe_draft();
+                self.import.passphrase = choice;
+            }
         }
         self.message.clear();
-        if previous == Stage::Wallets {
-            self.show_wallets();
-        } else {
-            self.stage = previous;
-        }
+        self.stage = destination;
     }
 
     fn return_to_wallets(&mut self) {
@@ -367,6 +372,10 @@ impl WalletApp {
     }
 
     pub(super) fn request_navigation(&mut self, target: PendingNavigation) {
+        // Shortcuts can still arrive while the discard dialog is open.
+        if self.pending_navigation.is_some() {
+            return;
+        }
         if self.stage.has_draft() {
             self.revealed.clear();
             self.clipboard.clear();
@@ -511,28 +520,6 @@ impl WalletApp {
         }
     }
 
-    fn title(&self) -> &'static str {
-        match self.stage {
-            Stage::Welcome => "Add to Keylet",
-            Stage::Wallets => "Wallets",
-            Stage::Signers => "Signers",
-            Stage::NewSigner => "New Signer",
-            Stage::DeleteSigner | Stage::Delete => "Confirm deletion",
-            Stage::Settings => "Settings",
-            Stage::Details | Stage::Secrets => match self.setup {
-                WalletSetup::Create => "New wallet",
-                WalletSetup::Import => "Import wallet",
-            },
-            Stage::Reveal | Stage::Backup | Stage::ViewPhrase => "Seed phrase",
-            Stage::Confirm => "Verify backup",
-            Stage::Success(WalletOutcome::Imported) => "Wallet imported",
-            Stage::Success(WalletOutcome::BackupVerified | WalletOutcome::BackupSkipped) => {
-                "Wallet created"
-            }
-            Stage::Fatal => "Unable to open the wallet",
-        }
-    }
-
     fn content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         match self.stage {
             Stage::Welcome => self.show_welcome(ui),
@@ -573,13 +560,15 @@ impl WalletApp {
         }
     }
 
+    const SETTINGS_TITLE: &str = "Settings";
+
     fn page_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         let p = theme::palette(ui);
         // Keep the error in the title row so Save stays visible at the minimum window size.
         if self.stage == Stage::Settings && !self.message.is_empty() {
             self.stage.page_column(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(self.title());
+                    ui.heading(Self::SETTINGS_TITLE);
                     ui.add(
                         egui::Label::new(egui::RichText::new(&self.message).color(p.danger_ink))
                             .wrap(),
@@ -601,25 +590,45 @@ impl WalletApp {
         }
     }
 
+    fn page_header(&self, ui: &mut egui::Ui) {
+        let setup_title = match self.setup {
+            WalletSetup::Create => "New wallet",
+            WalletSetup::Import => "Import wallet",
+        };
+        let (title, wallet) = match self.stage {
+            // Detail pages and deletion prompts have their own headings.
+            Stage::Wallets
+            | Stage::Signers
+            | Stage::ViewPhrase
+            | Stage::Delete
+            | Stage::DeleteSigner => return,
+            Stage::Settings if !self.message.is_empty() => return,
+            Stage::Settings => (Self::SETTINGS_TITLE, None),
+            Stage::Welcome => ("Add to Keylet", None),
+            Stage::NewSigner => ("New Signer", None),
+            Stage::Secrets if self.session == Session::Import => {
+                (setup_title, self.name.complete().ok())
+            }
+            Stage::Details | Stage::Secrets => (setup_title, None),
+            Stage::Reveal | Stage::Backup => ("Seed phrase", None),
+            Stage::Confirm => ("Verify backup", None),
+            Stage::Success(outcome) => {
+                let title = match outcome {
+                    WalletOutcome::Imported => "Wallet imported",
+                    WalletOutcome::BackupVerified | WalletOutcome::BackupSkipped => {
+                        "Wallet created"
+                    }
+                };
+                (title, self.name.complete().ok())
+            }
+            Stage::Fatal => ("Unable to open the wallet", None),
+        };
+        theme::page_header(ui, title, wallet);
+    }
+
     fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         self.stage.page_column(ui, |ui| {
-            // Wallet and signer pages draw their own header with an icon.
-            if !matches!(
-                self.stage,
-                Stage::Wallets
-                    | Stage::Signers
-                    | Stage::ViewPhrase
-                    | Stage::Delete
-                    | Stage::DeleteSigner
-            ) && (self.stage != Stage::Settings || self.message.is_empty())
-            {
-                let wallet = match self.stage {
-                    Stage::Success(_) => self.name.complete().ok(),
-                    Stage::Secrets if self.session == Session::Import => self.name.complete().ok(),
-                    _ => None,
-                };
-                theme::page_header(ui, self.title(), wallet);
-            }
+            self.page_header(ui);
             let has_pending = self.pending_navigation.is_some();
             self.content(ui, ctx, focused && !has_pending);
         });
@@ -743,7 +752,6 @@ impl eframe::App for WalletApp {
             let _ = controller.fallback();
         }
         self.wipe_draft();
-        self.clipboard.clear();
         let _ = self.secure_input.set(false);
     }
 }
@@ -831,6 +839,7 @@ mod tests {
     mod import_keyboard;
     mod import_phrase;
     mod import_recovery;
+    mod navigation;
     mod setup_limits;
     mod signer_import;
 
@@ -995,25 +1004,6 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_back_follows_creation_steps_and_returns_auxiliary_pages_to_wallets() {
-        use super::Stage;
-        for (from, to) in [
-            (Stage::Details, Stage::Welcome),
-            (Stage::Secrets, Stage::Details),
-            (Stage::Reveal, Stage::Secrets),
-            (Stage::Backup, Stage::Reveal),
-            (Stage::Confirm, Stage::Reveal),
-            (Stage::ViewPhrase, Stage::Wallets),
-            (Stage::Settings, Stage::Wallets),
-            (Stage::Delete, Stage::Wallets),
-        ] {
-            assert_eq!(from.previous(), Some(to));
-        }
-        assert!(Stage::Wallets.previous().is_none());
-        assert!(Stage::Fatal.previous().is_none());
-    }
-
-    #[test]
     fn custom_authentication_minutes_accept_long_windows_and_reject_overflow() {
         for (input, seconds) in [("0", 0), ("5", 300), ("90", 5400), ("1440", 86400)] {
             assert_eq!(authentication_seconds(&input.into()).unwrap(), seconds);
@@ -1049,6 +1039,7 @@ mod tests {
                 app.page_content(ui, &ctx, true);
             });
             test_ui::text_rect(&output, title);
+            test_ui::text_rect(&output, "demo");
             let contains = |text: &str| labels(&output).any(|label| label.contains(text));
             assert_eq!(
                 contains("Backup complete."),
@@ -1058,32 +1049,6 @@ mod tests {
                 contains("To back up later"),
                 outcome == WalletOutcome::BackupSkipped
             );
-        }
-    }
-
-    #[test]
-    fn only_unfinished_wallet_setup_requires_discard_confirmation() {
-        for stage in [
-            Stage::Details,
-            Stage::Secrets,
-            Stage::Reveal,
-            Stage::Backup,
-            Stage::Confirm,
-        ] {
-            assert!(stage.has_draft());
-        }
-        for stage in [
-            Stage::Welcome,
-            Stage::Wallets,
-            Stage::Settings,
-            Stage::Success(WalletOutcome::BackupVerified),
-            Stage::Success(WalletOutcome::BackupSkipped),
-            Stage::Success(WalletOutcome::Imported),
-            Stage::ViewPhrase,
-            Stage::Delete,
-            Stage::Fatal,
-        ] {
-            assert!(!stage.has_draft());
         }
     }
 
@@ -1446,7 +1411,7 @@ mod tests {
             app.wallet_browser(ui, &ctx, true);
         });
         assert_eq!(app.stage, Stage::Settings);
-        app.navigate_back();
+        navigation::click_back(&mut app, &ctx);
         test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
             app.wallet_browser(ui, &ctx, true);
         });
@@ -1705,7 +1670,7 @@ mod tests {
                 assert_eq!(app.stage, Stage::NewSigner);
             }
             test_ui::text_rect(&draw(&mut app, screen()), title);
-            app.navigate_back();
+            navigation::click_back(&mut app, &ctx);
             assert_eq!(
                 app.stage,
                 if setup.is_some() {
@@ -1772,7 +1737,7 @@ mod tests {
             app.selected_signer = Some("bot".into());
             app.open_settings();
             assert_eq!(app.stage, Stage::Settings);
-            app.navigate_back();
+            navigation::click_back(&mut app, &test_ui::context());
             assert_eq!(app.stage, Stage::Wallets);
 
             app.stage = source;

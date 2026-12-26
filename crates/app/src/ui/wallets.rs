@@ -1,5 +1,5 @@
 use super::{
-    PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
+    Back, PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
     signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
@@ -470,10 +470,10 @@ impl WalletApp {
                     ui.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
                 }
             }
-            if self.stage.previous().is_some()
+            if let Some(destination) = self.stage.back_destination(Back::Toolbar)
                 && theme::navigation_button(ui, "Back", None).clicked()
             {
-                self.navigate_back();
+                self.navigate_back(destination);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(10.0);
@@ -647,6 +647,11 @@ impl WalletApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.canvas))
             .show_inside(ui, |ui| {
+                // A shortcut or sidebar click can open the dialog in this pass,
+                // before egui knows to block Back and the form's Cancel button.
+                if self.pending_navigation.is_some() {
+                    ui.disable();
+                }
                 self.content_toolbar(ui);
                 // The phrase page has its own inline countdown and clear action.
                 let toast_remaining = self
@@ -683,17 +688,10 @@ impl WalletApp {
             });
         // Handle Esc-to-back and Up/Down list stepping after widgets (e.g. search) have consumed Escape.
         if !ctx.wants_keyboard_input() && self.pending_navigation.is_none() {
-            if matches!(
-                self.stage,
-                Stage::Settings
-                    | Stage::ViewPhrase
-                    | Stage::Welcome
-                    | Stage::NewSigner
-                    | Stage::Delete
-                    | Stage::DeleteSigner
-            ) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(destination) = self.stage.back_destination(Back::Escape)
             {
-                self.navigate_back();
+                self.navigate_back(destination);
             } else if matches!(self.stage, Stage::Wallets | Stage::Signers) {
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     self.step_selection(true);

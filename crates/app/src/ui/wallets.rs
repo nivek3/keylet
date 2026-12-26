@@ -604,23 +604,55 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let shortcut = |key| {
-            ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))
-            })
-        };
-        if shortcut(egui::Key::F) {
+    fn browser_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key, Modifiers};
+
+        let mut find = false;
+        let mut settings = false;
+        let mut add_wallet = false;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.matches_logically(Modifiers::COMMAND) {
+                    return true;
+                }
+                // Only the first navigation request may open a discard prompt,
+                // even when several shortcuts arrive in the same frame.
+                let accept = !self.stage.has_draft() || !(settings || add_wallet);
+                match key {
+                    Key::F => find = true,
+                    Key::Comma => settings |= accept,
+                    Key::N => add_wallet |= accept,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if find {
             self.sidebar_visible = true;
             ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
         }
-        if shortcut(egui::Key::Comma) && self.stage != Stage::Fatal {
+        if self.stage == Stage::Fatal {
+            return;
+        }
+        if settings {
             self.request_navigation(PendingNavigation::OpenSettings);
         }
-        if shortcut(egui::Key::N) && self.stage != Stage::Fatal {
+        if add_wallet {
             self.request_navigation(PendingNavigation::AddWallet);
         }
+    }
 
+    pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        self.browser_shortcuts(ctx);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {

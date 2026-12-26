@@ -49,6 +49,42 @@ fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
 }
 
 #[test]
+fn first_navigation_shortcut_owns_the_prompt_across_frame_boundaries() {
+    use egui::{Key, Modifiers};
+    for (keys, target) in [
+        ([Key::N, Key::Comma], PendingNavigation::AddWallet),
+        ([Key::Comma, Key::N], PendingNavigation::OpenSettings),
+    ] {
+        for per_frame in [1, 2] {
+            let mut app = import_phrase::import_details(Curve::Secp256k1);
+            let ctx = test_ui::context();
+            for batch in keys.chunks(per_frame) {
+                let mut input = test_ui::screen(920., 640.);
+                test_ui::press(&mut input, Key::N);
+                input.events.extend(
+                    batch
+                        .iter()
+                        .map(|&key| test_ui::key_event(key, Modifiers::COMMAND | Modifiers::SHIFT)),
+                );
+                browser(&mut app, &ctx, input);
+                assert_eq!(app.stage, Stage::Details);
+                assert!(app.pending_navigation.as_ref() == Some(&target), "{keys:?}");
+                assert_eq!(ctx.input(|i| i.num_presses(Key::N)), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn exit_discards_the_unsaved_wallet_and_its_clipboard_copy() {
+    let mut app = backup_app(import_phrase::WORDS);
+    app.clipboard.copy("draft fixture").unwrap();
+    eframe::App::on_exit(&mut app, None);
+    assert!(app.pending.is_none());
+    assert!(app.clipboard.paste_text().is_err());
+}
+
+#[test]
 fn switching_wallets_defers_selection_only_during_setup() {
     for stage in [
         Stage::Details,
@@ -185,6 +221,7 @@ fn toolbar_returns_from_auxiliary_pages_and_is_absent_on_top_level_pages() {
         Stage::Settings,
         Stage::ViewPhrase,
         Stage::Delete,
+        Stage::Success(WalletOutcome::Imported),
         Stage::Wallets,
         Stage::Signers,
         Stage::Fatal,
@@ -206,6 +243,12 @@ fn toolbar_returns_from_auxiliary_pages_and_is_absent_on_top_level_pages() {
             assert!(!visible, "{stage:?}");
         } else {
             assert!(visible, "{stage:?}");
+            if matches!(stage, Stage::Success(_)) {
+                let mut escape = test_ui::screen(920., 640.);
+                test_ui::press(&mut escape, egui::Key::Escape);
+                browser(&mut app, &ctx, escape);
+                assert_eq!(app.stage, stage);
+            }
             click_back(&mut app, &ctx);
             assert_eq!(app.stage, Stage::Wallets, "{stage:?}");
         }
@@ -222,4 +265,27 @@ fn command_line_import_names_the_wallet_above_the_secret_fields() {
     let title = test_ui::text_rect(&out, "Import wallet");
     let wallet = test_ui::text_rect(&out, "demo");
     assert!(title.y_range().contains(wallet.center().y));
+}
+
+#[test]
+fn leaving_signer_deletion_returns_to_signers() {
+    use crate::model::record::{Identity, Policy, Source, State};
+    let mut app = test_app();
+    app.stage = Stage::Signers;
+    app.signers.push(SignerSummary {
+        name: "demo".into(),
+        curve: Some(Curve::Ed25519),
+        public_key: Some(format!("0x{}", "11".repeat(32))),
+        state: State::Verified(Identity {
+            instance: [1; 16],
+            policy: Policy::SignOnly,
+            source: Source::Random,
+        }),
+        ..Default::default()
+    });
+    let ctx = test_ui::context();
+    click_signer_action(&mut app, &ctx, "Delete Signer…");
+    assert_eq!(app.stage, Stage::DeleteSigner);
+    click_back(&mut app, &ctx);
+    assert_eq!(app.stage, Stage::Signers);
 }

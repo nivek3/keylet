@@ -19,6 +19,10 @@ use zeroize::Zeroize;
 const IDENTIFIER_INPUT_LIMIT: usize = 128;
 const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
 
+// Keep one overflow character so validation can reject a truncated prefix.
+pub(super) const NAME_INPUT_LIMIT: usize = wallet_crypto::MAX_WALLET_NAME_LENGTH + 1;
+pub(super) const PATH_INPUT_LIMIT: usize = wallet_crypto::MAX_DERIVATION_PATH_LENGTH + 1;
+
 pub(super) fn path_label(curve: Curve) -> &'static str {
     match curve {
         Curve::Secp256k1 => "Path",
@@ -249,7 +253,7 @@ impl WalletApp {
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
         theme::stepper(ui, self.setup_steps(), 0);
         if self.setup == WalletSetup::Create {
-            theme::public_field(ui, "Wallet name", &mut self.name, 64);
+            theme::public_field(ui, "Wallet name", &mut self.name, NAME_INPUT_LIMIT);
             theme::hint(
                 ui,
                 "Ethereum and Solana indices 0–9 are cached automatically on creation.",
@@ -275,15 +279,15 @@ impl WalletApp {
                 ui.add_space(6.0);
                 curve_selector(ui, &mut self.curve, &mut self.path);
                 ui.add_space(6.0);
-                theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
+                theme::public_field(ui, path_label(self.curve), &mut self.path, PATH_INPUT_LIMIT);
             }
         } else {
             if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
                 self.expected.clear();
             }
             ui.add_space(8.0);
-            theme::public_field(ui, "Wallet name", &mut self.name, 64);
-            theme::public_field(ui, path_label(self.curve), &mut self.path, 128);
+            theme::public_field(ui, "Wallet name", &mut self.name, NAME_INPUT_LIMIT);
+            theme::public_field(ui, path_label(self.curve), &mut self.path, PATH_INPUT_LIMIT);
             theme::public_field(
                 ui,
                 if self.curve == Curve::Secp256k1 {

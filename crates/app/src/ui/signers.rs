@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod creation_tests;
+use super::setup::{NAME_INPUT_LIMIT, PATH_INPUT_LIMIT};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
     catalog::SignerCatalog,
@@ -83,6 +84,16 @@ impl Default for SignerView {
     }
 }
 
+fn trim_if_complete(value: &str, input_limit: usize) -> &str {
+    // egui counts Unicode characters. At the cap, trimming could hide
+    // overflow if a paste was cut off just before a non-space suffix.
+    if value.chars().count() >= input_limit {
+        value
+    } else {
+        value.trim()
+    }
+}
+
 impl SignerView {
     pub(super) fn clear_import(&mut self) {
         self.private_key.zeroize();
@@ -137,11 +148,11 @@ impl SignerView {
             NewSignerMode::Import => SignerOrigin::Imported,
             NewSignerMode::Derive => SignerOrigin::Derived {
                 wallet: self.source_wallet.clone(),
-                path: self.path.trim().into(),
+                path: trim_if_complete(&self.path, PATH_INPUT_LIMIT).into(),
             },
         };
         Create {
-            name: self.name.trim().into(),
+            name: trim_if_complete(&self.name, NAME_INPUT_LIMIT).into(),
             curve: self.curve,
             origin,
             policy: if self.exportable {
@@ -544,7 +555,12 @@ impl WalletApp {
         .changed();
         ui.add_space(10.0);
 
-        theme::public_field(ui, "Signer Name", &mut self.signer_view.name, 64);
+        theme::public_field(
+            ui,
+            "Signer Name",
+            &mut self.signer_view.name,
+            NAME_INPUT_LIMIT,
+        );
 
         theme::label(ui, "Curve");
         let curve_changed = theme::segmented(
@@ -593,7 +609,12 @@ impl WalletApp {
                         }
                     });
                 ui.add_space(6.0);
-                theme::public_field(ui, "Derivation Path", &mut self.signer_view.path, 128);
+                theme::public_field(
+                    ui,
+                    "Derivation Path",
+                    &mut self.signer_view.path,
+                    PATH_INPUT_LIMIT,
+                );
                 theme::hint(
                     ui,
                     "Authenticate once to save the derived key in Keychain on this Mac. Deleting the wallet will not remove this signer.",

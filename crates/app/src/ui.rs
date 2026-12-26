@@ -807,6 +807,7 @@ mod tests {
     mod import_keyboard;
     mod import_phrase;
     mod import_recovery;
+    mod setup_limits;
     mod signer_import;
 
     use super::phrase::phrase_actions;

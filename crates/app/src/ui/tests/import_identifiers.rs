@@ -1,4 +1,4 @@
-use super::import_phrase::{WORDS, import_details};
+use super::import_phrase::{WORDS, click_label, import_details};
 use super::*;
 
 #[test]
@@ -60,7 +60,8 @@ fn import_checks_supplied_identifiers_before_saving() {
         ),
     ] {
         let mut app = import_details(curve);
-        app.no_passphrase = true;
+        app.stage = Stage::Secrets;
+        click_label(&mut app, &test_ui::context(), "No passphrase");
         app.import.paste_phrase(0, Some(WORDS)).unwrap();
         app.prepare_wallet().unwrap();
         assert_eq!(app.identifier, expected);

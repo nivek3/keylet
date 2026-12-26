@@ -1,6 +1,7 @@
 mod accounts;
 mod delete;
 mod import_input;
+mod passphrase;
 mod phrase;
 mod settings;
 mod setup;
@@ -27,7 +28,6 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WalletOutcome {
@@ -126,11 +126,8 @@ struct WalletApp {
     curve: Curve,
     expected: String,
     import: ImportDraft,
-    passphrase: Zeroizing<String>,
-    repeated_passphrase: Zeroizing<String>,
     backup_confirmation: BackupConfirmation,
     backup_visible_until: Option<Instant>,
-    no_passphrase: bool,
     pending: Option<PendingWallet>,
     revealed: PhraseReveal,
     public_key: String,
@@ -195,11 +192,8 @@ impl WalletApp {
             curve: Curve::Secp256k1,
             expected: String::new(),
             import: ImportDraft::default(),
-            passphrase: Zeroizing::new(String::new()),
-            repeated_passphrase: Zeroizing::new(String::new()),
             backup_confirmation: BackupConfirmation::default(),
             backup_visible_until: None,
-            no_passphrase: false,
             pending: None,
             revealed: PhraseReveal::default(),
             public_key: String::new(),
@@ -295,8 +289,6 @@ impl WalletApp {
         self.revealed.clear();
         self.clipboard.clear();
         self.import = ImportDraft::default();
-        self.passphrase.zeroize();
-        self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
         self.backup_visible_until = None;
         self.pending = None;
@@ -336,7 +328,9 @@ impl WalletApp {
             self.backup_confirmation.clear();
             self.backup_visible_until = None;
         } else {
+            let choice = self.import.passphrase.choice_only();
             self.wipe_draft();
+            self.import.passphrase = choice;
         }
         self.message.clear();
         if previous == Stage::Wallets {
@@ -815,6 +809,7 @@ mod tests {
     use crate::model::StoredWallet;
     use crate::test_ui::{self, labels};
     use eframe::egui::{Id, TextEdit};
+    use zeroize::Zeroize;
 
     #[test]
     fn embedded_app_icon_decodes() {

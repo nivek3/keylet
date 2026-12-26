@@ -1,12 +1,10 @@
 use super::{
     ImportPhrase, Stage, WalletApp,
-    phrase::{PASSPHRASE_IDS, secret_field, set_cursor, track_secret_edit},
+    passphrase::{PASSPHRASE_IDS, PassphraseDraft},
+    phrase::set_cursor,
 };
-use crate::{
-    model::{Result, WalletError, WalletSetup},
-    theme,
-};
-use eframe::egui::{self, Event, Id, Key, TextBuffer, TextEdit};
+use crate::model::{Result, WalletError, WalletSetup};
+use eframe::egui::{self, Event, Id, Key};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 
@@ -15,23 +13,18 @@ struct WordRemoval {
     filled: usize,
 }
 
-/// Uncommitted import edits. The two passphrase buffers are shared with wallet
-/// creation, but their paste failures apply only to this import.
+/// The passphrase editor is shared with creation. Only imports have ordered
+/// input, paste recovery and a seed phrase to edit.
 #[derive(Default)]
 pub(super) struct ImportDraft {
     pub(super) mnemonic: ImportPhrase,
     input: ImportInputQueue,
     removal: Option<WordRemoval>,
     phrase_failed: bool,
-    failed_passphrases: [bool; 2],
+    pub(super) passphrase: PassphraseDraft,
 }
 
 impl ImportDraft {
-    #[cfg(test)]
-    pub(super) fn failed_passphrases(&self) -> [bool; 2] {
-        self.failed_passphrases
-    }
-
     #[cfg(test)]
     pub(super) fn has_pending_input(&self) -> bool {
         self.input.has_pending()
@@ -40,9 +33,7 @@ impl ImportDraft {
     // The button and the submission path must agree even between egui passes.
     // Word validation and derivation happen only when submitting.
     pub(super) fn ready(&self) -> Result<()> {
-        if self.input.has_pending()
-            || self.removal.is_some()
-            || self.failed_passphrases.contains(&true)
+        if self.input.has_pending() || self.removal.is_some() || self.passphrase.has_failed_paste()
         {
             return Err(WalletError::Input);
         }
@@ -108,70 +99,6 @@ impl ImportDraft {
         self.mnemonic.visible_until = None;
         self.input.clear_events();
     }
-
-    pub(super) fn record_passphrase_paste(&mut self, index: usize, result: Result<()>) {
-        self.failed_passphrases[index] = result.is_err();
-    }
-
-    pub(super) fn passphrase_field(
-        &mut self,
-        ui: &mut egui::Ui,
-        index: usize,
-        label: &str,
-        value: &mut Zeroizing<String>,
-    ) {
-        let failed = &mut self.failed_passphrases[index];
-        let (_, before) = track_secret_edit(value, *failed, |buffer| {
-            secret_field(ui, label, PASSPHRASE_IDS[index], buffer)
-        });
-        if before.is_some_and(|old| old != *value) {
-            *failed = false;
-        }
-        if *failed {
-            theme::footnote_tinted(
-                ui,
-                "Paste failed. Paste again or edit this field to continue.",
-                theme::palette(ui).danger_ink,
-            );
-        }
-    }
-
-    pub(super) fn choose_no_passphrase(&mut self, first: &str, second: &str) {
-        if first.is_empty() && second.is_empty() {
-            self.failed_passphrases = [false; 2];
-        }
-    }
-}
-
-fn paste_passphrase(
-    ctx: &egui::Context,
-    id: Id,
-    value: &mut Zeroizing<String>,
-    text: &str,
-) -> Result<()> {
-    if text.is_empty() || text.contains(['\n', '\r']) {
-        return Err(WalletError::Input);
-    }
-    // Keep the plaintext out of egui's shared input events and undo history.
-    let state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    let end = value.chars().count();
-    let selection = state
-        .cursor
-        .char_range()
-        .map_or(end..end, |r| r.as_sorted_char_range());
-    let start = value.byte_index_from_char_index(selection.start);
-    let stop = value.byte_index_from_char_index(selection.end);
-    let len = value.len() - (stop - start) + text.len();
-    if len > 4096 {
-        return Err(WalletError::Input);
-    }
-    let mut updated = Zeroizing::new(String::with_capacity(len));
-    updated.push_str(&value[..start]);
-    updated.push_str(text);
-    updated.push_str(&value[stop..]);
-    *value = updated;
-    set_cursor(ctx, id, selection.start.min(end) + text.chars().count());
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,16 +339,11 @@ impl WalletApp {
 
     fn paste_import(&mut self, ctx: &egui::Context, field: Field, revision: Option<isize>) {
         self.message.clear();
-        let text = revision
-            .ok_or(WalletError::Input)
-            .and_then(|revision| self.clipboard.paste_text_at(revision));
+        let text = revision.and_then(|revision| self.clipboard.paste_text_at(revision).ok());
+        let text = text.as_ref().map(|value| value.as_str());
         match field {
             Field::Word(index) => {
-                if self
-                    .import
-                    .paste_phrase(index, text.as_ref().ok().map(|s| s.as_str()))
-                    .is_err()
-                {
+                if self.import.paste_phrase(index, text).is_err() {
                     return;
                 }
                 // Replacing the entire phrase can remove the focused cell.
@@ -432,15 +354,7 @@ impl WalletApp {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
             }
-            Field::Password(index) => {
-                let value = if index == 0 {
-                    &mut self.passphrase
-                } else {
-                    &mut self.repeated_passphrase
-                };
-                let result = text.and_then(|text| paste_passphrase(ctx, field.id(), value, &text));
-                self.import.record_passphrase_paste(index, result);
-            }
+            Field::Password(index) => self.import.passphrase.paste(ctx, index, text),
         }
     }
 }

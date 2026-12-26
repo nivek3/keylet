@@ -127,8 +127,6 @@ pub(super) struct ImportPhrase {
     pub(super) visible_until: Option<Instant>,
 }
 
-pub(super) const PASSPHRASE_IDS: [&str; 2] = ["passphrase", "repeat-passphrase"];
-
 pub(super) fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state

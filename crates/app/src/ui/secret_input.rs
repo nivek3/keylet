@@ -1,6 +1,9 @@
 use crate::model::{MAX_SECRET_BYTES, Result, WalletError};
-use eframe::egui::{Event, ImeEvent, Response, TextBuffer, Ui};
-use zeroize::Zeroize;
+use eframe::egui::{
+    Event, Id, ImeEvent, Response, TextBuffer, TextEdit, Ui,
+    util::undoer::{Settings, Undoer},
+};
+use zeroize::{Zeroize, Zeroizing};
 
 // Keep room for a final UTF-8 character so a one-character overflow is editable.
 const CAPACITY: usize = MAX_SECRET_BYTES + char::MAX.len_utf8();
@@ -16,6 +19,23 @@ pub(super) struct SecretInput {
 impl SecretInput {
     pub(super) fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    pub(super) fn paste(&mut self, selection: std::ops::Range<usize>, text: &str) -> Result<()> {
+        let start = self.byte_index_from_char_index(selection.start);
+        let stop = self.byte_index_from_char_index(selection.end);
+        let remaining = self.text.len() - (stop - start);
+        if remaining + text.len() > MAX_SECRET_BYTES || (remaining != 0 && self.incomplete) {
+            return Err(WalletError::Input);
+        }
+        // Wipe the entire old allocation, including any suffix beyond the new length.
+        let mut updated = Zeroizing::new(String::with_capacity(CAPACITY));
+        updated.push_str(&self.text[..start]);
+        updated.push_str(text);
+        updated.push_str(&self.text[stop..]);
+        std::mem::swap(&mut self.text, &mut updated);
+        self.incomplete = false;
+        Ok(())
     }
 
     pub(super) fn complete(&self) -> Result<&str> {
@@ -59,31 +79,32 @@ impl TextBuffer for SecretInput {
     }
 }
 
-// egui writes the temporary IME candidate into the same buffer as the final
-// commit. If a candidate might not fit, keep just the composition cursor for
-// this widget. Only committed text may make the field incomplete.
 pub(super) fn secret_input_field(
     ui: &mut Ui,
     label: &str,
     id: &str,
     value: &mut dyn TextBuffer,
 ) -> Response {
+    // Even within one frame, undo can restore a prefix without its incomplete flag.
+    let field_id = Id::new(id);
+    let mut state = TextEdit::load_state(ui.ctx(), field_id).unwrap_or_default();
+    state.set_undoer(Undoer::with_settings(Settings {
+        max_undos: 0,
+        ..Settings::default()
+    }));
+    state.store(ui.ctx(), field_id);
+
+    // A masked field only needs the composition cursor. egui can otherwise
+    // leave the temporary candidate in place of a commit after a focus change
+    // or a backwards selection. Move candidates aside for this widget only.
     let mut hidden = Vec::new();
     ui.input_mut(|input| {
-        let mut room = CAPACITY - value.as_str().len();
         for (index, event) in input.events.iter_mut().enumerate() {
-            match event {
-                Event::Ime(ImeEvent::Preedit(text)) if text.len() > room => {
-                    hidden.push((
-                        index,
-                        std::mem::replace(event, Event::Ime(ImeEvent::Enabled)),
-                    ));
-                }
-                Event::Text(text)
-                | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit(text)) => {
-                    room = room.saturating_sub(text.len());
-                }
-                _ => {}
+            if matches!(event, Event::Ime(ImeEvent::Preedit(_))) {
+                hidden.push((
+                    index,
+                    std::mem::replace(event, Event::Ime(ImeEvent::Enabled)),
+                ));
             }
         }
     });

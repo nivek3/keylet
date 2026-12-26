@@ -126,14 +126,8 @@ fn paste_passphrase(
         .cursor
         .char_range()
         .map_or(end..end, |r| r.as_sorted_char_range());
-    let start = value.byte_index_from_char_index(selection.start);
-    let stop = value.byte_index_from_char_index(selection.end);
-    let remaining = value.as_str().len() - (stop - start);
-    if remaining + text.len() > MAX_SECRET_BYTES || (remaining != 0 && value.complete().is_err()) {
-        return Err(WalletError::Input);
-    }
-    value.delete_char_range(selection.clone());
-    value.insert_text(text, selection.start);
-    set_cursor(ctx, id, selection.start.min(end) + text.chars().count());
+    let cursor = selection.start.min(end) + text.chars().count();
+    value.paste(selection, text)?;
+    set_cursor(ctx, id, cursor);
     Ok(())
 }

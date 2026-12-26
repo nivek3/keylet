@@ -64,6 +64,50 @@ fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
 }
 
 #[test]
+fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
+    use egui::ImeEvent;
+    let prefix = "z".repeat(4096);
+    for click in [false, true] {
+        for suffixes in [["x", "y"], ["", ""]] {
+            let (mut app, ctx) = import_app();
+            if !click {
+                type_passphrases(&mut app, &ctx, ["b"; 2]);
+            }
+            for (i, suffix) in suffixes.into_iter().enumerate() {
+                let mut input = screen();
+                if click {
+                    let out = import_frame(&mut app, &ctx, screen());
+                    let label = ["Passphrase (optional)", "Confirm passphrase"][i];
+                    let pos = test_ui::text_rect(&out, label).left_bottom();
+                    test_ui::click(&mut input, pos + egui::vec2(50.0, 20.0));
+                } else {
+                    let id = Id::new(passphrase::PASSPHRASE_IDS[i]);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    input = key_input(egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+                }
+                input.events.extend([
+                    Event::Ime(ImeEvent::Enabled),
+                    Event::Ime(ImeEvent::Preedit("a".into())),
+                ]);
+                import_frame(&mut app, &ctx, input);
+                let mut commit = screen();
+                commit.events.extend([
+                    Event::Ime(ImeEvent::Commit(format!("{prefix}{suffix}"))),
+                    Event::Ime(ImeEvent::Disabled),
+                ]);
+                import_frame(&mut app, &ctx, commit);
+            }
+            let result = app.import.passphrase.validated();
+            if suffixes[0].is_empty() {
+                assert!(result.is_ok_and(|value| value == prefix), "click={click}");
+            } else {
+                assert!(result.is_err(), "click={click}");
+            }
+        }
+    }
+}
+
+#[test]
 fn long_ime_preedit_can_commit_a_passphrase_at_the_byte_limit() {
     use egui::ImeEvent;
     let (mut app, ctx) = import_app();
@@ -113,6 +157,11 @@ fn incomplete_passphrases_require_clearing_or_full_replacement() {
             test_ui::press(&mut edit, egui::Key::Backspace);
         }
         let out = import_frame(&mut app, &ctx, edit);
+        assert!(app.import.passphrase.validated().is_err());
+        assert!(labels(&out).any(|s| s.contains("Clear or replace")));
+        let mut undo = key_input(egui::Key::Z, egui::Modifiers::COMMAND);
+        undo.events.insert(0, Event::Text("x".into()));
+        let out = import_frame(&mut app, &ctx, undo);
         assert!(app.import.passphrase.validated().is_err());
         assert!(labels(&out).any(|s| s.contains("Clear or replace")));
     }

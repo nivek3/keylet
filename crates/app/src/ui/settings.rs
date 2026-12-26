@@ -1,26 +1,69 @@
-use super::WalletApp;
+use super::{Stage, Vault, WalletApp};
 use crate::{
     model::{Result, WalletError},
     theme::{self, Appearance, RowValue},
 };
 use eframe::egui;
 
-fn reload_setting(field: &mut String, write: Option<Result<()>>, read: Result<u64>) -> String {
+trait ReuseStore {
+    fn read(&self) -> (Result<u64>, Result<u64>);
+    fn write_node(&self, seconds: u64) -> Result<()>;
+    fn write_signer(&self, seconds: u64) -> Result<()>;
+}
+
+impl ReuseStore for Vault {
+    fn read(&self) -> (Result<u64>, Result<u64>) {
+        (self.authentication_ttl(), self.signer_authentication_ttl())
+    }
+
+    fn write_node(&self, seconds: u64) -> Result<()> {
+        self.set_authentication_ttl(seconds)
+    }
+
+    fn write_signer(&self, seconds: u64) -> Result<()> {
+        self.set_signer_authentication_ttl(seconds)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AuthenticationReuse {
+    node_minutes: String,
+    signer_minutes: String,
+    // Only a read or a successful save can change the session shown and copied.
+    signer_seconds: Option<u64>,
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} sec")
+    }
+}
+
+fn minute_draft(seconds: Option<u64>) -> String {
+    seconds
+        .filter(|s| s.is_multiple_of(60))
+        .map_or_else(String::new, |s| (s / 60).to_string())
+}
+
+fn save_status(write: Option<Result<()>>, current: Option<u64>) -> String {
     let status = match write {
         Some(Ok(())) => "saved",
         Some(Err(_)) => "save failed",
         None => "save skipped",
     };
-    if let Ok(seconds) = read {
-        *field = (seconds / 60).to_string();
-        format!("{status}. Current duration is {field} min")
-    } else {
-        field.clear();
-        format!("{status}. Current duration is unknown")
-    }
+    let current = current.map_or_else(|| "unknown".to_owned(), duration);
+    format!("{status}. Current duration is {current}")
 }
 
+// Retain one overflow character. Reject it before trimming, even if it is padding.
+const MINUTE_INPUT_LIMIT: usize = 20 + 1;
+
 pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
+    if minutes.chars().count() >= MINUTE_INPUT_LIMIT {
+        return Err(WalletError::Input);
+    }
     let minutes = minutes.trim();
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(WalletError::Input);
@@ -32,9 +75,11 @@ pub(super) fn authentication_seconds(minutes: &str) -> Result<u64> {
         .ok_or(WalletError::Input)
 }
 
-fn ttl_preset_chips(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
+fn minute_field(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
     let p = theme::palette(ui);
-    let current = value.trim().parse::<u64>().ok();
+    let current = authentication_seconds(value)
+        .ok()
+        .map(|seconds| seconds / 60);
     for &minutes in presets {
         let selected = current == Some(minutes);
         let label = format!("{minutes}m");
@@ -53,12 +98,118 @@ fn ttl_preset_chips(ui: &mut egui::Ui, value: &mut String, presets: &[u64]) {
             *value = minutes.to_string();
         }
     }
+    theme::text_field(ui, value, MINUTE_INPUT_LIMIT, 56.0);
+    ui.label(egui::RichText::new("min").color(p.muted));
+}
+
+impl AuthenticationReuse {
+    pub(super) fn refresh_signer(&mut self, read: Result<u64>) {
+        self.signer_seconds = read.ok();
+        self.signer_minutes = minute_draft(self.signer_seconds);
+    }
+
+    pub(super) fn session_label(&self) -> String {
+        match self.signer_seconds {
+            None => "Unknown".into(),
+            Some(0) => "Ask every time".into(),
+            Some(seconds) => format!("{} window", duration(seconds)),
+        }
+    }
+
+    pub(super) fn command_ttl(&self) -> u64 {
+        self.signer_seconds.unwrap_or(0)
+    }
+
+    fn reload(&mut self, store: &impl ReuseStore) -> (Option<u64>, Option<u64>) {
+        let (node, signer) = store.read();
+        self.node_minutes = minute_draft(node.ok());
+        self.refresh_signer(signer);
+        (node.ok(), self.signer_seconds)
+    }
+
+    fn open(&mut self, store: &impl ReuseStore) -> String {
+        let (node, signer) = self.reload(store);
+        if node.is_none() || signer.is_none() {
+            "Unable to read settings. Enter a duration to save.".into()
+        } else if self.node_minutes.is_empty() || self.signer_minutes.is_empty() {
+            "A saved duration is not in whole minutes. Enter whole minutes to save.".into()
+        } else {
+            String::new()
+        }
+    }
+
+    fn save(&mut self, store: &impl ReuseStore) -> std::result::Result<(), String> {
+        let (Ok(node), Ok(signer)) = (
+            authentication_seconds(&self.node_minutes),
+            authentication_seconds(&self.signer_minutes),
+        ) else {
+            return Err("Enter whole minutes, 0 or more.".into());
+        };
+        let node_write = store.write_node(node);
+        let signer_write = node_write.is_ok().then(|| store.write_signer(signer));
+        if signer_write == Some(Ok(())) {
+            self.refresh_signer(Ok(signer));
+            return Ok(());
+        }
+
+        let (node, signer) = self.reload(store);
+        let node = save_status(Some(node_write), node);
+        let signer = save_status(signer_write, signer);
+        Err(format!("Node auth {node}. Signer auth {signer}."))
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &impl ReuseStore,
+    ) -> Option<std::result::Result<(), String>> {
+        let p = theme::palette(ui);
+        theme::section(ui, "Authentication reuse");
+        theme::group(ui, |ui| {
+            theme::form_row(ui, "Node.js", |ui| {
+                minute_field(ui, &mut self.node_minutes, &[0, 5, 15]);
+            });
+            theme::group_separator(ui);
+            theme::form_row(ui, "Signer", |ui| {
+                minute_field(ui, &mut self.signer_minutes, &[0, 1, 5]);
+            });
+        });
+
+        if let Ok(seconds) = authentication_seconds(&self.signer_minutes)
+            && seconds > 0
+        {
+            let signer_min = seconds / 60;
+            theme::footnote_tinted(
+                ui,
+                &format!(
+                    "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
+                ),
+                p.amber,
+            );
+        } else {
+            theme::footnote(
+                ui,
+                "How long a Node.js process or signer session may reuse your authentication. 0 asks every time. Timers do not extend on use.",
+            );
+        }
+
+        ui.add_space(12.0);
+        theme::button_bar(ui, None, None, theme::Action::primary("Save"))
+            .default
+            .then(|| self.save(store))
+    }
 }
 
 impl WalletApp {
-    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let p = theme::palette(ui);
+    pub(super) fn open_settings(&mut self) {
+        if self.stage != Stage::Settings {
+            self.wipe_draft();
+            self.message = self.authentication.open(&self.vault);
+            self.stage = Stage::Settings;
+        }
+    }
 
+    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Appearance card
         theme::section(ui, "Appearance");
         let mut next_appearance = self.appearance;
@@ -80,73 +231,13 @@ impl WalletApp {
             self.set_appearance(ctx, next_appearance);
         }
 
-        // Authentication reuse card
-        theme::section(ui, "Authentication reuse");
-        theme::group(ui, |ui| {
-            theme::form_row(ui, "Node.js", |ui| {
-                ttl_preset_chips(ui, &mut self.authentication_minutes, &[0, 5, 15]);
-                theme::text_field(ui, &mut self.authentication_minutes, 20, 56.0);
-                ui.label(egui::RichText::new("min").color(p.muted));
-            });
-            theme::group_separator(ui);
-            theme::form_row(ui, "Signer", |ui| {
-                ttl_preset_chips(ui, &mut self.signer_authentication_minutes, &[0, 1, 5]);
-                theme::text_field(ui, &mut self.signer_authentication_minutes, 20, 56.0);
-                ui.label(egui::RichText::new("min").color(p.muted));
-            });
-        });
-
-        let signer_min = self
-            .signer_authentication_minutes
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
-        if signer_min > 0 {
-            theme::footnote_tinted(
-                ui,
-                &format!(
-                    "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
-                ),
-                p.amber,
-            );
-        } else {
-            theme::footnote(
-                ui,
-                "How long a Node.js process or signer session may reuse your authentication. 0 asks every time. Timers do not extend on use.",
-            );
-        }
-
-        ui.add_space(12.0);
-        if theme::button_bar(ui, None, None, theme::Action::primary("Save")).default {
-            match (
-                authentication_seconds(&self.authentication_minutes),
-                authentication_seconds(&self.signer_authentication_minutes),
-            ) {
-                (Ok(node), Ok(signer)) => {
-                    let node_result = self.vault.set_authentication_ttl(node);
-                    let signer_result = node_result
-                        .is_ok()
-                        .then(|| self.vault.set_signer_authentication_ttl(signer));
-                    if signer_result == Some(Ok(())) {
-                        self.message.clear();
-                        self.show_wallets();
-                        self.show_toast("Settings saved");
-                    } else {
-                        let node = reload_setting(
-                            &mut self.authentication_minutes,
-                            Some(node_result),
-                            self.vault.authentication_ttl(),
-                        );
-                        let signer = reload_setting(
-                            &mut self.signer_authentication_minutes,
-                            signer_result,
-                            self.vault.signer_authentication_ttl(),
-                        );
-                        self.message = format!("Node auth {node}. Signer auth {signer}.");
-                    }
-                }
-                _ => self.message = "Enter whole minutes, 0 or more.".into(),
+        match self.authentication.show(ui, &self.vault) {
+            Some(Ok(())) => {
+                self.show_wallet_catalogs();
+                self.show_toast("Settings saved");
             }
+            Some(Err(message)) => self.message = message,
+            None => {}
         }
 
         // Keychain & catalog card
@@ -183,25 +274,4 @@ impl WalletApp {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn partial_settings_save_displays_readback_and_marks_unknown_values() {
-        use crate::model::WalletError;
-        let mut field = String::from("90");
-        assert_eq!(
-            super::reload_setting(&mut field, Some(Err(WalletError::Settings)), Ok(300)),
-            "save failed. Current duration is 5 min"
-        );
-        assert_eq!(field, "5");
-        assert_eq!(
-            super::reload_setting(&mut field, Some(Ok(())), Ok(0)),
-            "saved. Current duration is 0 min"
-        );
-        assert_eq!(field, "0");
-        assert_eq!(
-            super::reload_setting(&mut field, None, Err(WalletError::Settings)),
-            "save skipped. Current duration is unknown"
-        );
-        assert_eq!(field, "");
-    }
-}
+mod tests;

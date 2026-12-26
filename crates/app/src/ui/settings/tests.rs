@@ -1,0 +1,171 @@
+use super::*;
+use crate::test_ui;
+use std::cell::RefCell;
+
+struct Store {
+    node: Result<u64>,
+    signer: Result<u64>,
+    fail: Option<&'static str>,
+    writes: RefCell<Vec<(&'static str, u64)>>,
+}
+
+impl Store {
+    fn new() -> Self {
+        Self {
+            node: Ok(4620),
+            signer: Ok(5280),
+            fail: None,
+            writes: RefCell::default(),
+        }
+    }
+
+    fn write(&self, target: &'static str, seconds: u64) -> Result<()> {
+        self.writes.borrow_mut().push((target, seconds));
+        if self.fail == Some(target) {
+            Err(WalletError::Settings)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ReuseStore for Store {
+    fn read(&self) -> (Result<u64>, Result<u64>) {
+        (self.node, self.signer)
+    }
+
+    fn write_node(&self, seconds: u64) -> Result<()> {
+        self.write("node", seconds)
+    }
+
+    fn write_signer(&self, seconds: u64) -> Result<()> {
+        self.write("signer", seconds)
+    }
+}
+
+#[test]
+fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
+    let max = 18_446_744_073_709_551_600;
+    for (field, node, signer) in [("77", max, 5280), ("88", 4620, max)] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        assert_eq!(auth.open(&store), "");
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(460., 440.);
+        let draw = |auth: &mut AuthenticationReuse, input| {
+            let mut result = None;
+            let out = test_ui::padded_panel(&ctx, input, 16, |ui| {
+                result = auth.show(ui, &store);
+            });
+            (out, result)
+        };
+        let (out, _) = draw(&mut auth, screen());
+        let position = test_ui::text_rect(&out, field).center();
+        for text in [
+            format!("{}15", "0".repeat(19)),
+            format!("{:<25}x", "15"),
+            "307445734561825861".into(),
+            "307445734561825860".into(),
+        ] {
+            let mut click = screen();
+            test_ui::click(&mut click, position);
+            draw(&mut auth, click);
+            let mut input = screen();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            input.events.push(egui::Event::Paste(text.clone()));
+            draw(&mut auth, input);
+            let (out, _) = draw(&mut auth, screen());
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&out, "Save").center());
+            let (_, result) = draw(&mut auth, click);
+            if text == "307445734561825860" {
+                assert_eq!(result, Some(Ok(())));
+                assert_eq!(store.writes.take(), [("node", node), ("signer", signer)]);
+                assert_eq!(auth.command_ttl(), signer);
+            } else {
+                assert_eq!(result, Some(Err("Enter whole minutes, 0 or more.".into())));
+                assert!(store.writes.borrow().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn loading_a_failed_read_clears_a_previously_known_signer() {
+    let mut auth = AuthenticationReuse::default();
+    let mut store = Store::new();
+    assert_eq!(auth.open(&store), "");
+    assert_eq!(auth.command_ttl(), 5280);
+    store.signer = Err(WalletError::Settings);
+    assert_eq!(
+        auth.open(&store),
+        "Unable to read settings. Enter a duration to save."
+    );
+    assert_eq!(auth.node_minutes, "77");
+    assert_eq!(auth.signer_minutes, "");
+    assert_eq!(auth.session_label(), "Unknown");
+    assert_eq!(auth.command_ttl(), 0);
+}
+
+#[test]
+fn partial_save_reports_both_settings_and_adopts_readback_before_retry() {
+    let mut auth = AuthenticationReuse::default();
+    let mut store = Store::new();
+    auth.open(&store);
+    store.fail = Some("signer");
+    store.signer = Ok(300);
+    assert_eq!(
+        auth.save(&store).unwrap_err(),
+        "Node auth saved. Current duration is 77 min. Signer auth save failed. Current duration is 5 min."
+    );
+    assert_eq!(store.writes.take(), [("node", 4620), ("signer", 5280)]);
+    assert_eq!(auth.node_minutes, "77");
+    assert_eq!(auth.signer_minutes, "5");
+    assert_eq!(auth.command_ttl(), 300);
+    assert_eq!(auth.session_label(), "5 min window");
+
+    store.fail = Some("node");
+    store.node = Ok(0);
+    store.signer = Err(WalletError::Settings);
+    assert_eq!(
+        auth.save(&store).unwrap_err(),
+        "Node auth save failed. Current duration is 0 min. Signer auth save skipped. Current duration is unknown."
+    );
+    assert_eq!(store.writes.take(), [("node", 4620)]);
+    assert_eq!(auth.node_minutes, "0");
+    assert_eq!(auth.signer_minutes, "");
+    assert_eq!(auth.command_ttl(), 0);
+    assert_eq!(auth.session_label(), "Unknown");
+
+    store.fail = None;
+    auth.signer_minutes = "1".into();
+    assert_eq!(auth.save(&store), Ok(()));
+    assert_eq!(store.writes.take(), [("node", 0), ("signer", 60)]);
+    assert_eq!(auth.command_ttl(), 60);
+    assert_eq!(auth.session_label(), "1 min window");
+}
+
+#[test]
+fn non_minute_seconds_are_never_rounded_into_a_valid_draft() {
+    let mut auth = AuthenticationReuse::default();
+    let mut store = Store::new();
+    store.signer = Ok(61);
+    assert!(auth.open(&store).contains("Enter whole minutes"));
+    assert_eq!(auth.command_ttl(), 61);
+    assert_eq!(auth.signer_minutes, "");
+    assert!(auth.save(&store).is_err());
+    assert!(store.writes.borrow().is_empty());
+
+    store.node = Err(WalletError::Settings);
+    store.signer = Ok(0);
+    assert!(auth.open(&store).contains("Unable to read settings"));
+    assert_eq!(auth.node_minutes, "");
+    assert_eq!(auth.signer_minutes, "0");
+    assert_eq!(auth.session_label(), "Ask every time");
+}

@@ -133,9 +133,7 @@ struct WalletApp {
     public_key: String,
     identifier: String,
     message: String,
-    authentication_minutes: String,
-    signer_authentication_minutes: String,
-    cached_signer_ttl: Option<u64>,
+    authentication: settings::AuthenticationReuse,
     clipboard: Clipboard,
     export: Option<crate::export::ExportController>,
     clipboard_gate: ClipboardGate,
@@ -199,9 +197,7 @@ impl WalletApp {
             public_key: String::new(),
             identifier: String::new(),
             message: String::new(),
-            authentication_minutes: String::new(),
-            signer_authentication_minutes: String::new(),
-            cached_signer_ttl: None,
+            authentication: settings::AuthenticationReuse::default(),
             clipboard,
             export: None,
             clipboard_gate,
@@ -386,6 +382,12 @@ impl WalletApp {
     }
 
     fn show_wallets(&mut self) {
+        self.show_wallet_catalogs();
+        self.authentication
+            .refresh_signer(self.vault.signer_authentication_ttl());
+    }
+
+    fn show_wallet_catalogs(&mut self) {
         // A signer-only filter would immediately redirect Settings back to Signers.
         if self.stage == Stage::Settings && self.selected_entry().is_none() {
             self.clear_search();
@@ -406,7 +408,6 @@ impl WalletApp {
                 .message
                 .push_str(" Signer cache unavailable. Sync to verify from Keychain."),
         }
-        self.cached_signer_ttl = self.vault.signer_authentication_ttl().ok();
     }
 
     fn sync_wallets(&mut self) {

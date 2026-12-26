@@ -5,14 +5,11 @@ use super::{
     ClientError::{InvalidSignerRequest, InvalidWalletSelection},
     protocol,
 };
-use serde::{
-    Deserialize, Deserializer,
-    de::{DeserializeOwned, Error},
-};
+use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::Value;
-use wallet_crypto::{Curve, MAX_SIGNER_PAYLOAD_BYTES, decode_hex, valid_wallet_name};
+use wallet_crypto::{Curve, decode_signer_payload, valid_wallet_name};
 
-fn request<T: DeserializeOwned>(input: &Value, error: ClientError) -> BridgeResult<T> {
+fn request<'de, T: Deserialize<'de>>(input: &'de Value, error: ClientError) -> BridgeResult<T> {
     // Serde structs also accept positional arrays.
     if !input.is_object() {
         return Err(error);
@@ -98,10 +95,10 @@ pub(super) struct SignRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignInput {
+struct SignInput<'a> {
     #[serde(deserialize_with = "name")]
     name: String,
-    payload: String,
+    payload: &'a str,
     #[serde(default, rename = "authTTL", deserialize_with = "auth_ttl")]
     auth_ttl: Option<u64>,
 }
@@ -112,9 +109,7 @@ pub(super) fn sign(input: &Value) -> BridgeResult<SignRequest> {
         payload,
         auth_ttl,
     } = request(input, InvalidSignerRequest)?;
-    let payload = decode_hex(&payload)
-        .filter(|payload| (1..=MAX_SIGNER_PAYLOAD_BYTES).contains(&payload.len()))
-        .ok_or(InvalidSignerRequest)?;
+    let payload = decode_signer_payload(payload).ok_or(InvalidSignerRequest)?;
     Ok(SignRequest {
         name,
         payload,

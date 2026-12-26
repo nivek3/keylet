@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn sign_requests_are_validated_before_discovery() {
-        let valid = json!({"name": "agent", "payload": "0x00ff"});
+        let valid = json!({"name": "agent", "payload": "0x00fF"});
         let request = validation::sign(&valid).unwrap();
         assert_eq!(request.name, "agent");
         assert_eq!(request.payload, [0, 255]);
@@ -525,6 +525,7 @@ mod tests {
             json!({"name": "bad\n", "payload": "0x00"}),
             json!({"name": "agent", "payload": "0x"}),
             json!({"name": "agent", "payload": "00"}),
+            json!({"name": "agent", "payload": "0X00"}),
             json!({"name": "agent", "payload": "0x0"}),
             json!({"name": "agent", "payload": "0xzz"}),
             json!({"name": "agent", "payload": [0]}),

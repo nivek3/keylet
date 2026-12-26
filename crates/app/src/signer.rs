@@ -17,7 +17,10 @@ use std::{
     io::Read,
     time::{Duration, Instant},
 };
-use wallet_crypto::{MAX_SIGNER_PAYLOAD_BYTES, SECP256K1_DIGEST_BYTES, decode_hex, encode_hex};
+use wallet_crypto::{
+    MAX_SIGNER_PAYLOAD_BYTES, SECP256K1_DIGEST_BYTES, decode_signer_payload, encode_hex,
+    valid_signer_payload_len,
+};
 
 /// A session frame `{"payload":"0x…"}` holding the largest payload.
 const MAX_FRAME_BYTES: usize = 2 * MAX_SIGNER_PAYLOAD_BYTES + 64;
@@ -58,7 +61,7 @@ fn read_payload(input: impl Read) -> Result<Vec<u8>> {
         .take((MAX_SIGNER_PAYLOAD_BYTES + 1) as u64)
         .read_to_end(&mut payload)
         .map_err(|_| WalletError::Transport)?;
-    if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
+    if !valid_signer_payload_len(payload.len()) {
         return Err(WalletError::Input);
     }
     Ok(payload)
@@ -72,11 +75,7 @@ struct SessionRequest {
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<u8>> {
     let request: SessionRequest = crate::decode_request(frame)?;
-    let payload = decode_hex(&request.payload).ok_or(WalletError::Input)?;
-    if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
-        return Err(WalletError::Input);
-    }
-    Ok(payload)
+    decode_signer_payload(&request.payload).ok_or(WalletError::Input)
 }
 
 fn public_response(summary: &SignerSummary) -> serde_json::Value {
@@ -169,7 +168,7 @@ fn signature_response(name: &str, key: &SignerKey, payload: &[u8]) -> Result<ser
     let mut response = public_info(name, key)?;
     match key.curve {
         Curve::Ed25519 => {
-            if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
+            if !valid_signer_payload_len(payload.len()) {
                 return Err(WalletError::Input);
             }
             let signature = SigningKey::from_bytes(&key.secret).sign(payload);
@@ -315,7 +314,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     fn bytes_from_hex(value: &serde_json::Value) -> Vec<u8> {
-        decode_hex(value.as_str().unwrap()).unwrap()
+        wallet_crypto::decode_hex(value.as_str().unwrap()).unwrap()
     }
 
     #[test]
@@ -471,6 +470,7 @@ mod tests {
 
     #[test]
     fn session_frames_carry_one_hex_payload() {
+        assert_eq!(parse_frame(br#"{"payload":"0xfF"}"#).unwrap(), [255]);
         assert_eq!(parse_frame(br#"{"payload":"0x00ff"}"#).unwrap(), [0, 255]);
         let largest = format!(
             r#"{{"payload":"0x{}"}}"#,
@@ -487,6 +487,7 @@ mod tests {
             br#"  ["0x01"]"#,
             br#"{"payload":"0x01","payload":"0x02"}"#,
             br#"{"payload":"00ff"}"#,
+            br#"{"payload":"0Xff"}"#,
             br#"{"payload":"0x0ff"}"#,
             br#"{"payload":"0xzz"}"#,
             br#"{"payload":"0x00","extra":1}"#,

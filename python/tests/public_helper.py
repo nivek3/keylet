@@ -55,8 +55,14 @@ def signer(operation, name, options):
         response.pop("recoveryId", None)
         print(json.dumps(response), flush=True)
         return
-    for _ in sys.stdin:
-        if name.startswith("cancel"):
+    expected = {
+        "cancel-1": "0xa5",
+        "cancel-1232": "0x01" + "a5" * 1230 + "fe",
+    }.get(name)
+    for line in sys.stdin:
+        if expected is not None and json.loads(line) != {"payload": expected}:
+            fail("INVALID_INPUT")
+        if name == "cancel" or expected is not None:
             fail("CANCELLED")
         # Always answers with the precomputed signature; other payloads fail verification.
         print(json.dumps(response), flush=True)

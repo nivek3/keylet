@@ -128,6 +128,21 @@ pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
     base16ct::mixed::decode_vec(text.strip_prefix("0x")?).ok()
 }
 
+/// Check the raw payload length before encoding or signing.
+pub fn valid_signer_payload_len(bytes: usize) -> bool {
+    (1..=MAX_SIGNER_PAYLOAD_BYTES).contains(&bytes)
+}
+
+/// Decode a signer request, bounding the allocation before decoding the hex.
+#[must_use]
+pub fn decode_signer_payload(text: &str) -> Option<Vec<u8>> {
+    let digits = text.len().checked_sub(2)?; // Exclude the prefix checked by decode_hex.
+    if !digits.is_multiple_of(2) || !valid_signer_payload_len(digits / 2) {
+        return None;
+    }
+    decode_hex(text)
+}
+
 /// Check the account name accepted by both the app and the Node bridge.
 pub fn valid_wallet_name(name: &str) -> bool {
     name.len() <= MAX_WALLET_NAME_LENGTH
@@ -438,6 +453,17 @@ mod tests {
         assert_eq!(decode_hex("0x"), Some(Vec::new()));
         for invalid in ["", "00", "0X00", "0x0", "0x0g", "0x 0", "0x+1"] {
             assert_eq!(decode_hex(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn signer_payloads_require_one_to_1232_bytes_of_prefixed_hex() {
+        assert_eq!(decode_signer_payload("0xaB"), Some(vec![0xab]));
+        let largest = format!("0x{}", "fA".repeat(1232));
+        assert_eq!(decode_signer_payload(&largest), Some(vec![0xfa; 1232]));
+        assert_eq!(decode_signer_payload(&format!("{largest}00")), None);
+        for invalid in ["", "0x", "abcd", "0X00", "0xabc", "0x0g", "0x 0"] {
+            assert_eq!(decode_signer_payload(invalid), None, "{invalid:?}");
         }
     }
 

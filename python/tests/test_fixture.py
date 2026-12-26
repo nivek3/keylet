@@ -112,6 +112,16 @@ class PublicSignerTest(HelperFixture):
         self.assertEqual(secp.recovery_id, 1)
         self.assertNotIn(secp.signature, repr(secp))
 
+    def test_minimum_and_maximum_payloads_reach_the_helper(self):
+        for name, payload in (
+            ("cancel-1", b"\xa5"),
+            ("cancel-1232", b"\x01" + b"\xa5" * 1230 + b"\xfe"),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, "^CANCELLED$"):
+                    self.sign(name, payload)
+                self.assertEqual(self.starts(name), [f"session {name}"])
+
     def test_calls_share_a_session_per_signer_and_auth_ttl(self):
         for _ in range(3):
             self.sign("evm-session", self.DIGEST, auth_ttl=60)

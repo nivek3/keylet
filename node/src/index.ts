@@ -91,8 +91,26 @@ export async function getKeyPair(selection: WalletSelection): Promise<KeyPair> {
   return call('Invalid wallet selection', () => native.getKeyPair(selection));
 }
 
-function payloadHex(payload: unknown): unknown {
-  return isUint8Array(payload) ? `0x${Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('hex')}` : payload;
+// Mirrors wallet_crypto::MAX_SIGNER_PAYLOAD_BYTES so invalid sizes never cross N-API.
+const MAX_SIGNER_PAYLOAD_BYTES = 1232;
+
+function payloadHex(payload: unknown): string {
+  if (isUint8Array(payload)) {
+    // Use the intrinsic view bounds and pin the length even if a shared buffer grows.
+    const size = Reflect.get(Uint8Array.prototype, 'byteLength', payload);
+    if (size >= 1 && size <= MAX_SIGNER_PAYLOAD_BYTES) {
+      const buffer = Reflect.get(Uint8Array.prototype, 'buffer', payload);
+      const offset = Reflect.get(Uint8Array.prototype, 'byteOffset', payload);
+      return `0x${Buffer.from(new Uint8Array(buffer, offset, size)).toString('hex')}`;
+    }
+  } else if (
+    typeof payload === 'string' &&
+    payload.length <= 2 + 2 * MAX_SIGNER_PAYLOAD_BYTES &&
+    /^0x(?:[0-9a-fA-F]{2})+$/.test(payload)
+  ) {
+    return payload;
+  }
+  throw new Error('Invalid signer request');
 }
 
 /**
@@ -102,8 +120,12 @@ function payloadHex(payload: unknown): unknown {
  */
 export async function signWithSigner(request: SignRequest): Promise<SignerSignature> {
   const native = loadBridge();
-  const input = request && typeof request === 'object' ? { ...request, payload: payloadHex(request.payload) } : request;
-  return call('Invalid signer request', () => native.signWithSigner(input as never));
+  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid signer request');
+  const snapshot = { ...request };
+  // Spread omits class getters and non-enumerable properties.
+  const payload = Object.hasOwn(snapshot, 'payload') ? snapshot.payload : request.payload;
+  const input = { ...snapshot, payload: payloadHex(payload) };
+  return call('Invalid signer request', () => native.signWithSigner(input));
 }
 
 /** Reads a local signer's public key. The app asks for macOS authentication. */

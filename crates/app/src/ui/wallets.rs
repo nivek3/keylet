@@ -11,7 +11,7 @@ use std::time::Instant;
 
 const FOCUS_SEARCH: &str = "focus-wallet-search";
 
-const SEARCH_ID: &str = "wallet-search";
+pub(super) const SEARCH_ID: &str = "wallet-search";
 
 fn clear_query(search: &mut String) {
     search.clear();
@@ -531,7 +531,12 @@ impl WalletApp {
         if std::mem::take(&mut self.reset_search_editor) {
             reset_search_editor(ui.ctx());
         }
-        if wallet_search(ui, &mut self.search).changed() {
+        if self
+            .signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
+                wallet_search(ui, &mut app.search)
+            })
+            .changed()
+        {
             self.revealed.clear();
             self.clipboard.clear();
         }

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod creation_tests;
+mod input;
 use super::secret_input::{INCOMPLETE_INPUT, SecretInput, secret_input_field};
 use super::setup::{NAME_INPUT_LIMIT, PATH_INPUT_LIMIT};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
@@ -61,6 +62,7 @@ pub(super) struct SignerView {
     pub(super) curve: Curve,
     pub(super) source_wallet: String,
     pub(super) path: String,
+    edits: input::SignerEdits,
     private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
     pub(super) exportable: bool,
@@ -77,6 +79,7 @@ impl Default for SignerView {
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
             preview: None,
+            edits: input::SignerEdits::default(),
             private_key: Zeroizing::default(),
             exportable: false,
             delete_target: None,
@@ -97,6 +100,7 @@ fn trim_if_complete(value: &str, input_limit: usize) -> &str {
 
 impl SignerView {
     pub(super) fn clear_import(&mut self) {
+        self.edits.composing = None;
         self.private_key.zeroize();
         self.import_changed();
     }
@@ -259,6 +263,8 @@ fn detail_subtitle(entry: &SignerSummary) -> String {
     };
     format!("Signer · {curve}{origin}")
 }
+
+const IMPORT_ID: &str = "signer-import";
 
 impl WalletApp {
     pub(super) fn start_new_signer(&mut self) {
@@ -519,13 +525,20 @@ impl WalletApp {
     }
 
     fn import_field(&mut self, ui: &mut egui::Ui, focused: bool) {
-        let view = &mut self.signer_view;
         if !focused {
-            view.clear_import();
+            self.signer_view.clear_import();
             theme::hint(ui, "Focus this window to enter a private key.");
             return;
         }
-        let field = secret_input_field(ui, "Private Key", "signer-import", &mut *view.private_key);
+        let field = self.signer_editor(ui, Some(egui::Id::new(IMPORT_ID)), |app, ui| {
+            secret_input_field(
+                ui,
+                "Private Key",
+                IMPORT_ID,
+                &mut *app.signer_view.private_key,
+            )
+        });
+        let view = &mut self.signer_view;
         if field.changed() {
             view.import_changed();
             self.message.clear();
@@ -585,12 +598,15 @@ impl WalletApp {
         .changed();
         ui.add_space(10.0);
 
-        theme::public_field(
-            ui,
-            "Signer Name",
-            &mut self.signer_view.name,
-            NAME_INPUT_LIMIT,
-        );
+        let name_id = self.signer_editor(ui, self.signer_view.edits.name, |app, ui| {
+            theme::public_field(
+                ui,
+                "Signer Name",
+                &mut app.signer_view.name,
+                NAME_INPUT_LIMIT,
+            )
+        });
+        self.signer_view.edits.name = Some(name_id);
 
         theme::label(ui, "Curve");
         let curve_changed = theme::segmented(

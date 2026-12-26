@@ -1012,7 +1012,7 @@ fn input_frame_for(dark: bool) -> Frame {
         .inner_margin(Margin::symmetric(9, 6))
 }
 
-pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) {
+pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) -> egui::Id {
     let label = label(ui, title);
     let field = input_frame_ui(ui).show(ui, |ui| {
         ui.add(
@@ -1026,6 +1026,7 @@ pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) {
     });
     focus_ring(ui, field.response.rect, field.inner.has_focus());
     ui.add_space(4.0);
+    field.inner.id
 }
 
 /// A 64pt rounded tile with a glyph and an optional corner badge, like the app icon

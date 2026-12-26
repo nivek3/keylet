@@ -13,8 +13,8 @@ mod ui;
 
 use model::{Curve, KeyRequest, Result, WalletError};
 use std::{
-    io::{Read, Write},
-    os::fd::FromRawFd,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::fd::{AsFd, AsRawFd, FromRawFd},
 };
 
 fn emit(value: &serde_json::Value) -> Result<()> {
@@ -37,68 +37,80 @@ fn pipe_descriptor(fd: i32) -> bool {
     }
 }
 
-/// Read one newline-terminated frame. While waiting on `fd`, an idle session expires on time.
-fn read_frame(
-    input: &mut impl Read,
-    session: &mut macos::AuthenticationSession,
-    fd: Option<i32>,
-    max_len: usize,
-) -> Result<Option<Vec<u8>>> {
-    let mut data = Vec::new();
-    loop {
-        if let Some(fd) = fd {
-            loop {
-                let now = std::time::Instant::now();
-                session.expire(now);
-                let timeout = session
-                    .remaining(now)
-                    .map_or(-1, |time| time.as_millis().min(i32::MAX as u128) as i32);
-                let mut poll = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `poll` points to one initialized pollfd for the duration of the call.
-                let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
-                if ready > 0 {
-                    break;
-                }
-                if ready < 0
-                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    return Err(WalletError::Transport);
-                }
-            }
-        }
-        let mut byte = [0];
-        let count = input.read(&mut byte).map_err(|_| WalletError::Transport)?;
-        if count == 0 {
-            return if data.is_empty() {
-                Ok(None)
-            } else {
-                Err(WalletError::Input)
-            };
-        }
-        if byte[0] == b'\n' {
-            break;
-        }
-        data.push(byte[0]);
-        if data.len() > max_len {
-            return Err(WalletError::Input);
-        }
-    }
-    Ok(Some(data))
+/// Poll below the buffer: queued frames must not wait for new input. On an
+/// empty buffer (including a partial line), idle authentication still expires.
+struct SessionInput {
+    source: std::fs::File,
+    auth: macos::AuthenticationSession,
 }
 
-fn read_request(
-    input: &mut impl Read,
-    session: &mut macos::AuthenticationSession,
-    fd: Option<i32>,
-) -> Result<Option<KeyRequest>> {
-    let Some(data) = read_frame(input, session, fd, 2048)? else {
+fn session_input(source: &impl AsFd) -> Result<BufReader<SessionInput>> {
+    // Use a dedicated descriptor so dropping the buffer never closes stdin.
+    let fd = source
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| WalletError::Transport)?;
+    Ok(BufReader::new(SessionInput {
+        source: fd.into(),
+        auth: macos::AuthenticationSession::default(),
+    }))
+}
+
+impl Read for SessionInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut poll = libc::pollfd {
+            fd: self.source.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let now = std::time::Instant::now();
+            self.auth.expire(now);
+            let timeout = self
+                .auth
+                .remaining(now)
+                .map_or(-1, |time| time.as_millis().min(i32::MAX as u128) as i32);
+            // SAFETY: poll points to one initialized pollfd backed by the live file.
+            let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+            if ready > 0 {
+                return self.source.read(buf);
+            }
+            if ready < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+}
+
+/// Allow exactly `max_len` bytes plus a mandatory newline. Reject an oversized
+/// frame immediately, even if the writer hasn't sent the delimiter.
+fn read_frame(input: &mut impl BufRead, max_len: usize) -> Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    input
+        .take((max_len + 1) as u64)
+        .read_until(b'\n', &mut data)
+        .map_err(|_| WalletError::Transport)?;
+    match data.pop() {
+        None => Ok(None),
+        Some(b'\n') => Ok(Some(data)),
+        Some(_) => Err(WalletError::Input),
+    }
+}
+
+fn decode_request<T: serde::de::DeserializeOwned>(frame: &[u8]) -> Result<T> {
+    // Serde also accepts positional arrays for structs. Require an object and
+    // deserialize directly so repeated fields remain visible to the decoder.
+    if !frame.trim_ascii_start().starts_with(b"{") {
+        return Err(WalletError::Input);
+    }
+    serde_json::from_slice(frame).map_err(|_| WalletError::Input)
+}
+
+fn read_request(input: &mut impl BufRead) -> Result<Option<KeyRequest>> {
+    let Some(data) = read_frame(input, 2048)? else {
         return Ok(None);
     };
-    let request: KeyRequest = serde_json::from_slice(&data).map_err(|_| WalletError::Input)?;
+    let request: KeyRequest = decode_request(&data)?;
     request.validate()?;
     Ok(Some(request))
 }
@@ -108,12 +120,11 @@ fn bridge(vault: &macos::Vault, requested_ttl: u64) -> Result<()> {
         return Err(WalletError::Transport);
     }
     macos::initialize_accessory()?;
-    let mut session = macos::AuthenticationSession::default();
-    // SAFETY: fd 0 was checked to be a pipe or socket, and nothing else in this process owns it.
-    let mut input = unsafe { std::fs::File::from_raw_fd(0) };
+    let mut input = session_input(&io::stdin())?;
     // SAFETY: the client passes its private key pipe as fd 3, checked above; only this File owns it.
     let mut secret_pipe = unsafe { std::fs::File::from_raw_fd(3) };
-    while let Some(request) = read_request(&mut input, &mut session, Some(0))? {
+    while let Some(request) = read_request(&mut input)? {
+        let session = &mut input.get_mut().auth;
         objc2::rc::autoreleasepool(|_| -> Result<()> {
             // Reuse requires a saved policy in the app's private Keychain group.
             let ttl = requested_ttl.min(vault.authentication_ttl()?);
@@ -245,45 +256,32 @@ mod tests {
     use super::*;
     #[test]
     fn bridge_request_is_bounded_and_does_not_accept_secret_arguments() {
-        let mut session = macos::AuthenticationSession::default();
         let request = b"{\"name\":\"public-test\",\"curve\":\"ed25519\",\"path\":\"m/0'\"}\n";
         let mut input = request.as_slice();
-        assert!(
-            read_request(&mut input, &mut session, None)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            read_request(&mut input, &mut session, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            read_request(
-                &mut request[..request.len() - 1].as_ref(),
-                &mut session,
-                None
-            )
-            .is_err()
-        );
-        assert!(read_request(&mut vec![b' '; 2049].as_slice(), &mut session, None).is_err());
-        for mut invalid in [
-            b"{}\n".as_slice(),
-            b"{\"name\":\"test\",\"curve\":\"ed25519\",\"path\":\"m/0'/1\"}\n",
+        assert!(read_request(&mut input).unwrap().is_some());
+        assert!(read_request(&mut input).unwrap().is_none());
+        assert!(read_request(&mut request[..request.len() - 1].as_ref()).is_err());
+        assert!(read_request(&mut vec![b' '; 2049].as_slice()).is_err());
+        for frame in [
+            "{}",
+            r#"{"name":"test","curve":"ed25519","path":"m/0'/1"}"#,
+            r#"{"name":"test","curve":"ed25519","path":"m/0'","extra":true}"#,
+            r#"{"name":"a","name":"test","curve":"ed25519","path":"m/0'"}"#,
+            r#"["test","m/0'","ed25519"]"#,
         ] {
-            assert!(read_request(&mut invalid, &mut session, None).is_err());
+            assert!(
+                read_request(&mut format!("{frame}\n").as_bytes()).is_err(),
+                "{frame}"
+            );
         }
     }
 
     #[test]
     fn idle_bridge_expires_authentication_and_reads_multiple_frames() {
-        use std::{
-            os::fd::AsRawFd,
-            time::{Duration, Instant},
-        };
-        let (mut input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let fd = input.as_raw_fd();
-        let mut session = macos::AuthenticationSession::default();
+        use std::time::{Duration, Instant};
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut input = session_input(&reader).unwrap();
+        let session = &mut input.get_mut().auth;
         session.context(
             "Public pipe fixture",
             Duration::from_millis(20),
@@ -300,28 +298,25 @@ mod tests {
                 .unwrap();
             }
         });
-        assert!(
-            read_request(&mut input, &mut session, Some(fd))
-                .unwrap()
-                .is_some()
-        );
-        assert!(session.remaining(Instant::now()).is_none());
-        assert!(
-            read_request(&mut input, &mut session, Some(fd))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            read_request(&mut input, &mut session, Some(fd))
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_request(&mut input).unwrap().is_some());
+        assert!(input.get_ref().auth.remaining(Instant::now()).is_none());
+        assert!(read_request(&mut input).unwrap().is_some());
+        assert!(read_request(&mut input).unwrap().is_none());
         sender.join().unwrap();
     }
 
     #[test]
+    fn buffered_frames_respect_boundaries_and_do_not_poll_for_queued_lines() {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut input = session_input(&reader).unwrap();
+        writer.write_all(b"1234\nab\n12345").unwrap();
+        assert_eq!(read_frame(&mut input, 4).unwrap().unwrap(), b"1234");
+        assert_eq!(read_frame(&mut input, 4).unwrap().unwrap(), b"ab");
+        assert_eq!(read_frame(&mut input, 4), Err(WalletError::Input));
+    }
+
+    #[test]
     fn secret_transport_rejects_regular_files() {
-        use std::os::fd::AsRawFd;
         let exe = std::env::current_exe().unwrap();
         let file = std::fs::File::open(exe).unwrap();
         assert!(!pipe_descriptor(file.as_raw_fd()));

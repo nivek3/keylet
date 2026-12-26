@@ -1,6 +1,6 @@
 use super::phrase::{
     MIN_RECOVERY_CARD_HEIGHT, PASSPHRASE_IDS, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE,
-    SEED_COPY_ERROR, backup_fields, phrase_card, secret_field, track_secret_edit,
+    backup_fields, phrase_card, secret_field, track_secret_edit,
 };
 use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
@@ -17,6 +17,7 @@ use std::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 const IDENTIFIER_INPUT_LIMIT: usize = 128;
+const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
 
 pub(super) fn path_label(curve: Curve) -> &'static str {
     match curve {
@@ -281,12 +282,15 @@ impl WalletApp {
         self.stage = Stage::Details;
     }
 
-    pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
-        let steps: &[&str] = match self.setup {
-            WalletSetup::Create => &["Setup", "Passphrase", "Backup", "Verify"],
+    fn setup_steps(&self) -> &'static [&'static str] {
+        match self.setup {
+            WalletSetup::Create => CREATE_STEPS,
             WalletSetup::Import => &["Setup", "Secrets", "Done"],
-        };
-        theme::stepper(ui, steps, 0);
+        }
+    }
+
+    pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
+        theme::stepper(ui, self.setup_steps(), 0);
         if self.setup == WalletSetup::Create {
             theme::public_field(ui, "Wallet name", &mut self.name, 64);
             theme::hint(
@@ -355,15 +359,10 @@ impl WalletApp {
     }
 
     pub(super) fn show_secrets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        if self.session != Session::Import {
-            let steps: &[&str] = match self.setup {
-                WalletSetup::Create => &["Setup", "Passphrase", "Backup", "Verify"],
-                WalletSetup::Import => &["Setup", "Secrets", "Done"],
-            };
-            theme::stepper(ui, steps, 1);
-        }
         if self.session == Session::Import {
             theme::hint(ui, &format!("{} · {}", self.curve, self.path));
+        } else {
+            theme::stepper(ui, self.setup_steps(), 1);
         }
         if focused {
             let importing = self.setup == WalletSetup::Import;
@@ -448,7 +447,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_reveal(&mut self, ui: &mut egui::Ui, focused: bool) {
-        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
+        theme::stepper(ui, CREATE_STEPS, 2);
         // The words stay masked until asked for, like the wallet's Seed phrase page.
         let card = theme::group(ui, |ui| phrase_card(ui, None, MIN_RECOVERY_CARD_HEIGHT));
         ui.add_space(16.0);
@@ -487,7 +486,7 @@ impl WalletApp {
             ctx.request_repaint();
             return;
         }
-        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 2);
+        theme::stepper(ui, CREATE_STEPS, 2);
         let phrase = self.pending.as_ref().map(PendingWallet::phrase);
         theme::group(ui, |ui| phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT));
         ui.add_space(16.0);
@@ -514,14 +513,8 @@ impl WalletApp {
             false
         };
         if copy && let Some(pending) = &self.pending {
-            match self.clipboard.copy_phrase(pending.phrase()) {
-                Ok(()) => {
-                    self.copied = Some("Seed phrase");
-                    self.message.clear();
-                    ctx.request_repaint();
-                }
-                Err(_) => self.message = SEED_COPY_ERROR.into(),
-            }
+            let result = self.clipboard.copy_phrase(pending.phrase());
+            self.finish_phrase_copy(result, ctx);
         }
         if clicks.leading {
             self.backup_visible_until = None;
@@ -542,7 +535,7 @@ impl WalletApp {
     }
 
     pub(super) fn show_confirm(&mut self, ui: &mut egui::Ui, focused: bool) {
-        theme::stepper(ui, &["Setup", "Passphrase", "Backup", "Verify"], 3);
+        theme::stepper(ui, CREATE_STEPS, 3);
         if focused {
             ui.label("Match each word to its number.");
             ui.add_space(8.0);

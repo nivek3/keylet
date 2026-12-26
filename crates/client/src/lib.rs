@@ -3,16 +3,13 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::AsRawFd,
         unix::{net::UnixStream, process::CommandExt},
     },
-    path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    path::PathBuf,
     sync::{Mutex, OnceLock},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use wallet_crypto::error::WalletError;
 use wallet_crypto::{Curve, encode_hex, valid_wallet_name};
@@ -20,14 +17,13 @@ use zeroize::Zeroizing;
 
 mod discovery;
 mod error;
+mod helper;
 mod protocol;
 pub mod signer;
 
+use ClientError::{InvalidHelperResponse, InvalidWalletSelection};
 pub use error::ClientError;
-use error::{
-    ClientError::{InvalidHelperResponse, InvalidWalletSelection},
-    reported_error,
-};
+use helper::{HelperProcess, Reply};
 
 type BridgeResult<T> = Result<T, ClientError>;
 
@@ -165,11 +161,7 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
         Some(helper)
             if helper.path == selection.helper && helper.ttl == selection.authentication_ttl =>
         {
-            helper
-                .child
-                .try_wait()
-                .map_err(|_| WalletError::Transport)?
-                .is_none()
+            helper.process.running()?
         }
         _ => false,
     };
@@ -179,7 +171,7 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
     }
     let result = session.as_mut().ok_or(WalletError::Transport)?.read_key(
         selection,
-        Duration::from_secs(120),
+        helper::TIMEOUT,
         cancelled,
     );
     if result.is_err() {
@@ -188,70 +180,24 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
     result
 }
 
-/// A helper command with a minimal environment; secrets never come from the environment.
-fn helper_command(helper: &Path) -> Command {
-    let mut command = Command::new(helper);
-    command.env_clear().env("PATH", "/usr/bin:/bin");
-    for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command
-}
-
-fn nonblocking(fd: RawFd) -> BridgeResult<()> {
-    // SAFETY: `fd` belongs to a live pipe or socket owned by the caller.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: as above; only the status flags change.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(WalletError::Transport.into());
-    }
-    Ok(())
-}
-
-fn drain(reader: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> BridgeResult<bool> {
-    let mut chunk = Zeroizing::new([0u8; 1024]);
-    loop {
-        match reader.read(&mut *chunk) {
-            Ok(0) => return Ok(true),
-            Ok(count) if output.len() + count <= limit => output.extend_from_slice(&chunk[..count]),
-            Ok(_) => return Err(InvalidHelperResponse),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(_) => return Err(WalletError::Transport.into()),
-        }
-    }
-}
-
 struct AppSession {
     path: PathBuf,
     ttl: u64,
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
+    process: HelperProcess,
     secret: UnixStream,
-}
-
-impl Drop for AppSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl AppSession {
     fn start(selection: &Selection) -> BridgeResult<Self> {
         let (secret, child_secret) = UnixStream::pair().map_err(|_| WalletError::Transport)?;
+        secret
+            .set_nonblocking(true)
+            .map_err(|_| WalletError::Transport)?;
         let fd = child_secret.as_raw_fd();
-        let mut command = helper_command(&selection.helper);
+        let mut command = helper::command(&selection.helper);
         command
             .arg("--bridge")
-            .arg(selection.authentication_ttl.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg(selection.authentication_ttl.to_string());
         // SAFETY: the closure runs in the forked child before exec and only calls the
         // async-signal-safe dup2 and fcntl on descriptors that exist in the child.
         unsafe {
@@ -262,34 +208,12 @@ impl AppSession {
                 Ok(())
             });
         }
-        let mut child = command
-            .spawn()
-            .map_err(|_| ClientError::HelperStartFailed)?;
+        let process = HelperProcess::spawn(&mut command)?;
         drop(child_secret);
-        let streams = (|| {
-            let stdin = child.stdin.take().ok_or(WalletError::Transport)?;
-            let stdout = child.stdout.take().ok_or(WalletError::Transport)?;
-            let stderr = child.stderr.take().ok_or(WalletError::Transport)?;
-            for fd in [secret.as_raw_fd(), stdout.as_raw_fd(), stderr.as_raw_fd()] {
-                nonblocking(fd)?;
-            }
-            Ok((stdin, stdout, stderr))
-        })();
-        let (stdin, stdout, stderr) = match streams {
-            Ok(streams) => streams,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
         Ok(Self {
             path: selection.helper.clone(),
             ttl: selection.authentication_ttl,
-            child,
-            stdin,
-            stdout,
-            stderr,
+            process,
             secret,
         })
     }
@@ -302,36 +226,17 @@ impl AppSession {
     ) -> BridgeResult<KeyPair> {
         let request =
             json!({"name": selection.name, "curve": selection.curve, "path": selection.path});
-        writeln!(self.stdin, "{request}").map_err(|_| WalletError::Transport)?;
+        self.process.write_line(&request)?;
         let mut key = Zeroizing::new(Vec::with_capacity(32));
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let deadline = Instant::now() + timeout;
-        loop {
-            if cancelled() {
-                return Err(ClientError::Wallet(WalletError::Cancelled));
-            }
-            let key_done = drain(&mut self.secret, &mut key, 32)?;
-            let out_done = drain(&mut self.stdout, &mut out, 2048)?;
-            let err_done = drain(&mut self.stderr, &mut err, 1024)?;
-            if key.len() == 32 && out.last() == Some(&b'\n') {
-                return parse_response(selection, &key, &out, &err);
-            }
-            if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Transport)?
-                && key_done
-                && out_done
-                && err_done
-            {
-                return Err(if status.success() {
-                    InvalidHelperResponse
-                } else {
-                    reported_error(&err)
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(ClientError::AuthenticationTimeout);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        let (out, err) = self.process.read_line(
+            Reply::Wallet {
+                socket: &mut self.secret,
+                key: &mut key,
+            },
+            timeout,
+            cancelled,
+        )?;
+        parse_response(selection, &key, &out, &err)
     }
 }
 
@@ -381,10 +286,12 @@ fn parse_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::reported_error;
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
     };
 
     static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -396,6 +303,24 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    pub(super) fn fixture(script: &str) -> (PathBuf, PathBuf) {
+        let root = folder();
+        let helper = root.join("helper.sh");
+        fs::write(&helper, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        (root, helper)
+    }
+
+    fn ed_selection(helper: PathBuf) -> Selection {
+        Selection {
+            helper,
+            name: "test".into(),
+            curve: Curve::Ed25519,
+            path: "m/0'".into(),
+            authentication_ttl: 300,
+        }
     }
 
     #[test]
@@ -470,23 +395,34 @@ mod tests {
     }
 
     #[test]
+    fn wallet_reply_validates_utf8_in_unknown_fields() {
+        let mut line =
+            br#"{"name":"test","curve":"ed25519","path":"m/0'","publicKey":"0x00","extra":"x"}"#
+                .to_vec();
+        let decode = |bytes: &[u8]| protocol::reply::<KeyPairReply>(bytes, b"");
+        assert!(decode(&line).is_ok());
+        let last = line.len() - 3;
+        line[last] = 0xff;
+        assert_eq!(decode(&line).err(), Some(InvalidHelperResponse));
+    }
+
+    #[test]
     fn keypair_response_rejects_metadata_and_key_mismatches() {
         // RFC 8032 public test vector, never use for funds.
         let key = wallet_crypto::decode_hex(
             "0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
         )
         .unwrap();
-        let selection = Selection {
-            helper: PathBuf::new(),
-            name: "test".into(),
-            curve: Curve::Ed25519,
-            path: "m/0'".into(),
-            authentication_ttl: 300,
-        };
+        let selection = ed_selection(PathBuf::new());
         let mut response = json!({"name":"test", "curve":"ed25519", "path":"m/0'", "publicKey":"0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"});
         let pair = parse_response(&selection, &key, response.to_string().as_bytes(), b"").unwrap();
         assert_eq!(pair.private.as_slice(), key);
         assert_eq!(pair.public, response["publicKey"].as_str().unwrap());
+        let array = json!(["test", "ed25519", "m/0'", pair.public]);
+        let duplicate = response.to_string().replacen('{', r#"{"name":"other","#, 1);
+        for line in [array.to_string(), duplicate] {
+            assert!(parse_response(&selection, &key, line.as_bytes(), b"").is_err());
+        }
         assert!(
             parse_response(&selection, &key[..31], response.to_string().as_bytes(), b"").is_err()
         );
@@ -510,18 +446,40 @@ mod tests {
     }
 
     #[test]
+    fn wallet_waits_for_exactly_32_private_bytes_and_bounds_stdout() {
+        let public =
+            solana_ed25519::ed_sigs::SigningKey::from_bytes(&[b'0'; 32]).verification_key();
+        let reply = json!({"name":"test", "curve":"ed25519", "path":"m/0'", "publicKey":encode_hex(public.as_ref())});
+        for (extra, width, valid) in [
+            (16, 2047, true),
+            (15, 2047, false),
+            (17, 2047, false),
+            (16, 2048, false),
+        ] {
+            // Send the public line before the remaining private bytes.
+            let (root, helper) = fixture(&format!(
+                "read request\nprintf '%016d' 0 >&3\nprintf '%{width}s\\n' \"{}\"\n/bin/sleep 0.03\nprintf '%0{extra}d' 0 >&3\n",
+                reply.to_string().replace('"', "\\\"")
+            ));
+            let selection = ed_selection(helper);
+            let result = AppSession::start(&selection).unwrap().read_key(
+                &selection,
+                Duration::from_secs(2),
+                || false,
+            );
+            assert_eq!(
+                result.err(),
+                (!valid).then_some(InvalidHelperResponse),
+                "extra={extra} width={width}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn stalled_helper_and_inherited_pipes_do_not_outlive_timeout() {
-        let root = folder();
-        let helper = root.join("helper.sh");
-        fs::write(&helper, "#!/bin/sh\n/bin/sleep 2\n").unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let selection = Selection {
-            helper,
-            name: "test".into(),
-            curve: Curve::Ed25519,
-            path: "m/0'".into(),
-            authentication_ttl: 300,
-        };
+        let (root, helper) = fixture("/bin/sleep 2\n");
+        let selection = ed_selection(helper);
         let start = Instant::now();
         let result = AppSession::start(&selection).unwrap().read_key(
             &selection,
@@ -536,27 +494,14 @@ mod tests {
 
     #[test]
     fn failed_unlock_can_be_retried_explicitly() {
-        let root = folder();
-        let helper = root.join("helper.sh");
-        fs::write(
-            &helper,
-            "#!/bin/sh\nread request\nprintf 'CANCELLED\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let selection = Selection {
-            helper: helper.clone(),
-            name: "test".into(),
-            curve: Curve::Ed25519,
-            path: "m/0'".into(),
-            authentication_ttl: 300,
-        };
+        let (root, helper) = fixture("read request\nprintf 'CANCELLED\\n' >&2\nexit 1\n");
+        let selection = ed_selection(helper);
         assert_eq!(
             unlock(&selection, || false).err(),
             Some(WalletError::Cancelled.into())
         );
         fs::write(
-            &helper,
+            &selection.helper,
             "#!/bin/sh\nread request\nprintf 'NOT_FOUND\\n' >&2\nexit 1\n",
         )
         .unwrap();

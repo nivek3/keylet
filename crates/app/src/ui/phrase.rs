@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const REVEAL_DURATION: Duration = Duration::from_secs(60);
-pub(super) const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
+const SEED_COPY_ERROR: &str = "Unable to copy the seed phrase.";
 pub(super) const PREVIEW_BACKUP_NOTICE: &str = "You can’t copy seed phrases in this preview. Write the words down in order and keep them offline.";
 pub(super) const SEED_CLIPBOARD_NOTICE: &str =
     "Clears after 60s while open. Other apps may keep a copy.";
@@ -30,7 +30,7 @@ pub(super) struct BackupConfirmation {
 impl Default for BackupConfirmation {
     fn default() -> Self {
         Self {
-            words: std::array::from_fn(|_| Zeroizing::new(String::new())),
+            words: Default::default(),
             order: std::array::from_fn(|index| index),
         }
     }
@@ -57,18 +57,10 @@ impl BackupConfirmation {
     }
 
     pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
-        let mut phrase = Zeroizing::new(String::new());
-        for word in &self.words {
-            let word = word.trim();
-            if word.is_empty() || word.len() > 8 || !word.bytes().all(|c| c.is_ascii_alphabetic()) {
-                return Err(WalletError::Input);
-            }
-            if !phrase.is_empty() {
-                phrase.push(' ');
-            }
-            phrase.push_str(word);
-        }
-        Ok(phrase)
+        assemble_phrase(
+            self.words.iter().map(|word| word.trim()),
+            WalletError::Input,
+        )
     }
 }
 
@@ -158,6 +150,24 @@ fn is_valid_word_shape(word: &str) -> bool {
     !word.is_empty() && word.len() <= 8 && word.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+fn assemble_phrase<'a>(
+    words: impl ExactSizeIterator<Item = &'a str>,
+    error: WalletError,
+) -> Result<Zeroizing<String>> {
+    // Eight letters per word plus a separator. Avoid reallocating a partial phrase.
+    let mut phrase = Zeroizing::new(String::with_capacity(words.len() * 9));
+    for word in words {
+        if !is_valid_word_shape(word) {
+            return Err(error);
+        }
+        if !phrase.is_empty() {
+            phrase.push(' ');
+        }
+        phrase.push_str(word);
+    }
+    Ok(phrase)
+}
+
 impl ImportPhrase {
     pub(super) fn id(index: usize) -> Id {
         Id::new(("import-word", index))
@@ -185,17 +195,10 @@ impl ImportPhrase {
     }
 
     pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
-        let mut phrase = Zeroizing::new(String::with_capacity(self.words.len() * 9));
-        for word in &self.words {
-            if !is_valid_word_shape(word) {
-                return Err(WalletError::Mnemonic);
-            }
-            if !phrase.is_empty() {
-                phrase.push(' ');
-            }
-            phrase.push_str(word);
-        }
-        Ok(phrase)
+        assemble_phrase(
+            self.words.iter().map(|word| word.as_str()),
+            WalletError::Mnemonic,
+        )
     }
 
     // A redraw can batch the space and the beginning of the next word.
@@ -580,13 +583,23 @@ fn secret_edit(
 }
 
 impl WalletApp {
+    pub(super) fn finish_phrase_copy(&mut self, result: Result<()>, ctx: &egui::Context) {
+        match result {
+            Ok(()) => {
+                self.copied = Some("Seed phrase");
+                self.message.clear();
+                ctx.request_repaint();
+            }
+            Err(_) => self.message = SEED_COPY_ERROR.into(),
+        }
+    }
+
     pub(super) fn show_view_phrase(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         focused: bool,
     ) {
-        let name = self.name.clone();
         let now = Instant::now();
         let remaining = self.revealed.remaining(now);
         let phrase = self.revealed.visible(now, focused);
@@ -600,7 +613,7 @@ impl WalletApp {
             ),
             None => "Seed Phrase".into(),
         };
-        theme::detail_header(ui, &name, &subtitle);
+        theme::detail_header(ui, theme::ListItem::Wallet(&self.name), &subtitle);
         ui.add_space(14.0);
         let card_clicked = theme::group(ui, |ui| {
             // Leave room for the progress line, actions and a two-line notice.
@@ -660,7 +673,7 @@ impl WalletApp {
         );
         if show
             && focused
-            && let Err(error) = self.reveal_wallet(&name)
+            && let Err(error) = self.reveal_wallet()
         {
             self.message = format!("Seed phrase not shown ({error}).");
         }
@@ -668,14 +681,8 @@ impl WalletApp {
             self.clipboard.clear();
         }
         if copy && let Some(phrase) = self.revealed.visible(Instant::now(), focused) {
-            match self.clipboard.copy_phrase(phrase) {
-                Ok(()) => {
-                    self.copied = Some("Seed phrase");
-                    self.message.clear();
-                    ctx.request_repaint();
-                }
-                Err(_) => self.message = SEED_COPY_ERROR.into(),
-            }
+            let result = self.clipboard.copy_phrase(phrase);
+            self.finish_phrase_copy(result, ctx);
         }
         if hide {
             self.revealed.clear();

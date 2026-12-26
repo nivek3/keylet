@@ -13,7 +13,18 @@ pub const CACHED_ACCOUNTS: u32 = 10;
 /// Other derived addresses remembered after an authenticated read, newest last.
 pub const MAX_SAVED_ACCOUNTS: usize = 32;
 
+fn valid_hex(text: &str, bytes: usize) -> bool {
+    text.len() == bytes * 2 + 2
+        && text.starts_with("0x")
+        && text[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_solana_address(text: &str) -> bool {
+    text.len() <= 44 && matches!(bs58::decode(text).onto(&mut [0u8; 32]), Ok(32))
+}
+
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRequest {
     pub name: String,
     pub path: String,
@@ -32,15 +43,11 @@ impl KeyRequest {
 
     pub fn validate_identifier(&self, expected: &str) -> Result<()> {
         self.validate()?;
-        let len = if self.curve == Curve::Secp256k1 {
-            40
-        } else {
-            64
+        let bytes = match self.curve {
+            Curve::Secp256k1 => 20,
+            Curve::Ed25519 => 32,
         };
-        if expected.len() != len + 2
-            || !expected.starts_with("0x")
-            || !expected[2..].bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !valid_hex(expected, bytes) {
             return Err(WalletError::Input);
         }
         Ok(())
@@ -134,6 +141,18 @@ pub struct WalletSummary {
     pub solana_accounts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_accounts: Vec<SavedAccount>,
+}
+
+/// Match public display fields without allocating lowercase copies for every row.
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    let query = query.trim().as_bytes();
+    query.is_empty()
+        || fields.iter().any(|field| {
+            field
+                .as_bytes()
+                .windows(query.len())
+                .any(|part| part.eq_ignore_ascii_case(query))
+        })
 }
 
 impl WalletSummary {
@@ -257,17 +276,8 @@ impl WalletSummary {
 
     pub fn validate_and_deduplicate(&mut self) -> Result<()> {
         validate_name(&self.name).map_err(|_| WalletError::Catalog)?;
-        let ethereum = |eth: &String| {
-            eth.len() == 42
-                && eth.starts_with("0x")
-                && eth[2..].bytes().all(|b| b.is_ascii_hexdigit())
-        };
-        let solana = |sol: &String| {
-            sol.len() <= 44
-                && bs58::decode(sol)
-                    .into_vec()
-                    .is_ok_and(|bytes| bytes.len() == 32)
-        };
+        let ethereum = |eth: &String| valid_hex(eth, 20);
+        let solana = |sol: &String| valid_solana_address(sol);
         let limit = CACHED_ACCOUNTS as usize;
         let saved = |saved: &SavedAccount| {
             saved.curve.valid_wallet_path(&saved.path)
@@ -335,14 +345,14 @@ impl WalletSummary {
     }
 
     pub fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_ascii_lowercase();
-        [
-            self.name.as_str(),
-            self.ethereum_address.as_deref().unwrap_or(""),
-            self.solana_address.as_deref().unwrap_or(""),
-        ]
-        .iter()
-        .any(|value| value.to_ascii_lowercase().contains(&query))
+        matches_query(
+            query,
+            &[
+                self.name.as_str(),
+                self.ethereum_address.as_deref().unwrap_or(""),
+                self.solana_address.as_deref().unwrap_or(""),
+            ],
+        )
     }
 }
 
@@ -522,17 +532,6 @@ impl SignerSummary {
 
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name).map_err(|_| WalletError::Catalog)?;
-        let hex_len = |text: &str, expected_bytes: usize| {
-            text.len() == expected_bytes * 2 + 2
-                && text.starts_with("0x")
-                && text[2..].bytes().all(|b| b.is_ascii_hexdigit())
-        };
-        let valid_solana = |sol: &str| {
-            sol.len() <= 44
-                && bs58::decode(sol)
-                    .into_vec()
-                    .is_ok_and(|bytes| bytes.len() == 32)
-        };
         match (
             self.curve,
             self.public_key.as_deref(),
@@ -540,8 +539,8 @@ impl SignerSummary {
         ) {
             (None, None, None) => {}
             (Some(Curve::Ed25519), Some(pk), Some(addr))
-                if hex_len(pk, 32) && valid_solana(addr) => {}
-            (Some(Curve::Secp256k1), Some(pk), None) if hex_len(pk, 33) => {}
+                if valid_hex(pk, 32) && valid_solana_address(addr) => {}
+            (Some(Curve::Secp256k1), Some(pk), None) if valid_hex(pk, 33) => {}
             _ => return Err(WalletError::Catalog),
         }
         if let Some(SignerOrigin::Derived { wallet, path }) = &self.origin {
@@ -558,7 +557,6 @@ impl SignerSummary {
     }
 
     pub fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_ascii_lowercase();
         let curve = self.curve.map_or("", |curve| match curve {
             Curve::Ed25519 => "ed25519 solana",
             Curve::Secp256k1 => "secp256k1 ethereum bitcoin",
@@ -569,15 +567,16 @@ impl SignerSummary {
             Some(SignerOrigin::Derived { wallet, .. }) => wallet.as_str(),
             None => "",
         };
-        [
-            self.name.as_str(),
-            curve,
-            self.public_key.as_deref().unwrap_or(""),
-            self.address.as_deref().unwrap_or(""),
-            origin,
-        ]
-        .iter()
-        .any(|value| value.to_ascii_lowercase().contains(&query))
+        matches_query(
+            query,
+            &[
+                self.name.as_str(),
+                curve,
+                self.public_key.as_deref().unwrap_or(""),
+                self.address.as_deref().unwrap_or(""),
+                origin,
+            ],
+        )
     }
 }
 

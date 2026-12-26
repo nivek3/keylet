@@ -107,6 +107,12 @@ pub(super) enum PendingNavigation {
     OpenSettings,
 }
 
+#[derive(Clone, Copy)]
+enum Sdk {
+    Node,
+    Python,
+}
+
 struct WalletApp {
     vault: Vault,
     stage: Stage,
@@ -133,7 +139,6 @@ struct WalletApp {
     message: String,
     authentication_minutes: String,
     signer_authentication_minutes: String,
-    cached_node_ttl: Option<u64>,
     cached_signer_ttl: Option<u64>,
     clipboard: Clipboard,
     export: Option<crate::export::ExportController>,
@@ -172,6 +177,62 @@ fn page_scroll(stage: Stage) -> egui::ScrollArea {
 }
 
 impl WalletApp {
+    fn new(
+        vault: Vault,
+        session: Session,
+        appearance: Appearance,
+        clipboard: Clipboard,
+        clipboard_gate: ClipboardGate,
+    ) -> Self {
+        Self {
+            vault,
+            stage: Stage::Welcome,
+            appearance,
+            applied_dark: None,
+            setup: WalletSetup::Import,
+            advanced_details: false,
+            name: String::new(),
+            path: ETH_DERIVATION_PATH.into(),
+            curve: Curve::Secp256k1,
+            expected: String::new(),
+            mnemonic: ImportPhrase::default(),
+            import_guard: setup::ImportDraftGuard::default(),
+            import_input: import_input::ImportInputQueue::default(),
+            passphrase: Zeroizing::new(String::new()),
+            repeated_passphrase: Zeroizing::new(String::new()),
+            backup_confirmation: BackupConfirmation::default(),
+            backup_visible_until: None,
+            no_passphrase: false,
+            pending: None,
+            revealed: PhraseReveal::default(),
+            public_key: String::new(),
+            identifier: String::new(),
+            message: String::new(),
+            authentication_minutes: String::new(),
+            signer_authentication_minutes: String::new(),
+            cached_signer_ttl: None,
+            clipboard,
+            export: None,
+            clipboard_gate,
+            secure_input: SecureInput::new(),
+            session,
+            wallets: Vec::new(),
+            signers: Vec::new(),
+            search: String::new(),
+            reset_search_editor: false,
+            selected_wallet: None,
+            selected_signer: None,
+            account_view: accounts::AccountView::default(),
+            signer_view: signers::SignerView::default(),
+            sidebar_visible: true,
+            copied: None,
+            status_toast: None,
+            pending_navigation: None,
+            deletion: None,
+            cli_result: Rc::default(),
+        }
+    }
+
     fn show_toast(&mut self, message: impl Into<String>) {
         self.status_toast = Some((message.into(), Instant::now() + Duration::from_secs(3)));
     }
@@ -206,6 +267,15 @@ impl WalletApp {
         self.clipboard.clear();
     }
 
+    fn copy_public_text(&mut self, label: &'static str, value: &str, failure: &str) {
+        if self.clipboard.copy(value).is_ok() {
+            self.copied = Some(label);
+            self.message.clear();
+        } else {
+            failure.clone_into(&mut self.message);
+        }
+    }
+
     fn request(&self) -> KeyRequest {
         KeyRequest {
             name: self.name.clone(),
@@ -238,9 +308,9 @@ impl WalletApp {
         self.pending_navigation = None;
     }
 
-    fn reveal_wallet(&mut self, name: &str) -> Result<()> {
+    fn reveal_wallet(&mut self) -> Result<()> {
         self.wipe_draft();
-        self.prepare_authentication();
+        let name = &self.name;
         self.secure_input.set(true)?;
         let context = macos::AuthContext::new(
             &format!("show the seed phrase for wallet \"{name}\""),
@@ -255,7 +325,6 @@ impl WalletApp {
         };
         self.revealed
             .show(std::mem::take(&mut wallet.mnemonic), Instant::now());
-        name.clone_into(&mut self.name);
         self.message.clear();
         Ok(())
     }
@@ -303,24 +372,14 @@ impl WalletApp {
         match target {
             PendingNavigation::SelectWallet(name) => {
                 self.return_to_wallets();
-                if !self.search.is_empty()
-                    && !self
-                        .wallets
-                        .iter()
-                        .any(|w| w.name == name && w.matches(&self.search))
-                {
+                if !self.search.is_empty() && self.matching_wallet(&name).is_none() {
                     self.clear_search();
                 }
                 self.selected_wallet = Some(name);
             }
             PendingNavigation::SelectSigner(name) => {
                 self.return_to_wallets();
-                if !self.search.is_empty()
-                    && !self
-                        .signers
-                        .iter()
-                        .any(|s| s.name == name && s.matches(&self.search))
-                {
+                if !self.search.is_empty() && self.matching_signer(&name).is_none() {
                     self.clear_search();
                 }
                 self.selected_signer = Some(name);
@@ -358,7 +417,6 @@ impl WalletApp {
                 .message
                 .push_str(" Signer cache unavailable. Sync to verify from Keychain."),
         }
-        self.cached_node_ttl = self.vault.authentication_ttl().ok();
         self.cached_signer_ttl = self.vault.signer_authentication_ttl().ok();
     }
 
@@ -383,7 +441,7 @@ impl WalletApp {
         }
         let vault = &self.vault;
         match SignerCatalog::for_group(&vault.group)
-            .and_then(|c| c.sync(|disk| vault.signer_summaries(&disk)))
+            .and_then(|c| c.sync(|disk| vault.signer_summaries(disk)))
         {
             Ok(sync) => {
                 self.signers = sync.entries;
@@ -416,6 +474,15 @@ impl WalletApp {
                 );
             }
         }
+    }
+
+    fn confirm_delete_all(&mut self) {
+        self.confirm_delete(
+            self.wallets
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+        );
     }
 
     fn confirm_delete(&mut self, names: Vec<String>) {
@@ -684,57 +751,10 @@ pub fn run(
         (false, false) => Session::Browse,
     };
     let cli_mode = session.command_line();
-    let outcome = Rc::new(Cell::new(None));
     let saved_appearance = PreferencesStore::for_group(&vault.group)
         .map_or(Appearance::System, |prefs| prefs.load_appearance());
-    let mut app = WalletApp {
-        vault,
-        stage: Stage::Welcome,
-        appearance: saved_appearance,
-        applied_dark: None,
-        setup: WalletSetup::Import,
-        advanced_details: false,
-        name: String::new(),
-        path: ETH_DERIVATION_PATH.into(),
-        curve: Curve::Secp256k1,
-        expected: String::new(),
-        mnemonic: ImportPhrase::default(),
-        import_guard: setup::ImportDraftGuard::default(),
-        import_input: import_input::ImportInputQueue::default(),
-        passphrase: Zeroizing::new(String::new()),
-        repeated_passphrase: Zeroizing::new(String::new()),
-        backup_confirmation: BackupConfirmation::default(),
-        backup_visible_until: None,
-        no_passphrase: false,
-        pending: None,
-        revealed: PhraseReveal::default(),
-        public_key: String::new(),
-        identifier: String::new(),
-        message: String::new(),
-        authentication_minutes: String::new(),
-        signer_authentication_minutes: String::new(),
-        cached_node_ttl: None,
-        cached_signer_ttl: None,
-        clipboard: Clipboard::new(),
-        export: None,
-        clipboard_gate: gate,
-        secure_input: SecureInput::new(),
-        session,
-        wallets: Vec::new(),
-        signers: Vec::new(),
-        search: String::new(),
-        reset_search_editor: false,
-        selected_wallet: None,
-        selected_signer: None,
-        account_view: accounts::AccountView::default(),
-        signer_view: signers::SignerView::default(),
-        sidebar_visible: true,
-        copied: None,
-        status_toast: None,
-        pending_navigation: None,
-        deletion: None,
-        cli_result: Rc::clone(&outcome),
-    };
+    let mut app = WalletApp::new(vault, session, saved_appearance, Clipboard::new(), gate);
+    let outcome = Rc::clone(&app.cli_result);
     if let Some((request, expected)) = import {
         app.name = request.name;
         app.path = request.path;
@@ -776,12 +796,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             theme::configure(&cc.egui_ctx);
-            let system_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
-            theme::apply_appearance(&cc.egui_ctx, app.appearance, system_dark);
-            let want_dark = app.appearance.resolve_dark(system_dark);
-            app.applied_dark = Some(want_dark);
-            let color = theme::palette_for(want_dark).canvas;
-            let _ = macos::configure_window_background([color.r(), color.g(), color.b()]);
+            app.sync_appearance(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -1441,21 +1456,13 @@ mod tests {
     fn search_shows_matching_category_without_leaving_forms() {
         let ctx = test_ui::context();
         let mut app = test_app();
-        app.wallets.push(WalletSummary {
-            name: "trading".into(),
-            ..Default::default()
-        });
-        app.signers.push(SignerSummary {
-            state: crate::model::record::State::Cached,
-            name: "bot".into(),
-            curve: None,
-            public_key: None,
-            address: None,
-            origin: None,
-        });
-        let mut first = app.signers[0].clone();
-        "alpha".clone_into(&mut first.name);
-        app.signers.insert(0, first);
+        app.wallets.push(WalletSummary::named("trading".into()));
+        app.signers = ["alpha", "bot"]
+            .map(|name| SignerSummary {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into();
         for (query, stage) in [
             ("t", Stage::Wallets),
             ("bot", Stage::Signers),
@@ -1711,7 +1718,7 @@ mod tests {
                 test_ui::screen(560.0, 480.0),
                 theme::PAGE_MARGIN,
                 |ui| {
-                    theme::detail_header(ui, "trading", "Seed Phrase");
+                    theme::detail_header(ui, theme::ListItem::Wallet("trading"), "Seed Phrase");
                     ui.add_space(14.0);
                     theme::group(ui, |ui| {
                         phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT);
@@ -1799,58 +1806,22 @@ mod tests {
         test_ui::text_rect(&output, "Signer");
     }
 
-    fn test_app() -> WalletApp {
+    pub(super) fn test_app() -> WalletApp {
         let clipboard = Clipboard::isolated();
         let clipboard_gate = ClipboardGate::noop(&clipboard);
+        let vault = Vault {
+            group: "test.keylet.ui".into(),
+        };
         WalletApp {
-            vault: Vault {
-                group: "test.keylet.ui".into(),
-            },
             stage: Stage::Wallets,
-            appearance: Appearance::Light,
             applied_dark: Some(false),
-            setup: WalletSetup::Import,
-            advanced_details: false,
-            name: String::new(),
-            path: ETH_DERIVATION_PATH.into(),
-            curve: Curve::Secp256k1,
-            expected: String::new(),
-            mnemonic: ImportPhrase::default(),
-            import_guard: setup::ImportDraftGuard::default(),
-            import_input: import_input::ImportInputQueue::default(),
-            passphrase: Zeroizing::new(String::new()),
-            repeated_passphrase: Zeroizing::new(String::new()),
-            backup_confirmation: BackupConfirmation::default(),
-            backup_visible_until: None,
-            no_passphrase: false,
-            pending: None,
-            revealed: PhraseReveal::default(),
-            public_key: String::new(),
-            identifier: String::new(),
-            message: String::new(),
-            authentication_minutes: String::new(),
-            signer_authentication_minutes: String::new(),
-            cached_node_ttl: None,
-            cached_signer_ttl: None,
-            clipboard,
-            export: None,
-            clipboard_gate,
-            secure_input: SecureInput::new(),
-            session: Session::Browse,
-            wallets: Vec::new(),
-            signers: Vec::new(),
-            search: String::new(),
-            reset_search_editor: false,
-            selected_wallet: None,
-            selected_signer: None,
-            account_view: accounts::AccountView::default(),
-            signer_view: signers::SignerView::default(),
-            sidebar_visible: true,
-            copied: None,
-            status_toast: None,
-            pending_navigation: None,
-            deletion: None,
-            cli_result: Rc::new(Cell::new(None)),
+            ..WalletApp::new(
+                vault,
+                Session::Browse,
+                Appearance::Light,
+                clipboard,
+                clipboard_gate,
+            )
         }
     }
 
@@ -1902,12 +1873,8 @@ mod tests {
             let ctx = test_ui::context();
             let mut app = test_app();
             app.signers.push(SignerSummary {
-                state: crate::model::record::State::Cached,
                 name: "peng".into(),
-                curve: None,
-                public_key: None,
-                address: None,
-                origin: None,
+                ..Default::default()
             });
             let screen = || test_ui::screen(920.0, 640.0);
             let draw = |app: &mut WalletApp, input| {
@@ -2096,12 +2063,8 @@ mod tests {
         let mut app = test_app();
         app.stage = Stage::Signers;
         app.signers = vec![SignerSummary {
-            state: crate::model::record::State::Cached,
             name: "unverified-bot".into(),
-            curve: None,
-            public_key: None,
-            address: None,
-            origin: None,
+            ..Default::default()
         }];
         app.selected_signer = Some("unverified-bot".into());
 

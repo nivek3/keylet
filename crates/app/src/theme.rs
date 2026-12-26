@@ -5,7 +5,8 @@ use eframe::egui::{
 };
 
 /// Visual theme mode for the Keylet window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Appearance {
     #[default]
     System,
@@ -690,14 +691,13 @@ pub(crate) fn choice_tile(choice: WalletSetup) -> Tile {
     }
 }
 
-pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egui::Response {
+fn choice_card(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    title: &str,
+    paint: impl FnOnce(&egui::Painter, egui::Rect, &Palette),
+) -> egui::Response {
     let p = palette(ui);
-    let swatch = choice_tile(choice);
-    let (title, detail) = match choice {
-        WalletSetup::Create => ("Create wallet", "New seed phrase"),
-        WalletSetup::Import => ("Import wallet", "Existing seed phrase"),
-    };
-    let size = egui::vec2(width, 112.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
     painter.rect(
@@ -718,100 +718,92 @@ pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egu
         ),
         egui::StrokeKind::Inside,
     );
-    let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 34.0),
-        egui::vec2(36.0, 36.0),
-    );
-    paint_tile(painter, icon, 9.0, swatch);
-    let center = icon.center();
-    let point = |x, y| center + egui::vec2(x, y);
-    let stroke = Stroke::new(2.0_f32, p.accent_ink);
-    if matches!(choice, WalletSetup::Create) {
-        painter.line_segment([point(-7.0, 0.0), point(7.0, 0.0)], stroke);
-        painter.line_segment([point(0.0, -7.0), point(0.0, 7.0)], stroke);
-    } else {
-        painter.line_segment([point(0.0, -8.0), point(0.0, 3.0)], stroke);
-        painter.line(
-            vec![point(-5.0, -2.0), point(0.0, 3.0), point(5.0, -2.0)],
-            stroke,
-        );
-        painter.line(
-            vec![
-                point(-8.0, 3.0),
-                point(-8.0, 8.0),
-                point(8.0, 8.0),
-                point(8.0, 3.0),
-            ],
-            stroke,
-        );
-    }
-    painter.text(
-        egui::pos2(rect.center().x, rect.top() + 68.0),
-        egui::Align2::CENTER_CENTER,
-        title,
-        medium_font(13.0),
-        p.ink,
-    );
-    painter.text(
-        egui::pos2(rect.center().x, rect.top() + 86.0),
-        egui::Align2::CENTER_CENTER,
-        detail,
-        FontId::proportional(11.5),
-        p.muted,
-    );
+    paint(painter, rect, &p);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     focus_ring(ui, rect, response.has_focus());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(crate) fn wallet_choice(ui: &mut Ui, width: f32, choice: WalletSetup) -> egui::Response {
+    let swatch = choice_tile(choice);
+    let (title, detail) = match choice {
+        WalletSetup::Create => ("Create wallet", "New seed phrase"),
+        WalletSetup::Import => ("Import wallet", "Existing seed phrase"),
+    };
+    choice_card(ui, egui::vec2(width, 112.0), title, |painter, rect, p| {
+        let icon = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.top() + 34.0),
+            egui::vec2(36.0, 36.0),
+        );
+        paint_tile(painter, icon, 9.0, swatch);
+        let center = icon.center();
+        let point = |x, y| center + egui::vec2(x, y);
+        let stroke = Stroke::new(2.0_f32, p.accent_ink);
+        if matches!(choice, WalletSetup::Create) {
+            painter.line_segment([point(-7.0, 0.0), point(7.0, 0.0)], stroke);
+            painter.line_segment([point(0.0, -7.0), point(0.0, 7.0)], stroke);
+        } else {
+            painter.line_segment([point(0.0, -8.0), point(0.0, 3.0)], stroke);
+            painter.line(
+                vec![point(-5.0, -2.0), point(0.0, 3.0), point(5.0, -2.0)],
+                stroke,
+            );
+            painter.line(
+                vec![
+                    point(-8.0, 3.0),
+                    point(-8.0, 8.0),
+                    point(8.0, 8.0),
+                    point(8.0, 3.0),
+                ],
+                stroke,
+            );
+        }
+        painter.text(
+            egui::pos2(rect.center().x, rect.top() + 68.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            medium_font(13.0),
+            p.ink,
+        );
+        painter.text(
+            egui::pos2(rect.center().x, rect.top() + 86.0),
+            egui::Align2::CENTER_CENTER,
+            detail,
+            FontId::proportional(11.5),
+            p.muted,
+        );
+    })
+}
+
 /// Full-width card for creating a device-local signing key on the Add screen.
 pub fn signer_choice(ui: &mut Ui, width: f32) -> egui::Response {
-    let p = palette(ui);
-    let size = egui::vec2(width, 64.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        CARD_RADIUS,
-        if response.is_pointer_button_down_on() {
-            p.soft
-        } else {
-            p.surface
-        },
-        Stroke::new(
-            1.0_f32,
-            if response.hovered() {
-                p.field_border
-            } else {
-                p.border
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
-    let icon = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 14.0, rect.center().y - 18.0),
-        egui::vec2(36.0, 36.0),
-    );
-    paint_signer_tile(painter, icon);
-    let text_left = icon.right() + 12.0;
-    painter.text(
-        egui::pos2(text_left, rect.center().y - 8.0),
-        egui::Align2::LEFT_CENTER,
+    choice_card(
+        ui,
+        egui::vec2(width, 64.0),
         "New Signer",
-        medium_font(13.0),
-        p.ink,
-    );
-    painter.text(
-        egui::pos2(text_left, rect.center().y + 9.0),
-        egui::Align2::LEFT_CENTER,
-        "Device-bound signing key · signatures only",
-        FontId::proportional(11.5),
-        p.muted,
-    );
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New Signer"));
-    focus_ring(ui, rect, response.has_focus());
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        |painter, rect, p| {
+            let icon = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 14.0, rect.center().y - 18.0),
+                egui::vec2(36.0, 36.0),
+            );
+            paint_signer_tile(painter, icon);
+            let text_left = icon.right() + 12.0;
+            painter.text(
+                egui::pos2(text_left, rect.center().y - 8.0),
+                egui::Align2::LEFT_CENTER,
+                "New Signer",
+                medium_font(13.0),
+                p.ink,
+            );
+            painter.text(
+                egui::pos2(text_left, rect.center().y + 9.0),
+                egui::Align2::LEFT_CENTER,
+                "Device-bound signing key · signatures only",
+                FontId::proportional(11.5),
+                p.muted,
+            );
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -971,30 +963,38 @@ pub fn page_header(ui: &mut Ui, title: &str, wallet: Option<&str>) -> egui::Resp
     response
 }
 
-/// Pure Apple Passwords hero header: 54pt icon, medium title, quiet secondary subtitle.
-pub fn detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Response {
-    let p = palette(ui);
-    ui.horizontal(|ui| {
-        monogram(ui, name, 54.0);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.add_space(5.0);
-            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
-            ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
-        });
-    })
-    .response
+/// A wallet and a signer can share a name, but have distinct icons and selections.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub enum ListItem<'a> {
+    Wallet(&'a str),
+    Signer(&'a str),
 }
 
-/// Pure Apple Passwords hero header for a local signer: systemTeal key icon + quiet subtitle.
-pub fn signer_detail_header(ui: &mut Ui, name: &str, subtitle: &str) -> egui::Response {
+impl<'a> ListItem<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Self::Wallet(name) | Self::Signer(name) => name,
+        }
+    }
+
+    fn paint_icon(self, ui: &Ui, rect: egui::Rect) {
+        match self {
+            Self::Wallet(name) => paint_monogram(ui, rect, name),
+            Self::Signer(_) => paint_signer_tile(ui.painter(), rect),
+        }
+    }
+}
+
+/// The same icon as the sidebar row, enlarged next to the title and subtitle.
+pub fn detail_header(ui: &mut Ui, item: ListItem<'_>, subtitle: &str) -> egui::Response {
     let p = palette(ui);
     ui.horizontal(|ui| {
-        signer_tile(ui, 54.0);
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(54.0), Sense::hover());
+        item.paint_icon(ui, rect);
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.add_space(5.0);
-            ui.add(egui::Label::new(RichText::new(name).font(medium_font(22.0))).truncate());
+            ui.add(egui::Label::new(RichText::new(item.name()).font(medium_font(22.0))).truncate());
             ui.label(RichText::new(subtitle).size(12.5).color(p.muted));
         });
     })
@@ -1421,23 +1421,16 @@ pub fn code_button(ui: &mut Ui) -> egui::Response {
     let response = toolbar_button(ui);
     let center = response.rect.center();
     let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
-    let painter = ui.painter();
-    painter.line(
-        vec![
-            center + egui::vec2(-3.0, -4.5),
-            center + egui::vec2(-7.0, 0.0),
-            center + egui::vec2(-3.0, 4.5),
-        ],
-        stroke,
-    );
-    painter.line(
-        vec![
-            center + egui::vec2(3.0, -4.5),
-            center + egui::vec2(7.0, 0.0),
-            center + egui::vec2(3.0, 4.5),
-        ],
-        stroke,
-    );
+    for side in [-1.0, 1.0] {
+        ui.painter().line(
+            vec![
+                center + egui::vec2(side * 3.0, -4.5),
+                center + egui::vec2(side * 7.0, 0.0),
+                center + egui::vec2(side * 3.0, 4.5),
+            ],
+            stroke,
+        );
+    }
     labeled(ui, response, "Copy SDK snippet")
 }
 
@@ -1562,12 +1555,6 @@ fn tile_color(name: &str) -> Tile {
     TILES[hash as usize % TILES.len()]
 }
 
-/// Rounded-square monogram, the Passwords fallback for sites without an icon.
-pub fn monogram(ui: &mut Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    paint_monogram(ui, rect, name);
-}
-
 fn paint_monogram(ui: &Ui, rect: egui::Rect, name: &str) {
     let painter = ui.painter();
     paint_tile(painter, rect, rect.width() * 0.225, tile_color(name));
@@ -1601,28 +1588,31 @@ fn paint_signer_tile(painter: &egui::Painter, rect: egui::Rect) {
     painter.line_segment([tooth, tooth + egui::vec2(0.0, s * 0.13)], stroke);
 }
 
-pub fn wallet_row(ui: &mut Ui, name: &str, subtitle: &str, selected: bool) -> egui::Response {
-    sidebar_item_row(ui, name, subtitle, selected, |ui, icon| {
-        paint_monogram(ui, icon, name);
-    })
-}
-
-pub fn signer_row(ui: &mut Ui, name: &str, subtitle: &str, selected: bool) -> egui::Response {
-    sidebar_item_row(ui, name, subtitle, selected, |ui, icon| {
-        paint_signer_tile(ui.painter(), icon);
-    })
-}
-
-fn sidebar_item_row(
+pub fn sidebar_row(
     ui: &mut Ui,
-    name: &str,
-    subtitle: &str,
+    item: ListItem<'_>,
     selected: bool,
-    paint_icon: impl FnOnce(&Ui, egui::Rect),
+    subtitle: impl FnOnce() -> String,
 ) -> egui::Response {
-    let p = palette(ui);
+    let name = item.name();
     let width = ui.available_width();
-    let (rect, row) = ui.allocate_exact_size(egui::vec2(width, WALLET_ROW_HEIGHT), Sense::click());
+    let (_, rect) = ui.allocate_space(egui::vec2(width, WALLET_ROW_HEIGHT));
+    let row = ui.interact(rect, ui.make_persistent_id(item), Sense::click());
+    row.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            name,
+        )
+    });
+    // Keep offscreen rows in the focus order and accessibility tree, but skip
+    // text shaping and painting. Allow for the two-point focus ring.
+    let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect.expand(2.0)) {
+        return row;
+    }
+    let p = palette(ui);
     let painter = ui.painter();
     // Like macOS lists, the selection is blue only while the window is active.
     let active = selected && ui.ctx().input(|input| input.focused);
@@ -1637,7 +1627,7 @@ fn sidebar_item_row(
         egui::pos2(rect.left() + 8.0, rect.center().y - 14.0),
         egui::vec2(28.0, 28.0),
     );
-    paint_icon(ui, icon);
+    item.paint_icon(ui, icon);
     let text_left = icon.right() + 9.0;
     let text_width = (rect.right() - 8.0 - text_left).max(0.0);
     let (title_ink, subtitle_ink) = if active {
@@ -1645,49 +1635,34 @@ fn sidebar_item_row(
     } else {
         (p.ink, p.muted)
     };
-    let truncated = |text: &str, font: FontId, color| {
-        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    let truncated = |text: String, font: FontId, color| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
         ui.painter().layout_job(job)
     };
-    let title = truncated(name, FontId::proportional(13.0), title_ink);
-    let subtitle = truncated(subtitle, FontId::proportional(11.0), subtitle_ink);
+    let title = truncated(name.to_owned(), FontId::proportional(13.0), title_ink);
+    let subtitle = truncated(subtitle(), FontId::proportional(11.0), subtitle_ink);
     let block = title.size().y + subtitle.size().y + 1.0;
     let top = rect.center().y - block / 2.0;
-    painter.galley(
-        egui::pos2(text_left, top),
-        std::sync::Arc::clone(&title),
-        title_ink,
-    );
-    painter.galley(
-        egui::pos2(text_left, top + title.size().y + 1.0),
-        subtitle,
-        subtitle_ink,
-    );
+    let subtitle_top = top + title.size().y + 1.0;
+    painter.galley(egui::pos2(text_left, top), title, title_ink);
+    painter.galley(egui::pos2(text_left, subtitle_top), subtitle, subtitle_ink);
     focus_ring(ui, rect, row.has_focus());
-    row.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            name,
-        )
-    });
-    row.on_hover_cursor(egui::CursorIcon::PointingHand)
+    row
 }
 
 /// `0xad12…c38b10`: the prefix (with `0x` when present) plus four characters, then
 /// the last six. Used wherever an address is shown before the person asks for it.
 pub fn abbreviate_address(address: &str) -> String {
-    let chars: Vec<char> = address.chars().collect();
     let head = if address.starts_with("0x") { 6 } else { 4 };
-    let tail = 6;
-    if chars.len() <= head + tail + 1 {
-        return address.to_owned();
+    let mut middle = address.char_indices();
+    // Replace the middle only if the ellipsis shortens the displayed address.
+    match (middle.nth(head), middle.nth_back(5)) {
+        (Some((start, _)), Some((end, _))) if middle.next().is_some() => {
+            format!("{}…{}", &address[..start], &address[end..])
+        }
+        _ => address.to_owned(),
     }
-    let head: String = chars[..head].iter().collect();
-    let tail: String = chars[chars.len() - tail..].iter().collect();
-    format!("{head}…{tail}")
 }
 
 pub fn focus_ring(ui: &Ui, rect: egui::Rect, focused: bool) {
@@ -1811,15 +1786,45 @@ mod tests {
             let raw = test_ui::screen(width + 32.0, 200.0);
             test_ui::padded_panel(&ctx, raw, 16, |ui| {
                 let bounds = ui.max_rect();
-                let row = wallet_row(ui, &"long-wallet-".repeat(5), "0xf39F…2266", true);
+                let row = sidebar_row(
+                    ui,
+                    ListItem::Wallet(&"long-wallet-".repeat(5)),
+                    true,
+                    || "0xf39F…2266".into(),
+                );
                 assert!(bounds.contains_rect(row.rect));
                 assert!(row.rect.width() <= width + 1.0);
                 assert!((row.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
-                let signer = signer_row(ui, &"long-signer-".repeat(5), "Ed25519 · Random", false);
+                let signer = sidebar_row(
+                    ui,
+                    ListItem::Signer(&"long-signer-".repeat(5)),
+                    false,
+                    || "Ed25519 · Random".into(),
+                );
                 assert!(bounds.contains_rect(signer.rect));
                 assert!((signer.rect.height() - WALLET_ROW_HEIGHT).abs() < 0.5);
             });
         }
+    }
+
+    #[test]
+    fn offscreen_rows_keep_distinct_accessible_controls_without_shaping_text() {
+        let ctx = test_ui::context();
+        ctx.enable_accesskit();
+        let output = test_ui::panel(&ctx, test_ui::screen(200., 120.), |ui| {
+            ui.add_space(200.);
+            for item in [ListItem::Wallet("shared"), ListItem::Signer("shared")] {
+                sidebar_row(ui, item, false, || panic!("offscreen subtitle"));
+            }
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("shared"))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1832,7 +1837,9 @@ mod tests {
                     test_ui::press(&mut input, egui::Key::Enter);
                 }
                 test_ui::panel(&ctx, input, |ui| {
-                    let row = wallet_row(ui, "Public fixture", "Not synced", false);
+                    let row = sidebar_row(ui, ListItem::Wallet("Public fixture"), false, || {
+                        "Not synced".into()
+                    });
                     if activate {
                         assert!(row.has_focus());
                         assert!(row.clicked());
@@ -1856,6 +1863,7 @@ mod tests {
         );
         assert_eq!(abbreviate_address("0x1234567890a"), "0x1234567890a");
         assert_eq!(abbreviate_address("short"), "short");
+        assert_eq!(abbreviate_address("四个汉字12abcdef"), "四个汉字…abcdef");
     }
 
     #[test]

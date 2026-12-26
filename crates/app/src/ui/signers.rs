@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod creation_tests;
+use super::phrase::{SECRET_INPUT_LIMIT, secret_field};
 use super::setup::{NAME_INPUT_LIMIT, PATH_INPUT_LIMIT};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
@@ -76,7 +77,7 @@ impl Default for SignerView {
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
             preview: None,
-            private_key: Zeroizing::new(String::with_capacity(4096)),
+            private_key: Zeroizing::new(String::with_capacity(SECRET_INPUT_LIMIT)),
             exportable: false,
             delete_target: None,
             delete_confirmed: false,
@@ -493,8 +494,13 @@ impl WalletApp {
             theme::hint(ui, "Focus this window to enter a private key.");
             return;
         }
-        let field =
-            super::phrase::secret_field(ui, "Private Key", "signer-import", &mut *view.private_key);
+        let field = secret_field(
+            ui,
+            "Private Key",
+            "signer-import",
+            &mut *view.private_key,
+            SECRET_INPUT_LIMIT,
+        );
         if field.changed() {
             view.import_changed();
             self.message.clear();

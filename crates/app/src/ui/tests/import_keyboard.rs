@@ -2,6 +2,58 @@ use super::import_phrase::*;
 use super::*;
 
 #[test]
+fn passphrase_edits_reject_overflow_until_corrected_to_the_byte_limit() {
+    let warning = "Use at most 4096 bytes per passphrase field.";
+    let ascii = "a".repeat(4096);
+    let multibyte = format!(" {} ", "é".repeat(2047));
+    for setup in [WalletSetup::Import, WalletSetup::Create] {
+        for (prefix, suffixes, ime) in [
+            (&ascii, ['x', 'y'], false),
+            (&ascii, ['x', 'y'], true),
+            (&multibyte, ['x', 'x'], false),
+        ] {
+            let (mut app, ctx) = import_app();
+            app.setup = setup;
+            import_frame(&mut app, &ctx, screen());
+            for (id, suffix) in passphrase::PASSPHRASE_IDS.into_iter().zip(suffixes) {
+                ctx.memory_mut(|m| m.request_focus(Id::new(id)));
+                let mut input = screen();
+                let value = format!("{prefix}{suffix}");
+                if ime {
+                    use egui::ImeEvent;
+                    input.events.extend([
+                        Event::Ime(ImeEvent::Enabled),
+                        Event::Ime(ImeEvent::Preedit("a".into())),
+                        Event::Ime(ImeEvent::Commit(value)),
+                    ]);
+                } else {
+                    input.events.push(Event::Text(value));
+                }
+                import_frame(&mut app, &ctx, input);
+            }
+            assert!(
+                app.import.passphrase.validated().is_err(),
+                "{setup:?} IME={ime}"
+            );
+            test_ui::text_rect(&import_frame(&mut app, &ctx, screen()), warning);
+            for id in passphrase::PASSPHRASE_IDS {
+                ctx.memory_mut(|m| m.request_focus(Id::new(id)));
+                import_frame(
+                    &mut app,
+                    &ctx,
+                    key_input(egui::Key::Backspace, egui::Modifiers::NONE),
+                );
+            }
+            let out = import_frame(&mut app, &ctx, screen());
+            assert!(!labels(&out).any(|s| s == warning));
+            assert!(labels(&out).any(|s| s.contains("Spaces count.")));
+            let corrected = app.import.passphrase.validated();
+            assert!(corrected.is_ok_and(|value| value == prefix));
+        }
+    }
+}
+
+#[test]
 fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     let (mut app, ctx) = import_app();
     app.import.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));

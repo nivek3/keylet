@@ -104,8 +104,12 @@ fn import_failed_passwords_require_independent_correction_even_after_seed_paste(
         queue_paste(app, text);
         import_frame(app, &ctx, input)
     };
-    for id in passphrase::PASSPHRASE_IDS {
-        paste(&mut app, Id::new(id), "bad\n", select_all_input());
+    let overlong = format!("{}x", "é".repeat(2048));
+    for (id, text) in passphrase::PASSPHRASE_IDS
+        .into_iter()
+        .zip(["bad\n", &overlong])
+    {
+        paste(&mut app, Id::new(id), text, select_all_input());
     }
     let out = paste(&mut app, ImportPhrase::id(0), WORDS, screen());
     assert_eq!(

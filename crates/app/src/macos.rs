@@ -1,6 +1,7 @@
 mod signers;
 use crate::model::{
-    KeyRequest, Result, SignerSummary, StoredWallet, WalletError, WalletSeed, WalletSummary,
+    KeyRequest, MAX_SECRET_BYTES, Result, SignerSummary, StoredWallet, WalletError, WalletSeed,
+    WalletSummary,
 };
 use core_foundation::{
     array::CFArray,
@@ -945,11 +946,11 @@ impl Clipboard {
             .board
             .stringForType(&NSString::from_str("public.utf8-plain-text"))
             .ok_or(WalletError::Input)?;
-        if value.length() > 4096 {
+        if value.length() > MAX_SECRET_BYTES {
             return Err(WalletError::Input);
         }
         let value = Zeroizing::new(value.to_string());
-        if value.len() > 4096 {
+        if value.len() > MAX_SECRET_BYTES {
             return Err(WalletError::Input);
         }
         Ok(value)

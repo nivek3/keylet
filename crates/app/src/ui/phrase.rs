@@ -20,6 +20,10 @@ pub(super) const SEED_CLIPBOARD_NOTICE: &str =
 pub(super) const MIN_RECOVERY_CARD_HEIGHT: f32 = 0.0;
 /// Height the word grid's rows are sized against.
 const WORD_GRID_HEIGHT: f32 = 156.0;
+const WORD_INPUT_LIMIT: usize = 4096;
+// egui limits characters. Keep one extra so a truncated edit always
+// exceeds the byte limit, even when every character is ASCII.
+pub(super) const SECRET_INPUT_LIMIT: usize = crate::model::MAX_SECRET_BYTES + 1;
 const CELL_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 pub(super) struct BackupConfirmation {
@@ -79,6 +83,7 @@ pub(super) fn backup_fields(ui: &mut egui::Ui, confirmation: &mut BackupConfirma
                         &format!("{:02}", index + 1),
                         &format!("backup-word-{index}"),
                         &mut *confirmation.words[index],
+                        WORD_INPUT_LIMIT,
                     );
                 });
                 if position % 3 == 2 {
@@ -274,6 +279,7 @@ impl ImportPhrase {
                     &mut editor,
                     Self::id(i),
                     buffer,
+                    WORD_INPUT_LIMIT,
                     self.visible_until.is_some(),
                     margin,
                 )
@@ -540,10 +546,18 @@ pub(super) fn secret_field(
     label: &str,
     id: &str,
     value: &mut dyn TextBuffer,
+    char_limit: usize,
 ) -> egui::Response {
     let label = theme::label(ui, label);
     let field = theme::input_frame_ui(ui).show(ui, |ui| {
-        secret_edit(ui, Id::new(id), value, false, egui::Margin::ZERO)
+        secret_edit(
+            ui,
+            Id::new(id),
+            value,
+            char_limit,
+            false,
+            egui::Margin::ZERO,
+        )
     });
     theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
     field.inner.labelled_by(label.id)
@@ -553,6 +567,7 @@ fn secret_edit(
     ui: &mut egui::Ui,
     id: Id,
     value: &mut dyn TextBuffer,
+    char_limit: usize,
     reveal: bool,
     margin: egui::Margin,
 ) -> egui::Response {
@@ -562,7 +577,7 @@ fn secret_edit(
         .frame(false)
         .margin(margin)
         .desired_width(f32::INFINITY)
-        .char_limit(4096);
+        .char_limit(char_limit);
     if margin != egui::Margin::ZERO {
         editor = editor
             .min_size(ui.max_rect().size())

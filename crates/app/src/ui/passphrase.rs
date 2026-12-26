@@ -1,6 +1,6 @@
-use super::phrase::{secret_field, set_cursor, track_secret_edit};
+use super::phrase::{SECRET_INPUT_LIMIT, secret_field, set_cursor, track_secret_edit};
 use crate::{
-    model::{Result, WalletError, WalletSetup, check_passphrase},
+    model::{MAX_SECRET_BYTES, Result, WalletError, WalletSetup, check_passphrase},
     theme,
 };
 use eframe::egui::{self, Id, TextBuffer, TextEdit};
@@ -54,7 +54,15 @@ impl PassphraseDraft {
             let (_, before) = track_secret_edit(
                 &mut field.value,
                 importing && field.paste_failed,
-                |buffer| secret_field(ui, labels[index], PASSPHRASE_IDS[index], buffer),
+                |buffer| {
+                    secret_field(
+                        ui,
+                        labels[index],
+                        PASSPHRASE_IDS[index],
+                        buffer,
+                        SECRET_INPUT_LIMIT,
+                    )
+                },
             );
             if before.is_some_and(|old| old != field.value) {
                 field.paste_failed = false;
@@ -78,7 +86,17 @@ impl PassphraseDraft {
                 field.paste_failed = false;
             }
         }
-        if !self.no_passphrase && !self.fields[0].value.is_empty() {
+        if self
+            .fields
+            .iter()
+            .any(|field| field.value.len() > MAX_SECRET_BYTES)
+        {
+            theme::footnote_tinted(
+                ui,
+                &format!("Use at most {MAX_SECRET_BYTES} bytes per passphrase field."),
+                theme::palette(ui).danger_ink,
+            );
+        } else if !self.no_passphrase && !self.fields[0].value.is_empty() {
             theme::footnote_tinted(
                 ui,
                 "A BIP-39 passphrase derives a completely different wallet. Spaces count. It is not your Mac login password.",
@@ -114,7 +132,7 @@ fn paste_passphrase(
     let start = value.byte_index_from_char_index(selection.start);
     let stop = value.byte_index_from_char_index(selection.end);
     let len = value.len() - (stop - start) + text.len();
-    if len > 4096 {
+    if len > MAX_SECRET_BYTES {
         return Err(WalletError::Input);
     }
     let mut updated = Zeroizing::new(String::with_capacity(len));

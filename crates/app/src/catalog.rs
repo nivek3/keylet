@@ -223,12 +223,33 @@ impl Catalog {
         self.write(names).map(|_| ())
     }
 
-    pub fn remove(&self, name: &str) -> Result<()> {
-        validate_name(name).map_err(|_| WalletError::Catalog)?;
-        let _lock = self.store().lock()?;
-        let mut names = self.load()?;
-        names.retain(|n| n.name != name);
-        self.write(names).map(|_| ())
+    /// The cache is optional. Delete once without a lock, returning false
+    /// after success if cleanup was unsafe or failed and needs a sync.
+    pub fn remove_after(
+        catalog: Option<&Self>,
+        name: &str,
+        delete: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        validate_name(name)?;
+        let snapshot = catalog.map(|c| (c, c.store().revision(), c.load()));
+        delete(name)?;
+
+        let Some((catalog, Ok(revision), Ok(mut entries))) = snapshot else {
+            return Ok(false);
+        };
+        if !entries.iter().any(|entry| entry.name == name) {
+            return Ok(true);
+        }
+        let store = catalog.store();
+        let Ok(_lock) = store.lock() else {
+            return Ok(false);
+        };
+        // Even an identical row can be a new wallet created during the prompt.
+        if store.revision() != Ok(revision) || catalog.load().as_ref() != Ok(&entries) {
+            return Ok(false);
+        }
+        entries.retain(|entry| entry.name != name);
+        Ok(catalog.write(entries).is_ok())
     }
 
     // A failed cache write can leave additional paths in the window. Keep those
@@ -749,6 +770,133 @@ mod tests {
     }
 
     #[test]
+    fn wallet_deletion_preserves_concurrent_writes_even_an_identical_replacement() {
+        let catalog = fixture();
+        let wallet = WalletSummary::named("same".into());
+        let replacement = WalletSummary {
+            ethereum_address: Some("0x0000000000000000000000000000000000000000".into()),
+            solana_address: Some("11111111111111111111111111111111".into()),
+            ..wallet.clone()
+        };
+        let other = WalletSummary::named("other".into());
+        for (write, expected) in [
+            (wallet.clone(), vec![wallet.clone()]),
+            (replacement.clone(), vec![replacement]),
+            (other.clone(), vec![other, wallet.clone()]),
+        ] {
+            catalog.upsert(wallet.clone()).unwrap();
+            let updated = std::thread::scope(|scope| {
+                Catalog::remove_after(Some(&catalog), "same", |_| {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    let catalog = &catalog;
+                    scope.spawn(move || {
+                        let _ = send.send(catalog.upsert(write));
+                    });
+                    receive
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("authentication must not block catalog writers")
+                })
+            });
+            assert_eq!(updated, Ok(false));
+            assert_eq!(catalog.load().unwrap(), expected);
+        }
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wallet_deletion_without_a_cached_entry_never_writes_one() {
+        let catalog = fixture();
+        let mut deleted = Vec::new();
+        let mut delete = |name: &str| {
+            deleted.push(name.to_owned());
+            Ok(())
+        };
+        assert_eq!(
+            Catalog::remove_after(Some(&catalog), "a", &mut delete),
+            Ok(true)
+        );
+        assert!(!catalog.path.exists());
+        catalog.upsert(WalletSummary::named("b".into())).unwrap();
+        assert_eq!(Catalog::remove_after(Some(&catalog), "c", delete), Ok(true));
+        assert_eq!(deleted, ["a", "c"]);
+        assert_eq!(names(catalog.load().unwrap()), ["b"]);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wallet_deletion_warns_but_runs_once_even_when_the_cache_is_unavailable() {
+        let catalog = fixture();
+        let mut deleted = Vec::new();
+        let mut delete = |name: &str| {
+            deleted.push(name.to_owned());
+            Ok(())
+        };
+        let unavailable = Catalog::for_group("../bad").ok();
+        assert!(unavailable.is_none());
+        assert_eq!(
+            Catalog::remove_after(unavailable.as_ref(), "a", &mut delete),
+            Ok(false)
+        );
+
+        fs::create_dir_all(&catalog.path).unwrap();
+        assert_eq!(
+            Catalog::remove_after(Some(&catalog), "b", &mut delete),
+            Ok(false)
+        );
+        fs::remove_dir(&catalog.path).unwrap();
+
+        fs::write(&catalog.path, b"broken").unwrap();
+        assert_eq!(
+            Catalog::remove_after(Some(&catalog), "c", delete),
+            Ok(false)
+        );
+        assert_eq!(deleted, ["a", "b", "c"]);
+        assert_eq!(fs::read(&catalog.path).unwrap(), b"broken");
+        assert_eq!(
+            Catalog::remove_after(Some(&catalog), "c", |_| Err(WalletError::Authentication)),
+            Err(WalletError::Authentication)
+        );
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wallet_deletion_continues_after_cleanup_failure_and_stops_on_cancellation() {
+        let catalog = fixture();
+        for name in ["a", "b", "c"] {
+            catalog.upsert(WalletSummary::named(name.into())).unwrap();
+        }
+        let mut plan = crate::model::DeletePlan::new(names(catalog.load().unwrap())).unwrap();
+        plan.confirmed = true;
+        let mut calls = Vec::new();
+        let mut warnings = Vec::new();
+        let result = plan.execute(|name| {
+            let updated = Catalog::remove_after(Some(&catalog), name, |name| {
+                calls.push(name.to_owned());
+                if name == "b" {
+                    return Err(WalletError::Cancelled);
+                }
+                // The cache becomes unwritable during the first deletion.
+                let lock = catalog.path.with_extension("lock");
+                fs::remove_file(&lock).unwrap();
+                fs::create_dir(lock).unwrap();
+                Ok(())
+            })?;
+            if !updated {
+                warnings.push(name.to_owned());
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(WalletError::Cancelled));
+        assert_eq!(calls, ["a", "b"]);
+        assert_eq!(warnings, ["a"]);
+        assert_eq!(plan.deleted, 1);
+        assert_eq!(plan.remaining, ["b", "c"]);
+        assert!(!plan.confirmed);
+        assert_eq!(names(catalog.load().unwrap()), ["a", "b", "c"]);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn public_metadata_persistence_sync_and_failure_do_not_touch_keys() {
         let c = fixture();
         assert_eq!(c.load().unwrap(), []);
@@ -769,7 +917,15 @@ mod tests {
             Err(WalletError::Cancelled)
         );
         assert_eq!(names(c.load().unwrap()), ["first", "second"]);
-        c.remove("first").unwrap();
+        assert_eq!(
+            Catalog::remove_after(Some(&c), "first", |_| Err(WalletError::Cancelled)),
+            Err(WalletError::Cancelled)
+        );
+        assert_eq!(names(c.load().unwrap()), ["first", "second"]);
+        assert_eq!(
+            Catalog::remove_after(Some(&c), "first", |_| Ok(())),
+            Ok(true)
+        );
         assert_eq!(names(c.load().unwrap()), ["second"]);
         fs::write(&c.path, b"invalid metadata").unwrap();
         assert_eq!(c.load(), Err(WalletError::Catalog));

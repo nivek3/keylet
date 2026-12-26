@@ -75,6 +75,7 @@ impl WalletApp {
         self.prepare_authentication();
         let vault = &self.vault;
         let wallets = &mut self.wallets;
+        let catalog = Catalog::for_group(&vault.group).ok();
         let mut index_failed = false;
         let result = self
             .deletion
@@ -82,14 +83,11 @@ impl WalletApp {
             .ok_or(WalletError::Input)
             .and_then(|plan| {
                 plan.execute(|name| {
-                    vault.delete_authenticated(name)?;
+                    let updated = Catalog::remove_after(catalog.as_ref(), name, |name| {
+                        vault.delete_authenticated(name)
+                    })?;
                     wallets.retain(|entry| entry.name != name);
-                    if Catalog::for_group(&vault.group)
-                        .and_then(|c| c.remove(name))
-                        .is_err()
-                    {
-                        index_failed = true;
-                    }
+                    index_failed |= !updated;
                     Ok(())
                 })
             });

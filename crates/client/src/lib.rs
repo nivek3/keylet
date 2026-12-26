@@ -7,12 +7,12 @@ use std::{
         fd::AsRawFd,
         unix::{net::UnixStream, process::CommandExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Duration,
 };
 use wallet_crypto::error::WalletError;
-use wallet_crypto::{Curve, encode_hex, valid_wallet_name};
+use wallet_crypto::{Curve, encode_hex};
 use zeroize::Zeroizing;
 
 mod discovery;
@@ -20,21 +20,14 @@ mod error;
 mod helper;
 mod protocol;
 pub mod signer;
+mod validation;
 
-use ClientError::{InvalidHelperResponse, InvalidWalletSelection};
+use ClientError::InvalidHelperResponse;
 pub use error::ClientError;
 use helper::{HelperProcess, Reply};
+use validation::WalletSelection;
 
 type BridgeResult<T> = Result<T, ClientError>;
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct Selection {
-    helper: PathBuf,
-    name: String,
-    curve: Curve,
-    path: String,
-    authentication_ttl: u64,
-}
 
 /// A validated key pair returned by the app.
 pub struct KeyPair {
@@ -92,64 +85,16 @@ fn request(
     discover: impl FnOnce() -> BridgeResult<PathBuf>,
     cancelled: impl Fn() -> bool,
 ) -> BridgeResult<KeyPair> {
-    let (name, curve, path, authentication_ttl) = validate(input)?;
-    unlock(
-        &Selection {
-            helper: discover()?,
-            name,
-            curve,
-            path,
-            authentication_ttl,
-        },
-        cancelled,
-    )
+    let selection = validation::wallet(input)?;
+    let helper = discover()?;
+    unlock(&helper, &selection, cancelled)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WalletSelectionInput {
-    name: String,
-    #[serde(deserialize_with = "protocol::curve")]
-    curve: Curve,
-    #[serde(default, deserialize_with = "protocol::present")]
-    index: Option<f64>,
-    #[serde(default, deserialize_with = "protocol::present")]
-    path: Option<String>,
-    #[serde(default, rename = "authTTL", deserialize_with = "protocol::present")]
-    auth_ttl: Option<f64>,
-}
-
-fn validate(input: &Value) -> BridgeResult<(String, Curve, String, u64)> {
-    let WalletSelectionInput {
-        name,
-        curve,
-        index,
-        path,
-        auth_ttl,
-    } = protocol::request(input, InvalidWalletSelection)?;
-    if !valid_wallet_name(&name) || (path.is_some() && index.is_some()) {
-        return Err(InvalidWalletSelection);
-    }
-    let index = index.unwrap_or_default();
-    if !(0.0..2_147_483_648.0).contains(&index) || index.fract() != 0.0 {
-        return Err(InvalidWalletSelection);
-    }
-    let path = match path {
-        Some(path) => path,
-        None if curve == Curve::Secp256k1 => format!("m/44'/60'/0'/0/{}", index as u32),
-        None => return Err(InvalidWalletSelection),
-    };
-    if !curve.valid_wallet_path(&path) {
-        return Err(InvalidWalletSelection);
-    }
-    let ttl = match auth_ttl {
-        Some(value) => protocol::auth_seconds(value).ok_or(InvalidWalletSelection)?,
-        None => u64::MAX, // No caller cap: follow the app setting.
-    };
-    Ok((name, curve, path, ttl))
-}
-
-fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<KeyPair> {
+fn unlock(
+    helper: &Path,
+    selection: &WalletSelection,
+    cancelled: impl Fn() -> bool,
+) -> BridgeResult<KeyPair> {
     let mut session = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -158,16 +103,14 @@ fn unlock(selection: &Selection, cancelled: impl Fn() -> bool) -> BridgeResult<K
         return Err(ClientError::Wallet(WalletError::Cancelled));
     }
     let reusable = match session.as_mut() {
-        Some(helper)
-            if helper.path == selection.helper && helper.ttl == selection.authentication_ttl =>
-        {
-            helper.process.running()?
+        Some(app) if app.path == helper && app.ttl == selection.authentication_ttl => {
+            app.process.running()?
         }
         _ => false,
     };
     if !reusable {
         *session = None;
-        *session = Some(AppSession::start(selection)?);
+        *session = Some(AppSession::start(helper, selection.authentication_ttl)?);
     }
     let result = session.as_mut().ok_or(WalletError::Transport)?.read_key(
         selection,
@@ -188,16 +131,14 @@ struct AppSession {
 }
 
 impl AppSession {
-    fn start(selection: &Selection) -> BridgeResult<Self> {
+    fn start(helper: &Path, ttl: u64) -> BridgeResult<Self> {
         let (secret, child_secret) = UnixStream::pair().map_err(|_| WalletError::Transport)?;
         secret
             .set_nonblocking(true)
             .map_err(|_| WalletError::Transport)?;
         let fd = child_secret.as_raw_fd();
-        let mut command = helper::command(&selection.helper);
-        command
-            .arg("--bridge")
-            .arg(selection.authentication_ttl.to_string());
+        let mut command = helper::command(helper);
+        command.arg("--bridge").arg(ttl.to_string());
         // SAFETY: the closure runs in the forked child before exec and only calls the
         // async-signal-safe dup2 and fcntl on descriptors that exist in the child.
         unsafe {
@@ -211,8 +152,8 @@ impl AppSession {
         let process = HelperProcess::spawn(&mut command)?;
         drop(child_secret);
         Ok(Self {
-            path: selection.helper.clone(),
-            ttl: selection.authentication_ttl,
+            path: helper.to_path_buf(),
+            ttl,
             process,
             secret,
         })
@@ -220,7 +161,7 @@ impl AppSession {
 
     fn read_key(
         &mut self,
-        selection: &Selection,
+        selection: &WalletSelection,
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> BridgeResult<KeyPair> {
@@ -251,7 +192,7 @@ struct KeyPairReply {
 }
 
 fn parse_response(
-    selection: &Selection,
+    selection: &WalletSelection,
     key: &[u8],
     out: &[u8],
     err: &[u8],
@@ -286,8 +227,9 @@ fn parse_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::reported_error;
+    use crate::{ClientError::InvalidWalletSelection, error::reported_error};
     use std::{
+        cell::Cell,
         fs,
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicUsize, Ordering},
@@ -313,9 +255,23 @@ mod tests {
         (root, helper)
     }
 
-    fn ed_selection(helper: PathBuf) -> Selection {
-        Selection {
-            helper,
+    // Stop at discovery so even valid requests never start a helper.
+    #[track_caller]
+    pub(super) fn assert_discovery<T>(
+        expected: ClientError,
+        run: impl FnOnce(&dyn Fn() -> BridgeResult<PathBuf>) -> BridgeResult<T>,
+    ) {
+        let called = Cell::new(false);
+        let result = run(&|| {
+            called.set(true);
+            Err(ClientError::AppNotFound)
+        });
+        assert_eq!(called.get(), expected == ClientError::AppNotFound);
+        assert_eq!(result.err(), Some(expected));
+    }
+
+    fn ed_selection() -> WalletSelection {
+        WalletSelection {
             name: "test".into(),
             curve: Curve::Ed25519,
             path: "m/0'".into(),
@@ -326,28 +282,39 @@ mod tests {
     #[test]
     fn curves_defaults_and_index_boundaries() {
         for index in [0, 1, 2, 2_147_483_647] {
-            let (_, curve, path, _) =
-                validate(&json!({"name":"test", "curve":"secp256k1", "index": index})).unwrap();
-            assert_eq!(curve, Curve::Secp256k1);
-            assert_eq!(path, format!("m/44'/60'/0'/0/{index}"));
+            let selection =
+                validation::wallet(&json!({"name":"test", "curve":"secp256k1", "index": index}))
+                    .unwrap();
+            assert_eq!(selection.curve, Curve::Secp256k1);
+            assert_eq!(selection.path, format!("m/44'/60'/0'/0/{index}"));
         }
         assert_eq!(
-            validate(&json!({"name":"test", "curve":"secp256k1"}))
+            validation::wallet(&json!({"name":"test", "curve":"secp256k1"}))
                 .unwrap()
-                .2,
+                .path,
             "m/44'/60'/0'/0/0"
         );
         assert!(
-            validate(&json!({"name":"test", "curve":"ed25519", "path":"m/2147483647'"})).is_ok()
+            validation::wallet(&json!({"name":"test", "curve":"ed25519", "path":"m/2147483647'"}))
+                .is_ok()
         );
         assert!(
-            validate(&json!({"name":"test", "curve":"secp256k1", "path":"m/44'/60'/1'/1/5"}))
-                .is_ok()
+            validation::wallet(
+                &json!({"name":"test", "curve":"secp256k1", "path":"m/44'/60'/1'/1/5"})
+            )
+            .is_ok()
         );
     }
 
     #[test]
-    fn invalid_selection_never_discovers_or_launches_a_helper() {
+    fn wallet_selection_is_validated_before_discovery() {
+        let check = |input: &Value, expected| {
+            assert_discovery(expected, |discover| request(input, discover, || false));
+        };
+        check(
+            &json!({"name":"test", "curve":"secp256k1"}),
+            ClientError::AppNotFound,
+        );
         for input in [
             json!({"name":"test"}),
             json!({"name":"test", "curve":"p256"}),
@@ -362,9 +329,10 @@ mod tests {
             json!({"name":"test", "curve":"secp256k1", "helperPath":"/tmp/helper"}),
             json!({"name":"test", "curve":"secp256k1", "unknown":true}),
             json!({"name":"test", "curve":"secp256k1", "path":null}),
+            json!({"name":"test", "curve":"secp256k1", "path":"m/44'/60'/0'/0/1", "index":0}),
             json!(["test", "secp256k1"]),
         ] {
-            assert!(matches!(validate(&input), Err(InvalidWalletSelection)));
+            check(&input, InvalidWalletSelection);
         }
         for index in [
             json!(-1),
@@ -373,24 +341,38 @@ mod tests {
             json!("1"),
             Value::Null,
         ] {
-            assert!(matches!(
-                validate(&json!({"name":"test", "curve":"secp256k1", "index":index})),
-                Err(InvalidWalletSelection)
-            ));
+            check(
+                &json!({"name":"test", "curve":"secp256k1", "index":index}),
+                InvalidWalletSelection,
+            );
         }
     }
 
     #[test]
     fn authentication_duration_follows_app_unless_caller_supplies_a_safe_integer() {
         let mut input = json!({"name":"test", "curve":"secp256k1"});
-        assert_eq!(validate(&input).unwrap().3, u64::MAX);
+        assert_eq!(
+            validation::wallet(&input).unwrap().authentication_ttl,
+            u64::MAX
+        );
         for seconds in [0, 300, 5400, 86400, 9_007_199_254_740_991u64] {
             input["authTTL"] = json!(seconds);
-            assert_eq!(validate(&input).unwrap().3, seconds);
+            assert_eq!(
+                validation::wallet(&input).unwrap().authentication_ttl,
+                seconds
+            );
         }
-        for invalid in [json!(-1), json!(0.5), json!(9_007_199_254_740_992u64)] {
+        for invalid in [
+            json!(-1),
+            json!(0.5),
+            json!(9_007_199_254_740_992u64),
+            json!("1"),
+            Value::Null,
+        ] {
             input["authTTL"] = invalid;
-            assert!(validate(&input).is_err());
+            assert_discovery(InvalidWalletSelection, |discover| {
+                request(&input, discover, || false)
+            });
         }
     }
 
@@ -413,7 +395,7 @@ mod tests {
             "0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
         )
         .unwrap();
-        let selection = ed_selection(PathBuf::new());
+        let selection = ed_selection();
         let mut response = json!({"name":"test", "curve":"ed25519", "path":"m/0'", "publicKey":"0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"});
         let pair = parse_response(&selection, &key, response.to_string().as_bytes(), b"").unwrap();
         assert_eq!(pair.private.as_slice(), key);
@@ -461,12 +443,10 @@ mod tests {
                 "read request\nprintf '%016d' 0 >&3\nprintf '%{width}s\\n' \"{}\"\n/bin/sleep 0.03\nprintf '%0{extra}d' 0 >&3\n",
                 reply.to_string().replace('"', "\\\"")
             ));
-            let selection = ed_selection(helper);
-            let result = AppSession::start(&selection).unwrap().read_key(
-                &selection,
-                Duration::from_secs(2),
-                || false,
-            );
+            let selection = ed_selection();
+            let result = AppSession::start(&helper, selection.authentication_ttl)
+                .unwrap()
+                .read_key(&selection, Duration::from_secs(2), || false);
             assert_eq!(
                 result.err(),
                 (!valid).then_some(InvalidHelperResponse),
@@ -479,13 +459,11 @@ mod tests {
     #[test]
     fn stalled_helper_and_inherited_pipes_do_not_outlive_timeout() {
         let (root, helper) = fixture("/bin/sleep 2\n");
-        let selection = ed_selection(helper);
+        let selection = ed_selection();
         let start = Instant::now();
-        let result = AppSession::start(&selection).unwrap().read_key(
-            &selection,
-            Duration::from_millis(40),
-            || false,
-        );
+        let result = AppSession::start(&helper, selection.authentication_ttl)
+            .unwrap()
+            .read_key(&selection, Duration::from_millis(40), || false);
         // Report the actual code if this ever fails (seen once on CI).
         assert_eq!(result.err(), Some(ClientError::AuthenticationTimeout));
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -495,18 +473,18 @@ mod tests {
     #[test]
     fn failed_unlock_can_be_retried_explicitly() {
         let (root, helper) = fixture("read request\nprintf 'CANCELLED\\n' >&2\nexit 1\n");
-        let selection = ed_selection(helper);
+        let selection = ed_selection();
         assert_eq!(
-            unlock(&selection, || false).err(),
+            unlock(&helper, &selection, || false).err(),
             Some(WalletError::Cancelled.into())
         );
         fs::write(
-            &selection.helper,
+            &helper,
             "#!/bin/sh\nread request\nprintf 'NOT_FOUND\\n' >&2\nexit 1\n",
         )
         .unwrap();
         assert_eq!(
-            unlock(&selection, || false).err(),
+            unlock(&helper, &selection, || false).err(),
             Some(WalletError::Missing.into())
         );
         fs::remove_dir_all(root).unwrap();

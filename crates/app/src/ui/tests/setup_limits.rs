@@ -1,4 +1,4 @@
-use super::import_phrase::{screen, select_all_input};
+use super::import_phrase::{import_details, key_input, screen, select_all_input};
 use super::*;
 
 fn draw(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
@@ -21,6 +21,31 @@ fn paste(app: &mut WalletApp, ctx: &egui::Context, label: &str, value: &str) {
     draw(app, ctx, input);
 }
 
+fn backspace(app: &mut WalletApp, ctx: &egui::Context) {
+    draw(
+        app,
+        ctx,
+        key_input(egui::Key::Backspace, egui::Modifiers::NONE),
+    );
+}
+
+fn check_details(app: &mut WalletApp, ctx: &egui::Context, label: &str, valid: &str) {
+    for (suffix, stage) in [
+        ("xy", Stage::Details),
+        (" x", Stage::Details),
+        ("x", Stage::Secrets),
+    ] {
+        paste(app, ctx, label, &format!("{valid}{suffix}"));
+        backspace(app, ctx);
+        let out = draw(app, ctx, screen());
+        let mut click = screen();
+        test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
+        draw(app, ctx, click);
+        assert_eq!(app.stage, stage, "{:?} {label}", app.setup);
+        assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
+    }
+}
+
 #[test]
 fn wallet_details_reject_overflow_until_the_pasted_value_is_corrected() {
     let name = "a".repeat(64);
@@ -36,18 +61,7 @@ fn wallet_details_reject_overflow_until_the_pasted_value_is_corrected() {
             if label == "Hardened path" {
                 app.name = "demo".into();
             }
-            for (value, stage) in [
-                (format!("{valid}x"), Stage::Details),
-                (valid.clone(), Stage::Secrets),
-            ] {
-                paste(&mut app, &ctx, label, &value);
-                let out = draw(&mut app, &ctx, screen());
-                let mut click = screen();
-                test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
-                draw(&mut app, &ctx, click);
-                assert_eq!(app.stage, stage, "{setup:?} {label}");
-                assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
-            }
+            check_details(&mut app, &ctx, label, valid);
         }
     }
 }
@@ -63,15 +77,21 @@ fn signer_rejects_pasted_suffixes_even_after_padding() {
         ("Signer Name", "a".repeat(64)),
         ("Derivation Path", format!("{:>128}", "m/0'")),
     ] {
-        for suffix in ["x", " x"] {
+        for suffix in ["xy", " x", " xy"] {
             paste(&mut app, &ctx, label, &format!("{valid}{suffix}"));
+            backspace(&mut app, &ctx);
             assert_eq!(
-                app.signer_view.request().validate(),
+                app.signer_view
+                    .request()
+                    .and_then(|request| request.validate()),
                 Err(WalletError::Input)
             );
         }
         paste(&mut app, &ctx, label, &valid);
-        app.signer_view.request().validate().unwrap();
+        app.signer_view
+            .request()
+            .and_then(|request| request.validate())
+            .unwrap();
     }
     let name = "a".repeat(62);
     paste(
@@ -80,5 +100,89 @@ fn signer_rejects_pasted_suffixes_even_after_padding() {
         "Signer Name",
         &format!("\u{3000}{name}\u{3000}"),
     );
-    assert_eq!(app.signer_view.request().name, name);
+    assert_eq!(app.signer_view.request().unwrap().name, name);
+}
+
+#[test]
+fn expected_identifier_cannot_drop_a_suffix_after_padding() {
+    for (curve, label, bytes) in [
+        (Curve::Secp256k1, "Ethereum address (optional)", 20),
+        (Curve::Ed25519, "Ed25519 public key (hex, optional)", 32),
+    ] {
+        let mut app = import_details(curve);
+        let ctx = test_ui::context();
+        let identifier = format!("0x{}", "11".repeat(bytes));
+        let valid = format!("{identifier:<127}");
+        check_details(&mut app, &ctx, label, &valid);
+    }
+}
+
+#[test]
+fn expected_identifier_checks_the_commit_instead_of_the_ime_candidate() {
+    use egui::{ImeEvent, Key, Modifiers};
+    let mut app = import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let identifier = format!("0x{}", "1".repeat(40));
+    paste(&mut app, &ctx, "Ethereum address (optional)", &identifier);
+    let mut composing = key_input(Key::ArrowLeft, Modifiers::SHIFT);
+    composing.events.extend([
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit("1".into())),
+    ]);
+    draw(&mut app, &ctx, composing);
+    let mut commit = screen();
+    commit.events.extend([
+        Event::Ime(ImeEvent::Commit("12".into())),
+        Event::Ime(ImeEvent::Disabled),
+    ]);
+    let out = draw(&mut app, &ctx, commit);
+    let mut click = screen();
+    test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
+    draw(&mut app, &ctx, click);
+    assert_eq!(app.stage, Stage::Details);
+    assert_eq!(app.expected.complete().unwrap(), format!("{identifier}2"));
+}
+
+#[test]
+fn tab_still_changes_fields_after_an_arrow_selection() {
+    use egui::{Key, Modifiers};
+    let mut app = import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    paste(&mut app, &ctx, "Wallet name", "demo");
+    let mut next = key_input(Key::ArrowLeft, Modifiers::SHIFT);
+    test_ui::press(&mut next, Key::Tab);
+    draw(&mut app, &ctx, next);
+    let mut replace = select_all_input();
+    replace.events.push(Event::Text("m/44'/60'/0'/0/5".into()));
+    draw(&mut app, &ctx, replace);
+    draw(&mut app, &ctx, key_input(Key::Tab, Modifiers::SHIFT));
+    let mut replace = select_all_input();
+    replace.events.push(Event::Text("new".into()));
+    draw(&mut app, &ctx, replace);
+    assert_eq!(app.path.complete(), Ok("m/44'/60'/0'/0/5"));
+    assert_eq!(app.name.complete(), Ok("new"));
+}
+
+#[test]
+fn continue_validates_the_field_edited_after_tab_in_the_same_pass() {
+    for name in ["demo", "renamed"] {
+        let mut app = import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        paste(&mut app, &ctx, "Wallet name", "demo");
+        let out = draw(&mut app, &ctx, screen());
+        let mut input = screen();
+        if name != "demo" {
+            input.events.extend(select_all_input().events);
+            input.events.push(Event::Text(name.into()));
+        }
+        test_ui::press(&mut input, egui::Key::Tab);
+        input.events.extend(select_all_input().events);
+        input.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::press(&mut input, egui::Key::Backspace);
+        test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, input);
+        assert_eq!(app.name.complete(), Ok(name));
+        assert_eq!(app.stage, Stage::Details);
+        assert!(app.path.complete().is_err());
+    }
 }

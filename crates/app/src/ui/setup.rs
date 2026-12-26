@@ -7,20 +7,16 @@ use crate::{
     catalog::Catalog,
     macos,
     model::{
-        Curve, ETH_DERIVATION_PATH, PendingWallet, Result, StoredWallet, WalletError, WalletSetup,
-        WalletSummary, account_path, derive,
+        Curve, ETH_DERIVATION_PATH, KeyRequest, PendingWallet, Result, StoredWallet, WalletError,
+        WalletSetup, WalletSummary, account_path, derive,
     },
-    theme::{self, Action},
+    theme::{self, Action, PublicInput},
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use std::time::Instant;
 
-const IDENTIFIER_INPUT_LIMIT: usize = 128;
+const MAX_IDENTIFIER_BYTES: usize = 127;
 const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
-
-// Keep one overflow character so validation can reject a truncated prefix.
-pub(super) const NAME_INPUT_LIMIT: usize = wallet_crypto::MAX_WALLET_NAME_LENGTH + 1;
-pub(super) const PATH_INPUT_LIMIT: usize = wallet_crypto::MAX_DERIVATION_PATH_LENGTH + 1;
 
 pub(super) fn path_label(curve: Curve) -> &'static str {
     match curve {
@@ -32,7 +28,7 @@ pub(super) fn path_label(curve: Curve) -> &'static str {
 pub(super) fn curve_selector(
     ui: &mut egui::Ui,
     curve: &mut Curve,
-    path: &mut String,
+    path: &mut PublicInput,
 ) -> egui::Response {
     let response = theme::segmented(
         ui,
@@ -41,7 +37,7 @@ pub(super) fn curve_selector(
         110.0,
     );
     if response.changed() {
-        *path = account_path(*curve, 0);
+        *path = account_path(*curve, 0).into();
     }
     response
 }
@@ -120,20 +116,25 @@ impl WalletApp {
         self.setup == WalletSetup::Import && self.import.ready().is_err()
     }
 
-    fn expected_identifier(&self) -> Option<&str> {
-        // At the field limit a suffix may have been truncated. Never trim
-        // such a value into a valid address or an empty optional field.
-        let expected = if self.expected.len() >= IDENTIFIER_INPUT_LIMIT {
-            self.expected.as_str()
-        } else {
-            self.expected.trim()
-        };
-        (self.setup == WalletSetup::Import && !expected.is_empty()).then_some(expected)
+    fn expected_identifier(&self, request: &KeyRequest) -> Result<Option<&str>> {
+        if self.setup != WalletSetup::Import {
+            return Ok(None);
+        }
+        let expected = self.expected.complete()?;
+        if expected.len() > MAX_IDENTIFIER_BYTES {
+            return Err(WalletError::Input);
+        }
+        let expected = expected.trim();
+        if expected.is_empty() {
+            return Ok(None);
+        }
+        request.validate_identifier(expected)?;
+        Ok(Some(expected))
     }
 
     pub(super) fn prepare_wallet(&mut self) -> Result<StoredWallet> {
-        let request = self.request();
-        request.validate()?;
+        let request = self.request()?;
+        let expected = self.expected_identifier(&request)?;
         // Preserve passphrase error priority over mnemonic errors.
         let passphrase = self.import.passphrase.validated()?;
         let mut words = if self.setup == WalletSetup::Create {
@@ -147,7 +148,7 @@ impl WalletApp {
             // Keep the form value available for retry after derivation or save errors.
             passphrase: passphrase.to_owned(),
         };
-        let pair = derive(&wallet, &request, self.expected_identifier())?;
+        let pair = derive(&wallet, &request, expected)?;
         self.public_key = pair.public_key;
         self.identifier = pair.identifier;
         Ok(wallet)
@@ -176,7 +177,8 @@ impl WalletApp {
             .as_ref()
             .ok_or(WalletError::Input)?
             .for_save()?;
-        let summary = WalletSummary::from_wallet(&self.name, wallet, &[])?;
+        let request = self.request()?;
+        let summary = WalletSummary::from_wallet(&request.name, wallet, &[])?;
         self.vault.insert(&summary, wallet)?;
         let indexed = Catalog::for_group(&self.vault.group)
             .and_then(|c| c.upsert(summary.clone()))
@@ -186,9 +188,9 @@ impl WalletApp {
         self.wallets.sort_by(|a, b| a.name.cmp(&b.name));
         self.wipe_draft();
         let metadata = if self.curve == Curve::Secp256k1 {
-            serde_json::json!({"name":self.name,"curve":self.curve,"path":self.path,"publicKey":self.public_key,"address":self.identifier})
+            serde_json::json!({"name":request.name,"curve":request.curve,"path":request.path,"publicKey":self.public_key,"address":self.identifier})
         } else {
-            serde_json::json!({"name":self.name,"curve":self.curve,"path":self.path,"publicKey":self.public_key})
+            serde_json::json!({"name":request.name,"curve":request.curve,"path":request.path,"publicKey":self.public_key})
         };
         let output = if self.session == Session::Import {
             crate::emit(&metadata)
@@ -198,7 +200,7 @@ impl WalletApp {
         self.message = saved_message(indexed, output);
         self.stage = Stage::Success(outcome);
         self.clear_search();
-        self.selected_wallet = Some(self.name.clone());
+        self.selected_wallet = Some(request.name);
         self.cli_result.set(Some(output));
         Ok(())
     }
@@ -228,8 +230,8 @@ impl WalletApp {
         self.wipe_draft();
         self.setup = setup;
         self.advanced_details = false;
-        self.name.clear();
-        self.expected.clear();
+        self.name = PublicInput::default();
+        self.expected = PublicInput::default();
         self.curve = Curve::Secp256k1;
         self.path = ETH_DERIVATION_PATH.into();
         self.message.clear();
@@ -246,7 +248,7 @@ impl WalletApp {
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
         theme::stepper(ui, self.setup_steps(), 0);
         if self.setup == WalletSetup::Create {
-            theme::public_field(ui, "Wallet name", &mut self.name, NAME_INPUT_LIMIT);
+            theme::public_field(ui, "Wallet name", &mut self.name);
             theme::hint(
                 ui,
                 "Ethereum and Solana indices 0–9 are cached automatically on creation.",
@@ -272,15 +274,15 @@ impl WalletApp {
                 ui.add_space(6.0);
                 curve_selector(ui, &mut self.curve, &mut self.path);
                 ui.add_space(6.0);
-                theme::public_field(ui, path_label(self.curve), &mut self.path, PATH_INPUT_LIMIT);
+                theme::public_field(ui, path_label(self.curve), &mut self.path);
             }
         } else {
             if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
-                self.expected.clear();
+                self.expected = PublicInput::default();
             }
             ui.add_space(8.0);
-            theme::public_field(ui, "Wallet name", &mut self.name, NAME_INPUT_LIMIT);
-            theme::public_field(ui, path_label(self.curve), &mut self.path, PATH_INPUT_LIMIT);
+            theme::public_field(ui, "Wallet name", &mut self.name);
+            theme::public_field(ui, path_label(self.curve), &mut self.path);
             theme::public_field(
                 ui,
                 if self.curve == Curve::Secp256k1 {
@@ -289,17 +291,18 @@ impl WalletApp {
                     "Ed25519 public key (hex, optional)"
                 },
                 &mut self.expected,
-                IDENTIFIER_INPUT_LIMIT,
             );
         }
         ui.add_space(12.0);
         if theme::button_bar(ui, None, None, Action::primary("Continue")).default {
-            let request = self.request();
-            if let Err(error) = request.validate() {
-                self.message = error.user_message().into();
-            } else if let Some(expected) = self.expected_identifier()
-                && request.validate_identifier(expected).is_err()
-            {
+            let request = match self.request() {
+                Ok(request) => request,
+                Err(error) => {
+                    self.message = error.user_message().into();
+                    return;
+                }
+            };
+            if self.expected_identifier(&request).is_err() {
                 self.message = match self.curve {
                     Curve::Secp256k1 => "Enter a 0x-prefixed Ethereum address or leave it blank.",
                     Curve::Ed25519 => "Enter a 0x-prefixed Ed25519 public key or leave it blank.",
@@ -312,9 +315,15 @@ impl WalletApp {
         }
     }
 
+    fn path_hint(&self, ui: &mut egui::Ui) {
+        if let Ok(path) = self.path.complete() {
+            theme::hint(ui, &format!("{} · {path}", self.curve));
+        }
+    }
+
     pub(super) fn show_secrets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         if self.session == Session::Import {
-            theme::hint(ui, &format!("{} · {}", self.curve, self.path));
+            self.path_hint(ui);
         } else {
             theme::stepper(ui, self.setup_steps(), 1);
         }
@@ -518,7 +527,7 @@ impl WalletApp {
             }
             WalletOutcome::Imported => {}
         }
-        theme::hint(ui, &format!("{} · {}", self.curve, self.path));
+        self.path_hint(ui);
         theme::label(ui, "Public key");
         ui.label(egui::RichText::new(&self.public_key).monospace());
         if self.curve == Curve::Secp256k1 {

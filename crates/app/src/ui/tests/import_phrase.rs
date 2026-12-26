@@ -7,7 +7,7 @@ pub(super) fn import_details(curve: Curve) -> WalletApp {
     app.start_wallet_setup(WalletSetup::Import);
     app.name = "demo".into();
     app.curve = curve;
-    app.path = crate::model::account_path(curve, 0);
+    app.path = crate::model::account_path(curve, 0).into();
     app
 }
 
@@ -69,13 +69,7 @@ pub(super) fn select_all_input() -> egui::RawInput {
 
 pub(super) fn key_input(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
     let mut input = screen();
-    input.events.push(Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
-    });
+    input.events.push(test_ui::key_event(key, modifiers));
     input
 }
 

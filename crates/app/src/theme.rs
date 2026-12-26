@@ -1,8 +1,10 @@
+mod public_input;
 use crate::model::WalletSetup;
 use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     TextStyle, Ui,
 };
+pub(crate) use public_input::{PublicInput, ordered_editor};
 
 /// Visual theme mode for the Keylet window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1012,21 +1014,50 @@ fn input_frame_for(dark: bool) -> Frame {
         .inner_margin(Margin::symmetric(9, 6))
 }
 
-pub fn public_field(ui: &mut Ui, title: &str, text: &mut String, limit: usize) -> egui::Id {
-    let label = label(ui, title);
-    let field = input_frame_ui(ui).show(ui, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .char_limit(limit)
-                .frame(false)
-                .margin(Margin::ZERO)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(label.id)
+pub(crate) const INCOMPLETE_INPUT: &str = "Input too long. Clear or replace this entire field.";
+
+pub(crate) fn with_ime_commits(
+    ui: &mut Ui,
+    edit: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
+    use egui::{Event, ImeEvent};
+
+    // egui can collapse a composition selection on focus changes and discard
+    // the commit. Feed only committed text through the normal editing path,
+    // moving strings back afterwards so other widgets see the original events.
+    let mut ime = Vec::new();
+    ui.input_mut(|input| {
+        for (index, event) in input.events.iter_mut().enumerate() {
+            let text = match event {
+                Event::Ime(ImeEvent::Commit(text)) => std::mem::take(text),
+                Event::Ime(_) => String::new(),
+                _ => continue,
+            };
+            ime.push((index, std::mem::replace(event, Event::Text(text))));
+        }
     });
-    focus_ring(ui, field.response.rect, field.inner.has_focus());
+    let response = edit(ui);
+    if !ime.is_empty() {
+        ui.input_mut(|input| {
+            for (index, mut original) in ime {
+                let slot = &mut input.events[index];
+                if let (Event::Ime(ImeEvent::Commit(commit)), Event::Text(text)) =
+                    (&mut original, &mut *slot)
+                {
+                    *commit = std::mem::take(text);
+                }
+                *slot = original;
+            }
+        });
+    }
+    response
+}
+
+pub fn public_field(ui: &mut Ui, title: &str, text: &mut PublicInput) -> egui::Id {
+    let label = label(ui, title);
+    let field = text_field(ui, text, f32::INFINITY).labelled_by(label.id);
     ui.add_space(4.0);
-    field.inner.id
+    field.id
 }
 
 /// A 64pt rounded tile with a glyph and an optional corner badge, like the app icon
@@ -1122,21 +1153,42 @@ pub fn destructive_buttons(
 }
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
-pub fn text_field(ui: &mut Ui, value: &mut String, limit: usize, width: f32) -> egui::Response {
+pub fn text_field(ui: &mut Ui, value: &mut PublicInput, width: f32) -> egui::Response {
     let frame = input_frame_ui(ui);
     let chrome = frame.total_margin().sum().x;
     let width = width.min(ui.available_width() - chrome).max(40.0);
     let field = frame.show(ui, |ui| {
         ui.set_width(width);
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .char_limit(limit)
-                .frame(false)
-                .margin(Margin::ZERO)
-                .desired_width(f32::INFINITY),
-        )
+        value.show(ui)
     });
-    focus_ring(ui, field.response.rect, field.inner.has_focus());
+    if value.complete().is_err() {
+        let p = palette(ui);
+        let rect = field.response.rect;
+        let painter = ui.painter();
+        painter.rect_stroke(
+            rect,
+            6,
+            Stroke::new(2.0_f32, p.danger_ink),
+            egui::StrokeKind::Outside,
+        );
+        let center = rect.right_top() + egui::vec2(-2.0, 3.0);
+        painter.circle_filled(center, 6.5, p.danger_ink);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            "!",
+            medium_font(11.0),
+            p.surface,
+        );
+        ui.interact(
+            egui::Rect::from_center_size(center, egui::Vec2::splat(14.0)),
+            field.inner.id.with("overflow"),
+            Sense::hover(),
+        )
+        .on_hover_text(INCOMPLETE_INPUT);
+    } else {
+        focus_ring(ui, field.response.rect, field.inner.has_focus());
+    }
     field.inner
 }
 
@@ -1916,12 +1968,12 @@ mod tests {
     fn system_font_and_form_render_without_overflow() {
         let ctx = test_ui::context();
         let raw = test_ui::screen(440.0, 560.0);
-        let mut text = "public form fixture".to_owned();
+        let mut text = "public form fixture".into();
         test_ui::panel(&ctx, raw, |ui| {
             let bounds = ui.max_rect();
             ui.set_max_width(380.0);
             ui.heading("Name your new wallet");
-            public_field(ui, "Wallet name", &mut text, 64);
+            public_field(ui, "Wallet name", &mut text);
             let button = primary(ui, "Continue");
             assert!(bounds.contains_rect(button.rect));
             assert!(button.rect.width() <= 200.0);

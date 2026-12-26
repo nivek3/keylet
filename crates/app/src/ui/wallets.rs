@@ -255,7 +255,7 @@ impl WalletApp {
             return;
         }
         let entry = &self.account_view.cached;
-        if self.name != entry.name {
+        if self.name.complete() != Ok(entry.name.as_str()) {
             self.revealed.clear();
         }
         theme::detail_header(ui, ListItem::Wallet(&entry.name), "Ethereum and Solana");
@@ -317,8 +317,9 @@ impl WalletApp {
             self.message = self.copy_wallet_address(&request, label);
         }
         if show_phrase {
-            self.name.clone_from(&self.account_view.cached.name);
-            self.selected_wallet = Some(self.name.clone());
+            let entry = &self.account_view.cached;
+            self.name = entry.name.as_str().into();
+            self.selected_wallet = Some(entry.name.clone());
             self.wipe_draft();
             self.message.clear();
             self.stage = Stage::ViewPhrase;
@@ -526,7 +527,12 @@ impl WalletApp {
             reset_search_editor(ui.ctx());
         }
         let search = self.signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
-            wallet_search(ui, &mut app.search)
+            if app.blocks_clipboard() {
+                return wallet_search(ui, &mut app.search);
+            }
+            theme::ordered_editor(ui, Id::new(SEARCH_ID), |ui, _| {
+                wallet_search(ui, &mut app.search)
+            })
         });
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().

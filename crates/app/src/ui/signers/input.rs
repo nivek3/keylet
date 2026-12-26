@@ -212,7 +212,7 @@ impl WalletApp {
     // egui's pointer snapshot only describes the last click. For a field
     // entered and left in this pass, use TextEdit's single-line layout to
     // recover the earlier cursor. Only masked glyphs go into the font cache.
-    fn position_intermediate_click(&self, ui: &Ui, id: Id, offset: egui::Vec2) {
+    fn position_intermediate_click(&mut self, ui: &Ui, id: Id, offset: egui::Vec2) {
         let text = if id == Id::new(IMPORT_ID) {
             std::iter::repeat_n(
                 egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
@@ -232,7 +232,11 @@ impl WalletApp {
         );
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         let cursor = galley.cursor_from_pos(offset);
-        crate::ui::phrase::set_cursor(ui.ctx(), id, cursor.index);
+        if self.signer_view.edits.name == Some(id) {
+            self.signer_view.name.set_cursor(cursor);
+        } else {
+            crate::ui::phrase::set_cursor(ui.ctx(), id, cursor.index);
+        }
     }
 
     pub(in crate::ui) fn signer_editor<T>(

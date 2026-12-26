@@ -10,7 +10,7 @@ mod signers;
 mod wallets;
 
 use crate::catalog::{Catalog, PreferencesStore, SignerCatalog};
-use crate::theme::{self, Appearance};
+use crate::theme::{self, Appearance, PublicInput};
 use crate::{
     macos::{self, Clipboard, ClipboardGate, SecureInput, Vault},
     model::{
@@ -137,10 +137,10 @@ struct WalletApp {
     applied_dark: Option<bool>,
     setup: WalletSetup,
     advanced_details: bool,
-    name: String,
-    path: String,
+    name: PublicInput,
+    path: PublicInput,
     curve: Curve,
-    expected: String,
+    expected: PublicInput,
     import: ImportDraft,
     backup_confirmation: BackupConfirmation,
     backup_visible_until: Option<Instant>,
@@ -202,10 +202,10 @@ impl WalletApp {
             applied_dark: None,
             setup: WalletSetup::Import,
             advanced_details: false,
-            name: String::new(),
+            name: PublicInput::default(),
             path: ETH_DERIVATION_PATH.into(),
             curve: Curve::Secp256k1,
-            expected: String::new(),
+            expected: PublicInput::default(),
             import: ImportDraft::default(),
             backup_confirmation: BackupConfirmation::default(),
             backup_visible_until: None,
@@ -278,12 +278,14 @@ impl WalletApp {
         }
     }
 
-    fn request(&self) -> KeyRequest {
-        KeyRequest {
-            name: self.name.clone(),
-            path: self.path.clone(),
+    fn request(&self) -> Result<KeyRequest> {
+        let request = KeyRequest {
+            name: self.name.complete()?.into(),
+            path: self.path.complete()?.into(),
             curve: self.curve,
-        }
+        };
+        request.validate()?;
+        Ok(request)
     }
 
     fn importing_signer(&self) -> bool {
@@ -308,7 +310,7 @@ impl WalletApp {
 
     fn reveal_wallet(&mut self) -> Result<()> {
         self.wipe_draft();
-        let name = &self.name;
+        let name = self.name.complete()?;
         self.secure_input.set(true)?;
         let context = macos::AuthContext::new(
             &format!("show the seed phrase for wallet \"{name}\""),
@@ -606,8 +608,8 @@ impl WalletApp {
             ) && (self.stage != Stage::Settings || self.message.is_empty())
             {
                 let wallet = match self.stage {
-                    Stage::Success(_) => Some(self.name.as_str()),
-                    Stage::Secrets if self.session == Session::Import => Some(self.name.as_str()),
+                    Stage::Success(_) => self.name.complete().ok(),
+                    Stage::Secrets if self.session == Session::Import => self.name.complete().ok(),
                     _ => None,
                 };
                 theme::page_header(ui, self.title(), wallet);
@@ -756,14 +758,14 @@ pub fn run(
     let mut app = WalletApp::new(vault, session, saved_appearance, Clipboard::new(), gate);
     let outcome = Rc::clone(&app.cli_result);
     if let Some((request, expected)) = import {
-        app.name = request.name;
-        app.path = request.path;
+        app.name = request.name.into();
+        app.path = request.path.into();
         app.curve = request.curve;
-        app.expected = expected;
+        app.expected = expected.into();
         app.stage = Stage::Secrets;
     }
     if let Some(name) = delete {
-        app.name.clone_from(&name);
+        app.name = name.as_str().into();
         app.confirm_delete(vec![name]);
     }
     if !cli_mode {
@@ -883,7 +885,7 @@ mod tests {
         for width in [280.0, 420.0] {
             let ctx = test_ui::context();
             let mut curve = Curve::Secp256k1;
-            let mut path = String::from("custom");
+            let mut path = "custom".into();
             let mut bounds = egui::Rect::NOTHING;
             for target in [None, Some(Curve::Ed25519), Some(Curve::Secp256k1)] {
                 let mut input = test_ui::screen(width + 32.0, 100.0);
@@ -901,9 +903,12 @@ mod tests {
                 });
                 if let Some(target) = target {
                     assert_eq!(curve, target);
-                    assert_eq!(path, crate::model::account_path(target, 0));
+                    assert_eq!(
+                        path.complete().unwrap(),
+                        crate::model::account_path(target, 0)
+                    );
                 } else {
-                    assert_eq!(path, "custom");
+                    assert_eq!(path.complete().unwrap(), "custom");
                 }
             }
         }
@@ -1003,11 +1008,11 @@ mod tests {
     #[test]
     fn custom_authentication_minutes_accept_long_windows_and_reject_overflow() {
         for (input, seconds) in [("0", 0), ("5", 300), ("90", 5400), ("1440", 86400)] {
-            assert_eq!(authentication_seconds(input).unwrap(), seconds);
+            assert_eq!(authentication_seconds(&input.into()).unwrap(), seconds);
         }
         let largest = u64::MAX / 60;
         assert_eq!(
-            authentication_seconds(&largest.to_string()).unwrap(),
+            authentication_seconds(&largest.to_string().into()).unwrap(),
             largest * 60
         );
         for input in [
@@ -1017,7 +1022,7 @@ mod tests {
             "abc".into(),
             (largest + 1).to_string(),
         ] {
-            assert!(authentication_seconds(&input).is_err());
+            assert!(authentication_seconds(&input.into()).is_err());
         }
     }
     use super::*;
@@ -1325,7 +1330,7 @@ mod tests {
                 });
                 let mut app = test_app();
                 app.stage = Stage::ViewPhrase;
-                app.name = "W".repeat(64);
+                app.name = "W".repeat(64).into();
                 let draw = |app: &mut WalletApp, input| {
                     test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
                 };
@@ -1797,7 +1802,7 @@ mod tests {
         let mut app = test_app();
         app.wallets = vec![WalletSummary::named("test".into())];
         app.start_new_signer();
-        assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+        assert_eq!(app.signer_view.request().unwrap().policy, Policy::SignOnly);
         let draw = |app: &mut WalletApp, input| {
             test_ui::padded_panel(&ctx, input, 16, |ui| app.show_new_signer(ui, true))
         };
@@ -1811,7 +1816,7 @@ mod tests {
             );
             let output = draw(&mut app, input);
             assert_eq!(
-                app.signer_view.request().policy,
+                app.signer_view.request().unwrap().policy,
                 if cfg!(feature = "signer-lab") {
                     Policy::Exportable
                 } else {
@@ -1821,11 +1826,11 @@ mod tests {
             let mut input = screen();
             test_ui::click(&mut input, test_ui::text_rect(&output, target).center());
             draw(&mut app, input);
-            assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+            assert_eq!(app.signer_view.request().unwrap().policy, Policy::SignOnly);
         }
         app.signer_view.exportable = true;
         app.start_new_signer();
-        assert_eq!(app.signer_view.request().policy, Policy::SignOnly);
+        assert_eq!(app.signer_view.request().unwrap().policy, Policy::SignOnly);
     }
 
     #[test]

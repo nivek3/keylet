@@ -110,7 +110,7 @@ fn gui_and_cli_create_matrix() {
                     view.exportable = value == "yes";
                     args.extend(["--exportable", value].map(str::to_owned));
                 }
-                let gui = view.request();
+                let gui = view.request().unwrap();
                 let cli = parse_create(operation, "bot", &args).unwrap();
                 assert_eq!(gui, cli);
                 for request in [gui, cli] {

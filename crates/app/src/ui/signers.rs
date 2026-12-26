@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod creation_tests;
 mod input;
-use super::secret_input::{INCOMPLETE_INPUT, SecretInput, secret_input_field};
-use super::setup::{NAME_INPUT_LIMIT, PATH_INPUT_LIMIT};
+use super::secret_input::{SecretInput, secret_input_field};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
     catalog::SignerCatalog,
@@ -13,9 +12,10 @@ use crate::{
         record::{Policy, Source, State},
     },
     signer::{Create, parse_key},
-    theme::{self, Action, RowValue},
+    theme::{self, Action, PublicInput, RowValue},
 };
 use eframe::egui::{self, TextBuffer};
+use wallet_crypto::{MAX_DERIVATION_PATH_LENGTH, MAX_WALLET_NAME_LENGTH};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,10 +58,10 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
 
 pub(super) struct SignerView {
     pub(super) mode: NewSignerMode,
-    pub(super) name: String,
+    pub(super) name: PublicInput,
     pub(super) curve: Curve,
     pub(super) source_wallet: String,
-    pub(super) path: String,
+    pub(super) path: PublicInput,
     edits: input::SignerEdits,
     private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
@@ -74,7 +74,7 @@ impl Default for SignerView {
     fn default() -> Self {
         Self {
             mode: NewSignerMode::Random,
-            name: String::new(),
+            name: PublicInput::default(),
             curve: Curve::Ed25519,
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
@@ -85,16 +85,6 @@ impl Default for SignerView {
             delete_target: None,
             delete_confirmed: false,
         }
-    }
-}
-
-fn trim_if_complete(value: &str, input_limit: usize) -> &str {
-    // egui counts Unicode characters. At the cap, trimming could hide
-    // overflow if a paste was cut off just before a non-space suffix.
-    if value.chars().count() >= input_limit {
-        value
-    } else {
-        value.trim()
     }
 }
 
@@ -145,7 +135,7 @@ impl SignerView {
     pub(super) fn reset_form(&mut self, default_wallet: Option<&str>) {
         self.clear_import();
         self.mode = NewSignerMode::Random;
-        self.name.clear();
+        self.name = PublicInput::default();
         self.curve = Curve::Ed25519;
         default_wallet
             .unwrap_or("")
@@ -153,17 +143,17 @@ impl SignerView {
         self.path = SOL_DERIVATION_PATH.into();
     }
 
-    pub(crate) fn request(&self) -> Create {
+    pub(crate) fn request(&self) -> crate::model::Result<Create> {
         let origin = match self.mode {
             NewSignerMode::Random => SignerOrigin::Random,
             NewSignerMode::Import => SignerOrigin::Imported,
             NewSignerMode::Derive => SignerOrigin::Derived {
                 wallet: self.source_wallet.clone(),
-                path: trim_if_complete(&self.path, PATH_INPUT_LIMIT).into(),
+                path: self.path.trimmed(MAX_DERIVATION_PATH_LENGTH)?.into(),
             },
         };
-        Create {
-            name: trim_if_complete(&self.name, NAME_INPUT_LIMIT).into(),
+        Ok(Create {
+            name: self.name.trimmed(MAX_WALLET_NAME_LENGTH)?.into(),
             curve: self.curve,
             origin,
             policy: if self.exportable {
@@ -171,7 +161,7 @@ impl SignerView {
             } else {
                 Policy::SignOnly
             },
-        }
+        })
     }
 }
 
@@ -568,7 +558,7 @@ impl WalletApp {
                 theme::footnote_tinted(
                     ui,
                     if view.private_key.complete().is_err() {
-                        INCOMPLETE_INPUT
+                        theme::INCOMPLETE_INPUT
                     } else {
                         "Check the private key and selected curve."
                     },
@@ -599,12 +589,7 @@ impl WalletApp {
         ui.add_space(10.0);
 
         let name_id = self.signer_editor(ui, self.signer_view.edits.name, |app, ui| {
-            theme::public_field(
-                ui,
-                "Signer Name",
-                &mut app.signer_view.name,
-                NAME_INPUT_LIMIT,
-            )
+            theme::public_field(ui, "Signer Name", &mut app.signer_view.name)
         });
         self.signer_view.edits.name = Some(name_id);
 
@@ -620,7 +605,7 @@ impl WalletApp {
         )
         .changed();
         if curve_changed {
-            self.signer_view.path = account_path(self.signer_view.curve, 0);
+            self.signer_view.path = account_path(self.signer_view.curve, 0).into();
         }
         ui.add_space(8.0);
 
@@ -655,12 +640,7 @@ impl WalletApp {
                         }
                     });
                 ui.add_space(6.0);
-                theme::public_field(
-                    ui,
-                    "Derivation Path",
-                    &mut self.signer_view.path,
-                    PATH_INPUT_LIMIT,
-                );
+                theme::public_field(ui, "Derivation Path", &mut self.signer_view.path);
                 theme::hint(
                     ui,
                     "Authenticate once to save the derived key in Keychain on this Mac. Deleting the wallet will not remove this signer.",
@@ -695,7 +675,11 @@ impl WalletApp {
             NewSignerMode::Import => (
                 "Import Signer",
                 matches!(self.signer_view.preview, Some(ImportPreview::Valid { .. }))
-                    && self.signer_view.request().validate().is_ok(),
+                    && self
+                        .signer_view
+                        .request()
+                        .and_then(|request| request.validate())
+                        .is_ok(),
             ),
         };
         let clicks = theme::button_bar(
@@ -712,7 +696,13 @@ impl WalletApp {
     }
 
     fn create_local_signer(&mut self) {
-        let request = self.signer_view.request();
+        let request = match self.signer_view.request() {
+            Ok(request) => request,
+            Err(error) => {
+                self.message = error.user_message().into();
+                return;
+            }
+        };
         let Ok(imported) = self.signer_view.take_import() else {
             self.message = "Check the private key and selected curve.".into();
             return;

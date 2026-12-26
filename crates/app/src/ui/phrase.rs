@@ -631,7 +631,11 @@ impl WalletApp {
             ),
             None => "Seed Phrase".into(),
         };
-        theme::detail_header(ui, theme::ListItem::Wallet(&self.name), &subtitle);
+        theme::detail_header(
+            ui,
+            theme::ListItem::Wallet(self.name.complete().unwrap_or_default()),
+            &subtitle,
+        );
         ui.add_space(14.0);
         let card_clicked = theme::group(ui, |ui| {
             // Leave room for the progress line, actions and a two-line notice.

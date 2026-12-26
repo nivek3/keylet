@@ -25,7 +25,7 @@ fn import_accepts_blank_identifiers_but_rejects_malformed_ones() {
         let mut paste = screen();
         paste.events.push(Event::Paste(overlong.clone()));
         draw(&mut app, paste);
-        assert_eq!(app.expected, overlong);
+        assert_eq!(app.expected.complete().unwrap(), overlong);
         let padded = format!("0x{}{}", "11".repeat(bytes), " ".repeat(128));
         for (value, stage) in [
             (overlong.as_str(), Stage::Details),
@@ -67,7 +67,7 @@ fn import_checks_supplied_identifiers_before_saving() {
         assert_eq!(app.identifier, expected);
         app.expected = expected.into();
         app.prepare_wallet().unwrap();
-        app.expected = format!("0x{}", "0".repeat(expected.len() - 2));
+        app.expected = format!("0x{}", "0".repeat(expected.len() - 2)).into();
         assert_eq!(app.prepare_wallet().err(), Some(mismatch));
     }
 }

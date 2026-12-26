@@ -1,4 +1,4 @@
-use super::{IMPORT_ID, WalletApp};
+use super::{IMPORT_ID, Stage, WalletApp};
 use crate::ui::wallets::{SEARCH_BACKGROUND, SEARCH_ID};
 use eframe::egui::{self, Event, Id, ImeEvent, Key, TextBuffer, Ui};
 
@@ -9,9 +9,51 @@ struct Edit {
 }
 
 #[derive(Default)]
+enum Composition {
+    #[default]
+    Idle,
+    Editing(Id),
+    Discarded,
+}
+
+impl Composition {
+    fn recipient(
+        &mut self,
+        ime: &ImeEvent,
+        target: Option<Id>,
+        next: Option<&Event>,
+    ) -> Option<Id> {
+        match ime {
+            ImeEvent::Enabled => *self = Self::Idle,
+            ImeEvent::Preedit(_) => {
+                if let Self::Idle = self
+                    && let Some(id) = target
+                {
+                    *self = Self::Editing(id);
+                }
+            }
+            ImeEvent::Disabled => {
+                // macOS can clear marked text immediately before Commit.
+                if !matches!(next, Some(Event::Ime(ImeEvent::Commit(_)))) {
+                    *self = Self::Idle;
+                }
+            }
+            ImeEvent::Commit(_) => {
+                return match std::mem::take(self) {
+                    Self::Editing(id) => Some(id),
+                    Self::Idle => target,
+                    Self::Discarded => None,
+                };
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
 pub(super) struct SignerEdits {
     pub(super) name: Option<Id>,
-    composing: Option<Id>,
+    composing: Composition,
     pass: Option<u64>,
     edits: Vec<Edit>,
     target: Option<Id>,
@@ -23,9 +65,14 @@ impl SignerEdits {
     pub(super) fn clear_import(&mut self) {
         // A late commit still belongs to the discarded draft, never to
         // whichever public editor takes focus after the window returns.
-        self.composing = self.composing.map(|_| Id::NULL);
-        self.edits.clear();
-        self.tab = None;
+        let key = Id::new(IMPORT_ID);
+        if matches!(self.composing, Composition::Editing(id) if id == key) {
+            self.composing = Composition::Discarded;
+        }
+        self.edits.retain(|edit| edit.owner != key);
+        if self.tab == Some(key) {
+            self.tab = None;
+        }
     }
 
     // egui resolves focus before giving a TextEdit the entire pass. Track the
@@ -54,12 +101,9 @@ impl SignerEdits {
             }
         }
         self.route = false;
-        let mut disabled = None;
         let mut click = None;
         ctx.input(|input| {
             for (index, event) in input.raw.events.iter().enumerate() {
-                self.route |= matches!(event, Event::Ime(_));
-                let prior = disabled.take();
                 let owner = match event {
                     Event::PointerButton {
                         pressed: true,
@@ -73,20 +117,11 @@ impl SignerEdits {
                         click = hit.map(|&(_, rect)| *pos - rect.min);
                         None
                     }
-                    Event::Ime(ImeEvent::Enabled) => {
-                        self.composing = None;
-                        None
+                    Event::Ime(ime) => {
+                        self.route = true;
+                        self.composing
+                            .recipient(ime, target, input.raw.events.get(index + 1))
                     }
-                    Event::Ime(ImeEvent::Preedit(_)) => {
-                        self.composing = self.composing.or(target);
-                        None
-                    }
-                    Event::Ime(ImeEvent::Disabled) => {
-                        // On macOS, clearing marked text can immediately precede Commit.
-                        disabled = self.composing.take();
-                        None
-                    }
-                    Event::Ime(ImeEvent::Commit(_)) => self.composing.take().or(prior).or(target),
                     Event::Key {
                         key: Key::F,
                         pressed: true,
@@ -120,11 +155,6 @@ impl SignerEdits {
                 }
             }
         });
-        // Escape surrenders focus before widgets run. Let search consume
-        // it even if IME cancellation occurred in the same pass.
-        if target.is_none() && self.edits.is_empty() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.route = false;
-        }
         self.target = target;
     }
 }
@@ -137,6 +167,25 @@ fn committed_text(event: &mut Event) -> Option<&mut String> {
 }
 
 impl WalletApp {
+    // Even after leaving Import Key, a commit from its old IME session
+    // must not reach the new page. A new session belongs to that page.
+    pub(in crate::ui) fn discard_stale_signer_ime(&mut self, raw: &mut egui::RawInput) {
+        let composing = &mut self.signer_view.edits.composing;
+        if self.stage != Stage::NewSigner && matches!(composing, Composition::Editing(_)) {
+            *composing = Composition::Idle;
+        }
+        let mut events = raw.events.iter_mut().peekable();
+        while matches!(composing, Composition::Discarded) {
+            let Some(event) = events.next() else { break };
+            if let Event::Ime(ime) = event {
+                composing.recipient(ime, None, events.peek().map(|next| &**next));
+                if !matches!(ime, ImeEvent::Enabled) {
+                    *event = Event::Text(String::new());
+                }
+            }
+        }
+    }
+
     // egui's pointer snapshot only describes the last click. For a field
     // entered and left in this pass, use TextEdit's single-line layout to
     // recover the earlier cursor. Only masked glyphs go into the font cache.
@@ -169,11 +218,18 @@ impl WalletApp {
         id: Option<Id>,
         draw: impl FnOnce(&mut Self, &mut Ui) -> T,
     ) -> T {
-        if !self.importing_signer() {
+        let ctx = ui.ctx().clone();
+        let edits = &self.signer_view.edits;
+        // A public composition may outlive the selected signer source.
+        // Finish it once, even if the first editor consumed its commit.
+        if self.stage != Stage::NewSigner
+            || (!self.importing_signer()
+                && !matches!(edits.composing, Composition::Editing(_))
+                && edits.pass != Some(ctx.cumulative_pass_nr()))
+        {
             return draw(self, ui);
         }
         let edits = &mut self.signer_view.edits;
-        let ctx = ui.ctx().clone();
         edits.prepare(&ctx);
         let Some(id) = id else { return draw(self, ui) };
         if !edits.route {

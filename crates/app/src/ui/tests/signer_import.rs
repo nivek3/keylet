@@ -1,5 +1,6 @@
 use super::import_phrase::{key_input, select_all_input};
 use super::*;
+use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
 
 #[test]
 fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
@@ -169,7 +170,6 @@ fn signer_edit_keeps_selection_and_corrections_before_pointer_down() {
 
 #[test]
 fn signer_edit_composition_stays_with_its_origin_until_commit_or_cancellation() {
-    use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
     for split in [false, true] {
         for cancel in [false, true] {
             let (mut app, ctx, name) = signer_edit_form();
@@ -292,9 +292,22 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     test_ui::click(&mut input, icon);
     input.events.push(Event::Text("icon".into()));
     test_ui::text_rect(&draw(input), "icon");
+    let mut compose = screen();
+    compose
+        .events
+        .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+    draw(compose);
     let mut escape = screen();
+    escape.events.extend([
+        Event::Ime(Disabled),
+        Event::Ime(Commit("v".into())),
+        Event::Ime(Disabled),
+    ]);
     test_ui::press(&mut escape, egui::Key::Escape);
     draw(escape);
+    let cleared = draw(screen());
+    test_ui::text_rect(&cleared, "Search");
+    test_ui::text_rect(&cleared, "•••••••");
 
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut find = screen();
@@ -336,7 +349,6 @@ fn signer_edit_is_discarded_when_the_curve_changes_in_the_same_frame() {
 
 #[test]
 fn signer_edit_late_commit_after_focus_loss_is_discarded() {
-    use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
     let (mut app, ctx, name) = signer_edit_form();
     draw_signer(
         &mut app,
@@ -382,4 +394,67 @@ fn signer_edit_uses_the_intermediate_click_position() {
     test_ui::click(&mut input, key);
     let out = draw_signer(&mut app, &ctx, input.events);
     test_ui::text_rect(&out, "xdemo");
+}
+
+#[test]
+fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
+    for (source, change, expected) in [
+        ("signer-import", "Random Key", "x"),
+        ("wallet-search", "secp256k1 (EVM / BTC)", "fixturex"),
+        ("wallet-search", "Random Key", "fixturex"),
+    ] {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.start_new_signer();
+        let mut draw = |mut raw: egui::RawInput| {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true))
+        };
+        let screen = || test_ui::screen(960.0, 680.0);
+        let first = draw(screen());
+        let mut click = screen();
+        test_ui::click(
+            &mut click,
+            test_ui::text_rect(&first, "Import Key").center(),
+        );
+        draw(click);
+        ctx.memory_mut(|m| m.request_focus(Id::new(source)));
+        let mut compose = screen();
+        compose
+            .events
+            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        let out = draw(compose);
+        let mut input = screen();
+        test_ui::click(&mut input, test_ui::text_rect(&out, change).center());
+        draw(input);
+        let mut input = screen();
+        test_ui::click(
+            &mut input,
+            ctx.read_response(Id::new("wallet-search"))
+                .unwrap()
+                .rect
+                .center(),
+        );
+        draw(input);
+        let mut late = screen();
+        late.events.extend([
+            Event::Ime(Disabled),
+            Event::Ime(Commit("fixture".into())),
+            Event::Ime(Disabled),
+            Event::Text("x".into()),
+        ]);
+        let out = draw(late);
+        test_ui::text_rect(&out, expected);
+        if change == "Random Key" {
+            let mut import = screen();
+            test_ui::click(&mut import, test_ui::text_rect(&out, "Import Key").center());
+            draw(import);
+            ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+            let mut key = screen();
+            key.events.push(Event::Ime(Commit("again".into())));
+            let out = draw(key);
+            test_ui::text_rect(&out, expected);
+            test_ui::text_rect(&out, "•••••");
+        }
+    }
 }

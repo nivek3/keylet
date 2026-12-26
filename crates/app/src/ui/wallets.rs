@@ -65,15 +65,7 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
                 } else {
                     (ui.add(editor), false)
                 };
-                // egui surrenders widget focus on Escape during begin_pass, so lost_focus()
-                // paired with Key::Escape catches Esc pressed while the search box was focused.
-                if cleared
-                    || (!search.is_empty()
-                        && (edit.has_focus() || edit.lost_focus())
-                        && ui
-                            .ctx()
-                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
-                {
+                if cleared {
                     clear_query(search);
                     reset_search_editor(ui.ctx());
                     edit.mark_changed();
@@ -532,12 +524,18 @@ impl WalletApp {
         if std::mem::take(&mut self.reset_search_editor) {
             reset_search_editor(ui.ctx());
         }
-        if self
-            .signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
-                wallet_search(ui, &mut app.search)
-            })
-            .changed()
-        {
+        let search = self.signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
+            wallet_search(ui, &mut app.search)
+        });
+        // Consume Escape from the original events before browser navigation.
+        // egui surrenders focus at begin_pass, so also check lost_focus().
+        let escape = !self.search.is_empty()
+            && (search.has_focus() || search.lost_focus())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape {
+            self.clear_search();
+        }
+        if escape || search.changed() {
             self.revealed.clear();
             self.clipboard.clear();
         }
@@ -1064,21 +1062,18 @@ mod tests {
     #[test]
     fn escape_clears_focused_search_query() {
         let ctx = test_ui::context();
-        let mut search = String::from("abc");
-        let mut field_rect = egui::Rect::NOTHING;
-        test_ui::panel(&ctx, test_ui::screen(240.0, 120.0), |ui| {
-            field_rect = ui.scope(|ui| wallet_search(ui, &mut search)).response.rect;
-        });
-        let mut click = test_ui::screen(240.0, 120.0);
-        test_ui::click(&mut click, field_rect.center());
-        test_ui::panel(&ctx, click, |ui| {
-            assert!(wallet_search(ui, &mut search).has_focus());
-        });
-        let mut esc = test_ui::screen(240.0, 120.0);
+        let mut app = super::super::tests::test_app();
+        app.search = "abc".into();
+        let screen = || test_ui::screen(240.0, 300.0);
+        test_ui::panel(&ctx, screen(), |ui| app.wallet_sidebar(ui));
+        let field = ctx.read_response(Id::new(SEARCH_ID)).unwrap();
+        let mut click = screen();
+        test_ui::click(&mut click, field.rect.center());
+        test_ui::panel(&ctx, click, |ui| app.wallet_sidebar(ui));
+        assert!(ctx.memory(|m| m.has_focus(field.id)));
+        let mut esc = screen();
         test_ui::press(&mut esc, egui::Key::Escape);
-        test_ui::panel(&ctx, esc, |ui| {
-            wallet_search(ui, &mut search);
-        });
-        assert_eq!(search, "");
+        test_ui::panel(&ctx, esc, |ui| app.wallet_sidebar(ui));
+        assert_eq!(app.search, "");
     }
 }

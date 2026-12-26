@@ -636,6 +636,7 @@ impl eframe::App for WalletApp {
             raw.focused = false;
             ctx.request_repaint();
         }
+        self.discard_stale_signer_ime(raw);
         self.order_import_events(ctx, raw);
     }
 

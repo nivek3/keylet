@@ -1159,9 +1159,7 @@ pub fn text_field(ui: &mut Ui, value: &mut PublicInput, width: f32) -> egui::Res
     let width = width.min(ui.available_width() - chrome).max(40.0);
     let field = frame.show(ui, |ui| {
         ui.set_width(width);
-        ordered_editor(ui, ui.next_auto_id(), |ui| {
-            with_ime_commits(ui, |ui| value.edit(ui))
-        })
+        value.show(ui)
     });
     if value.complete().is_err() {
         let p = palette(ui);

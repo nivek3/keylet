@@ -12,6 +12,14 @@ pub(crate) struct PublicInput {
     text: String,
     incomplete: bool,
     editor: TextEditState,
+    last_shown: Option<Presentation>,
+}
+
+struct Presentation {
+    pass: u64,
+    id: egui::Id,
+    galley: std::sync::Arc<egui::Galley>,
+    origin: egui::Pos2,
 }
 
 impl From<String> for PublicInput {
@@ -53,7 +61,27 @@ impl PublicInput {
             .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
     }
 
-    pub(super) fn edit(&mut self, ui: &mut Ui) -> egui::Response {
+    pub(super) fn show(&mut self, ui: &mut Ui) -> egui::Response {
+        // A preset or mode change can replace the draft before this row
+        // renders. Only finish earlier edits on the draft that received them.
+        let id = ui.next_auto_id();
+        let previous = self
+            .last_shown
+            .take()
+            .filter(|last| last.pass + 1 == ui.ctx().cumulative_pass_nr() && last.id == id);
+        if let Some(last) = previous {
+            ordered_editor(ui, id, |ui, click| {
+                if let Some(pos) = click {
+                    self.set_cursor(last.galley.cursor_from_pos(pos - last.origin));
+                }
+                super::with_ime_commits(ui, |ui| self.edit(ui))
+            })
+        } else {
+            super::with_ime_commits(ui, |ui| self.edit(ui))
+        }
+    }
+
+    fn edit(&mut self, ui: &mut Ui) -> egui::Response {
         // Keep the cursor and history with this draft, even when another field
         // (e.g. the custom path instead of the index) occupies the same row.
         let id = ui.next_auto_id();
@@ -65,6 +93,12 @@ impl PublicInput {
             .desired_width(f32::INFINITY)
             .show(ui);
         self.editor = output.state;
+        self.last_shown = Some(Presentation {
+            pass: ui.ctx().cumulative_pass_nr(),
+            id,
+            galley: output.galley,
+            origin: output.galley_pos,
+        });
         // egui only locks arrows after a full frame of focus. A selection
         // just after a click must not also move focus to another field.
         let arrows = [
@@ -122,105 +156,144 @@ impl TextBuffer for PublicInput {
 }
 
 enum Departure {
-    Click(egui::Pos2),
+    Click,
     Tab,
     Backtab,
 }
 
-fn departure(events: &[Event]) -> Option<(usize, Departure)> {
+struct Segment {
+    events: std::ops::Range<usize>,
+    click: Option<egui::Pos2>,
+    leave: Option<Departure>,
+}
+
+// Split at every focus change. A field may be both entered and left
+// before egui takes its pointer snapshot (e.g. click, paste, Save).
+fn segment(
+    events: &[Event],
+    rect: egui::Rect,
+    mut focused: bool,
+    tab_target: bool,
+) -> Option<Segment> {
+    let mut start = 0;
+    let mut click = None;
     let mut editing = false;
+    let mut pending = false;
     for (index, event) in events.iter().enumerate() {
-        match event {
+        let (leave, hit) = match event {
             Event::PointerButton {
                 pressed: true,
                 button: PointerButton::Primary,
                 pos,
                 ..
-            } => {
-                return editing.then_some((index, Departure::Click(*pos)));
-            }
+            } => (Departure::Click, rect.contains(*pos).then_some(*pos)),
             Event::Key {
                 key: Key::Tab,
                 pressed: true,
                 modifiers,
                 ..
-            } => {
-                let tab = if modifiers.shift {
+            } => (
+                if modifiers.shift {
                     Departure::Backtab
                 } else {
                     Departure::Tab
-                };
-                return editing.then_some((index, tab));
-            }
+                },
+                None,
+            ),
             Event::Text(_)
             | Event::Paste(_)
             | Event::Cut
             | Event::Copy
             | Event::Ime(egui::ImeEvent::Commit(_))
-            | Event::Key { pressed: true, .. } => editing = true,
-            _ => {}
+            | Event::Key { pressed: true, .. } => {
+                editing = true;
+                continue;
+            }
+            _ => continue,
+        };
+        if focused && editing {
+            if hit.is_some() {
+                // A click within the field did not change the recipient.
+                continue;
+            }
+            return Some(Segment {
+                events: start..index,
+                click,
+                leave: Some(leave),
+            });
         }
+        pending |= editing;
+        start = index;
+        focused = hit.is_some() || (matches!(leave, Departure::Tab) && tab_target);
+        click = hit;
+        editing = false;
     }
-    None
+    // Potential destination: let egui handle the final click and suffix.
+    pending.then_some(Segment {
+        events: start..events.len(),
+        click: None,
+        leave: None,
+    })
 }
 
-// TextEdit normally sees the final pointer/focus state and the entire pass.
-// Finish the outgoing field's edits before navigation, even if egui already
-// gave focus to an incoming field drawn earlier. Never queue an action.
 pub(crate) fn ordered_editor(
     ui: &mut Ui,
     id: egui::Id,
-    draw: impl FnOnce(&mut Ui) -> egui::Response,
+    draw: impl FnOnce(&mut Ui, Option<egui::Pos2>) -> egui::Response,
 ) -> egui::Response {
-    let Some((index, leave)) = ui.input(|input| departure(&input.events)) else {
-        return draw(ui);
-    };
     let (outgoing, focus) = ui.memory(|m| (m.had_focus_last_frame(id), m.focused()));
-    if !outgoing {
-        // Hide only the prefix while rendering the potential destination.
-        let prefix = ui.input_mut(|i| i.events.drain(..index).collect::<Vec<_>>());
-        let result = draw(ui);
-        ui.input_mut(|i| {
-            i.events.splice(..0, prefix);
+    // Even reading a previous response can surrender focus on a later
+    // click. Let egui resolve the preceding Tab first on both fields.
+    let tab_target = ui.input(|i| i.key_pressed(Key::Tab) && i.pointer.primary_pressed())
+        && ui.memory_mut(|m| {
+            m.interested_in_focus(id, ui.layer_id());
+            m.has_focus(id)
         });
-        return result;
-    }
-
-    let pointer = match leave {
-        Departure::Click(pos) => {
-            if ui
-                .ctx()
-                .read_response(id)
-                .is_some_and(|r| r.interact_rect.contains(pos))
-            {
-                return draw(ui);
-            }
-            Some(ui.input_mut(|i| std::mem::take(&mut i.pointer)))
-        }
-        Departure::Tab => {
-            ui.memory_mut(|m| m.move_focus(FocusDirection::None));
-            None
-        }
-        // egui already defers backward navigation to the next pass.
-        Departure::Backtab => None,
+    let rect = ui
+        .ctx()
+        .read_response(id)
+        .map_or(egui::Rect::NOTHING, |r| r.interact_rect);
+    let Some(edit) = ui.input(|input| segment(&input.events, rect, outgoing, tab_target)) else {
+        return draw(ui, None);
     };
-    let mut tail = ui.input_mut(|i| i.events.split_off(index));
-    ui.memory_mut(|m| m.request_focus(id));
-    let result = draw(ui);
-    ui.input_mut(|i| i.events.append(&mut tail));
-    if let Some(pointer) = pointer {
-        ui.input_mut(|i| i.pointer = pointer);
+    let (prefix, mut tail, pointer) = ui.input_mut(|input| {
+        let tail = input.events.split_off(edit.events.end);
+        let prefix = input.events.drain(..edit.events.start).collect::<Vec<_>>();
+        let pointer = edit
+            .leave
+            .as_ref()
+            .map(|_| std::mem::take(&mut input.pointer));
+        (prefix, tail, pointer)
+    });
+    if edit.leave.is_some() {
         ui.memory_mut(|m| {
+            if matches!(edit.leave, Some(Departure::Tab)) {
+                m.move_focus(FocusDirection::None);
+            }
+            m.request_focus(id);
+        });
+    }
+    let result = draw(ui, edit.click);
+    ui.input_mut(|input| {
+        input.events.splice(..0, prefix);
+        input.events.append(&mut tail);
+        if let Some(pointer) = pointer {
+            input.pointer = pointer;
+        }
+    });
+    match edit.leave {
+        Some(Departure::Click) => ui.memory_mut(|m| {
             m.surrender_focus(id);
             if let Some(restore) = focus.filter(|old| *old != id) {
                 m.request_focus(restore);
             }
-        });
-    } else if matches!(leave, Departure::Tab) {
-        ui.memory_mut(|m| {
+        }),
+        Some(Departure::Tab) => ui.memory_mut(|m| {
             m.move_focus(FocusDirection::Next);
             m.interested_in_focus(id, ui.layer_id());
-        });
+        }),
+        // egui already defers backward navigation to the next pass.
+        Some(Departure::Backtab) | None => {}
     }
     result
 }

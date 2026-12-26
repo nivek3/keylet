@@ -530,7 +530,7 @@ impl WalletApp {
             if app.blocks_clipboard() {
                 return wallet_search(ui, &mut app.search);
             }
-            theme::ordered_editor(ui, Id::new(SEARCH_ID), |ui| {
+            theme::ordered_editor(ui, Id::new(SEARCH_ID), |ui, _| {
                 wallet_search(ui, &mut app.search)
             })
         });

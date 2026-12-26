@@ -109,6 +109,90 @@ fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
 }
 
 #[test]
+fn clicking_a_preset_replaces_pending_edits_only_in_that_row() {
+    use egui::{Event, Key, Modifiers};
+    for (preset, node, signer) in [("5m", 5, 88), ("1m", 15, 1)] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut input = egui::RawInput::default();
+        test_ui::click(&mut input, test_ui::text_rect(&out, "77").center());
+        draw(&mut auth, std::mem::take(&mut input.events));
+        input.events.extend([
+            test_ui::key_event(Key::A, Modifiers::COMMAND),
+            Event::Paste("15".into()),
+        ]);
+        test_ui::click(&mut input, test_ui::text_rect(&out, preset).center());
+        draw(&mut auth, input.events);
+        auth.save(&store).unwrap();
+        assert_eq!(
+            store.writes.take(),
+            [("node", node * 60), ("signer", signer * 60)]
+        );
+    }
+}
+
+#[test]
+fn saving_minutes_in_the_same_pass_as_entering_a_field() {
+    use egui::{Event, Key, Modifiers};
+    for (from, next, node, signer) in [
+        ("77", None, 15, 88),
+        ("77", Some("77"), 15, 88),
+        ("77", Some("88"), 15, 33),
+        ("88", Some("77"), 33, 15),
+        ("77", Some("Tab"), 15, 88), // Tab lands on a preset button.
+    ] {
+        for valid in [true, false] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let out = draw(&mut auth, vec![]);
+            let mut input = test_ui::screen(460., 440.);
+            test_ui::click(&mut input, test_ui::text_rect(&out, from).right_center());
+            if next.is_some() {
+                draw(&mut auth, std::mem::take(&mut input.events));
+            }
+            let select = test_ui::key_event(Key::A, Modifiers::COMMAND);
+            let paste = if valid {
+                "15x".into()
+            } else {
+                "x".repeat(2048)
+            };
+            input.events.extend([select.clone(), Event::Paste(paste)]);
+            test_ui::press(&mut input, Key::Backspace);
+            if let Some(next) = next {
+                if next == "Tab" {
+                    test_ui::press(&mut input, Key::Tab);
+                } else {
+                    test_ui::click(&mut input, test_ui::text_rect(&out, next).right_center());
+                }
+                if next != from {
+                    input.events.extend([select, Event::Text("33".into())]);
+                }
+            }
+            test_ui::click(&mut input, test_ui::text_rect(&out, "Save").center());
+            let mut saved = None;
+            test_ui::padded_panel(&ctx, input, 16, |ui| saved = auth.show(ui, &store));
+            assert_eq!(saved.unwrap().is_ok(), valid, "{from} -> {next:?}");
+            if valid {
+                assert_eq!(
+                    store.writes.take(),
+                    [("node", node * 60), ("signer", signer * 60)],
+                    "{from} -> {next:?}"
+                );
+            } else {
+                assert!(store.writes.borrow().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn edits_on_each_side_of_a_click_follow_their_own_duration() {
     use egui::{Event, ImeEvent, Key, Modifiers};
     for (from, to, node, signer) in [("77", "88", 15, 883), ("88", "77", 773, 15)] {

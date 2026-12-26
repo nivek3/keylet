@@ -118,18 +118,21 @@ impl AccountView {
             curve_selector(ui, &mut self.curve, &mut self.path)
         });
         theme::group_separator(ui);
+        // Finish editing the row the user saw before clicking the checkbox.
+        // The request and preview already use the newly selected mode.
+        let editing_path = self.full_path;
         let mode = theme::form_row(ui, "Custom path", |ui| {
             ui.checkbox(&mut self.full_path, "")
                 .on_hover_text("Enter a full derivation path instead of an account index")
         });
         theme::group_separator(ui);
-        let label = if self.full_path {
+        let label = if editing_path {
             path_label(self.curve)
         } else {
             "Account index"
         };
         let request = theme::form_row(ui, label, |ui| {
-            let field = if self.full_path {
+            let field = if editing_path {
                 theme::text_field(ui, &mut self.path, f32::INFINITY)
             } else {
                 theme::text_field(ui, &mut self.index, 96.0)
@@ -572,6 +575,39 @@ mod tests {
         assert!(!view.can_snippet());
         assert!(view.snippet(Sdk::Node).is_none());
         assert!(view.snippet(Sdk::Python).is_none());
+    }
+
+    #[test]
+    fn switching_path_mode_finishes_the_index_edit_without_replacing_the_path() {
+        let ctx = test_ui::context();
+        let mut view = custom_view();
+        let screen = || test_ui::screen(560.0, 300.0);
+        let draw = |view: &mut AccountView, input| {
+            test_ui::panel(&ctx, input, |ui| {
+                view.inputs(ui);
+            })
+        };
+        let out = draw(&mut view, screen());
+        let field = test_ui::text_rect(&out, "0").right_center();
+        let checkbox = egui::pos2(field.x, test_ui::text_rect(&out, "Custom path").center().y);
+        let mut focus = screen();
+        test_ui::click(&mut focus, field);
+        draw(&mut view, focus);
+        let mut edit = screen();
+        edit.events.extend([
+            test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND),
+            egui::Event::Paste("44".into()),
+        ]);
+        test_ui::click(&mut edit, checkbox);
+        draw(&mut view, edit);
+        assert!(view.full_path);
+        assert_eq!(view.request().unwrap().path, ETH_DERIVATION_PATH);
+        draw(&mut view, screen());
+        let mut back = screen();
+        test_ui::click(&mut back, checkbox);
+        draw(&mut view, back);
+        assert!(!view.full_path);
+        assert_eq!(view.request().unwrap().path, "m/44'/60'/0'/0/44");
     }
 
     #[test]

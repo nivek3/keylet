@@ -162,3 +162,27 @@ fn tab_still_changes_fields_after_an_arrow_selection() {
     assert_eq!(app.path.complete(), Ok("m/44'/60'/0'/0/5"));
     assert_eq!(app.name.complete(), Ok("new"));
 }
+
+#[test]
+fn continue_validates_the_field_edited_after_tab_in_the_same_pass() {
+    for name in ["demo", "renamed"] {
+        let mut app = import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        paste(&mut app, &ctx, "Wallet name", "demo");
+        let out = draw(&mut app, &ctx, screen());
+        let mut input = screen();
+        if name != "demo" {
+            input.events.extend(select_all_input().events);
+            input.events.push(Event::Text(name.into()));
+        }
+        test_ui::press(&mut input, egui::Key::Tab);
+        input.events.extend(select_all_input().events);
+        input.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::press(&mut input, egui::Key::Backspace);
+        test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, input);
+        assert_eq!(app.name.complete(), Ok(name));
+        assert_eq!(app.stage, Stage::Details);
+        assert!(app.path.complete().is_err());
+    }
+}

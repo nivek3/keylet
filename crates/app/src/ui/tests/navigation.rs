@@ -56,7 +56,23 @@ fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
 
 #[test]
 fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
-    for (click_first, extra_click) in [(true, false), (false, false), (true, true), (false, true)] {
+    enum Action {
+        ClickRow,
+        ClickBlank,
+        MoveToRow,
+        MoveToBlank,
+        Add,
+    }
+    use Action::{Add, ClickBlank, ClickRow, MoveToBlank, MoveToRow};
+
+    for (actions, destination) in [
+        (&[ClickRow, Add][..], Stage::Wallets),
+        (&[Add, ClickRow], Stage::Welcome),
+        (&[ClickRow, Add, ClickBlank], Stage::Wallets),
+        (&[ClickBlank, Add, ClickRow], Stage::Welcome),
+        (&[ClickRow, MoveToBlank, Add], Stage::Wallets),
+        (&[ClickBlank, MoveToRow, Add], Stage::Welcome),
+    ] {
         let mut app = backup_app(import_phrase::WORDS);
         app.wallets.push(WalletSummary::named("other".into()));
         let ctx = test_ui::context();
@@ -70,18 +86,16 @@ fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
         let mut input = screen();
         let row = test_ui::text_rect(&out, "other").center();
         let blank = egui::pos2(100., 600.);
-        if click_first {
-            test_ui::click(&mut input, row);
-        } else if extra_click {
-            test_ui::click(&mut input, blank);
-        }
-        input
-            .events
-            .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND));
-        if !click_first {
-            test_ui::click(&mut input, row);
-        } else if extra_click {
-            test_ui::click(&mut input, blank);
+        for action in actions {
+            match action {
+                ClickRow => test_ui::click(&mut input, row),
+                ClickBlank => test_ui::click(&mut input, blank),
+                MoveToRow => input.events.push(Event::PointerMoved(row)),
+                MoveToBlank => input.events.push(Event::PointerMoved(blank)),
+                Add => input
+                    .events
+                    .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND)),
+            }
         }
         draw(&mut app, input);
         let out = draw(&mut app, screen());
@@ -91,11 +105,9 @@ fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
         test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
         draw(&mut app, discard);
         assert!(app.pending.is_none());
-        if click_first {
-            assert_eq!(app.stage, Stage::Wallets);
+        assert_eq!(app.stage, destination);
+        if destination == Stage::Wallets {
             assert_eq!(app.selected_wallet.as_deref(), Some("other"));
-        } else {
-            assert_eq!(app.stage, Stage::Welcome);
         }
     }
 }

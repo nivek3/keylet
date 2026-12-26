@@ -37,19 +37,26 @@ fn primary_button_released(event: &Event) -> Option<bool> {
     }
 }
 
-// egui hit-tests the whole pass at the last pointer position. A new click
-// after a shortcut must not redirect a click completed before the shortcut.
+// egui hit-tests the whole pass at the last pointer position. Keep the
+// release position of a completed click, even if the mouse moved before ⌘N.
 pub(super) fn preserve_draft_click(events: &mut Vec<Event>) {
-    let mut released = false;
-    let mut after_shortcut = false;
-    events.retain(|event| {
-        if let Some(up) = primary_button_released(event) {
-            released = up;
-            return !after_shortcut;
+    let mut after_click = None;
+    for (index, event) in events.iter().enumerate() {
+        if let Some(released) = primary_button_released(event) {
+            after_click = released.then_some(index + 1);
         }
-        after_shortcut |= released && matches!(command_key(event), Some(Key::N | Key::Comma));
-        !(after_shortcut && matches!(event, Event::PointerMoved(_)))
-    });
+        if matches!(command_key(event), Some(Key::N | Key::Comma)) {
+            if let Some(start) = after_click {
+                events
+                    .extract_if(start.., |event| {
+                        matches!(event, Event::PointerMoved(_))
+                            || primary_button_released(event).is_some()
+                    })
+                    .for_each(drop);
+            }
+            break;
+        }
+    }
 }
 
 fn clear_query(search: &mut String) {

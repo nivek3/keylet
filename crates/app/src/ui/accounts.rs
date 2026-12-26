@@ -67,12 +67,6 @@ impl AccountView {
         self.cached = entry;
     }
 
-    #[cfg(test)]
-    fn known_address(&self) -> Option<&str> {
-        let request = self.request().ok()?;
-        self.cached.cached_account(request.curve, &request.path)
-    }
-
     fn selection(&self) -> Result<AccountSelection> {
         let index = match self.mode {
             AccountsViewMode::Compact | AccountsViewMode::AllCached => {
@@ -428,14 +422,79 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{StoredWallet, derive};
     use crate::test_ui;
+
+    const WALLET: &str = "public-test";
 
     fn custom_view() -> AccountView {
         let mut view = AccountView::default();
-        view.set_cached(WalletSummary::named("public-test".into()));
+        view.set_cached(WalletSummary::named(WALLET.into()));
         view.mode = AccountsViewMode::Custom;
         view
+    }
+
+    fn indexed_summary(prefix: &str) -> WalletSummary {
+        let accounts = |network: &str| {
+            (0..3)
+                .map(|i| format!("{prefix}{network}{i}"))
+                .collect::<Vec<_>>()
+        };
+        let mut summary = WalletSummary::named(WALLET.into());
+        summary.ethereum_accounts = accounts("eth");
+        summary.solana_accounts = accounts("sol");
+        summary.ethereum_address = summary.ethereum_accounts.first().cloned();
+        summary.solana_address = summary.solana_accounts.first().cloned();
+        summary
+    }
+
+    fn click(view: &mut AccountView, label: &str) -> (egui::FullOutput, Option<KeyRequest>) {
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(560.0, 600.0);
+        let output = test_ui::panel(&ctx, screen(), |ui| {
+            assert!(view.show_section(ui, false).is_none());
+        });
+        let mut input = screen();
+        test_ui::click(&mut input, test_ui::text_rect(&output, label).center());
+        let mut action = None;
+        test_ui::panel(&ctx, input, |ui| action = view.show_section(ui, false));
+        (output, action)
+    }
+
+    fn navigate(view: &mut AccountView, label: &str) {
+        assert!(click(view, label).1.is_none(), "unexpected copy on {label}");
+    }
+
+    fn assert_address(output: &egui::FullOutput, expected: Option<&str>) {
+        // Only inspect the Address row. Remembered chips can show the same address.
+        let mut labels = test_ui::labels(output).filter(|text| !text.is_empty());
+        assert!(labels.any(|text| text == "Address"));
+        if let Some(address) = expected {
+            assert_eq!(labels.next(), Some(address));
+        }
+        assert_eq!(labels.next(), Some("Copy"));
+    }
+
+    fn assert_copy(action: Option<KeyRequest>, wallet: &str, curve: Curve, path: &str) {
+        let request = action.expect("copy request");
+        assert_eq!(request.name, wallet);
+        assert_eq!(request.curve, curve);
+        assert_eq!(request.path, path);
+    }
+
+    fn assert_snippets(view: &AccountView, wallet: &str, curve: &str, field: &str, value: &str) {
+        assert!(view.can_snippet());
+        assert!(view.snippet(Sdk::Node).unwrap().contains(&format!(
+            "name: '{wallet}',\n  curve: '{curve}',\n  {field}: {value},"
+        )));
+        assert!(view.snippet(Sdk::Python).unwrap().ends_with(&format!(
+            "name=\"{wallet}\", curve=\"{curve}\", {field}={value})"
+        )));
+    }
+
+    fn assert_preview(view: &mut AccountView, address: Option<&str>, curve: Curve, path: &str) {
+        let (output, action) = click(view, "Copy");
+        assert_address(&output, address);
+        assert_copy(action, WALLET, curve, path);
     }
 
     fn edit_and_copy(
@@ -547,14 +606,13 @@ mod tests {
     #[test]
     fn index_edit_updates_preview_address_and_copy_request_together() {
         let mut view = custom_view();
-        view.cached.ethereum_accounts = vec!["first".into(), "second".into()];
+        view.set_cached(indexed_summary(""));
         let (edited, action) = edit_and_copy(&mut view, "0", "1");
         let path = "m/44'/60'/0'/0/1";
         test_ui::text_rect(&edited, path);
-        test_ui::text_rect(&edited, "second");
-        assert_eq!(action.expect("copy request").path, path);
-        assert!(view.snippet(Sdk::Node).unwrap().contains("index: 1,"));
-        assert!(view.snippet(Sdk::Python).unwrap().ends_with("index=1)"));
+        assert_address(&edited, Some("eth1"));
+        assert_copy(action, WALLET, Curve::Secp256k1, path);
+        assert_snippets(&view, WALLET, "secp256k1", "index", "1");
     }
 
     #[test]
@@ -563,13 +621,17 @@ mod tests {
         view.curve = Curve::Ed25519;
         view.full_path = true;
         view.path = crate::model::SOL_DERIVATION_PATH.into();
+        view.cached.ethereum_address = Some("eth0".into());
         view.cached.solana_address = Some("cached".into());
-        assert_eq!(view.known_address(), Some("cached"));
+        assert_preview(
+            &mut view,
+            Some("cached"),
+            Curve::Ed25519,
+            "m/44'/501'/0'/0'",
+        );
 
         let (edited, action) = edit_and_copy(&mut view, crate::model::SOL_DERIVATION_PATH, "x");
-        assert!(!edited.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "cached"
-        )));
+        assert_address(&edited, None);
         assert!(action.is_none());
         assert!(view.message.contains("valid derivation path"));
         assert!(!view.can_snippet());
@@ -708,6 +770,7 @@ mod tests {
             (Some("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), true),
         ] {
             view.cached.ethereum_address = address.map(Into::into);
+            view.cached.solana_address = address.map(|_| "sol0".into());
             view.copied = address.filter(|_| copied).map(Into::into);
             test_ui::panel(&ctx, test_ui::screen(600.0, 400.0), |ui| {
                 let card = theme::group(ui, |ui| {
@@ -723,65 +786,20 @@ mod tests {
     }
 
     #[test]
-    fn cached_and_derived_accounts_match_public_vectors_and_mask_unknown_addresses() {
-        let wallet = StoredWallet {
-            version: 1,
-            mnemonic: "test test test test test test test test test test test junk".into(),
-            passphrase: String::new(),
-        };
-        let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
+    fn uncached_indices_and_nonstandard_paths_leave_the_preview_blank() {
         let mut view = custom_view();
-        view.set_cached(summary.clone());
-        assert_eq!(
-            (view.curve, view.index.complete().unwrap()),
-            (Curve::Secp256k1, "0")
-        );
-        for (curve, index, expected) in [
-            (
-                Curve::Secp256k1,
-                "0",
-                "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-            ),
-            (
-                Curve::Secp256k1,
-                "2",
-                "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
-            ),
-            (
-                Curve::Ed25519,
-                "0",
-                "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96",
-            ),
-        ] {
-            view.curve = curve;
-            view.index = index.into();
-            assert_eq!(view.known_address(), Some(expected));
-            let key = derive(&wallet, &view.request().unwrap(), None).unwrap();
-            assert_eq!(key.address, expected);
-        }
         view.curve = Curve::Ed25519;
-        // Beyond the cached range or off the standard path, the key must be read.
-        view.index = (crate::model::CACHED_ACCOUNTS).to_string().into();
-        assert!(view.known_address().is_none());
+        view.set_cached(indexed_summary(""));
+        assert_preview(&mut view, Some("sol0"), Curve::Ed25519, "m/44'/501'/0'/0'");
+        view.index = "10".into();
+        assert_preview(&mut view, None, Curve::Ed25519, "m/44'/501'/10'/0'");
         view.full_path = true;
         view.path = "m/44'/501'/0'/1'".into();
-        assert!(view.known_address().is_none());
-        // Wallets without any cached address stay unknown.
-        view.set_cached(WalletSummary::named("public-test".into()));
+        assert_preview(&mut view, None, Curve::Ed25519, "m/44'/501'/0'/1'");
+        view.set_cached(WalletSummary::named(WALLET.into()));
         view.full_path = false;
         view.index = "0".into();
-        assert!(view.known_address().is_none());
-        // Wallets saved before the index cache still know index 0 from their defaults.
-        let mut legacy = summary;
-        legacy.ethereum_accounts.clear();
-        legacy.solana_accounts.clear();
-        view.set_cached(legacy.clone());
-        view.curve = Curve::Secp256k1;
-        assert_eq!(view.known_address(), legacy.ethereum_address.as_deref());
-        view.curve = Curve::Ed25519;
-        assert_eq!(view.known_address(), legacy.solana_address.as_deref());
-        view.index = "1".into();
-        assert!(view.known_address().is_none());
+        assert_preview(&mut view, None, Curve::Ed25519, "m/44'/501'/0'/0'");
     }
 
     #[test]
@@ -810,53 +828,56 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_cache_replaces_the_derived_address() {
-        let stored = |mnemonic: &str| StoredWallet {
-            version: 1,
-            mnemonic: mnemonic.into(),
-            passphrase: String::new(),
-        };
-        let old = stored("test test test test test test test test test test test junk");
-        let new = stored(
-            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
-        );
+    fn replacing_or_clearing_the_same_wallet_updates_the_remembered_preview() {
         let mut view = custom_view();
         view.index = "12".into();
-        let request = view.request().unwrap();
-        let old_address = derive(&old, &request, None).unwrap().address;
-        let mut summary = WalletSummary::from_wallet("public-test", &old, &[]).unwrap();
-        summary.remember(request.curve, &request.path, &old_address);
-        view.set_cached(summary.clone());
-        assert_eq!(view.known_address(), Some(old_address.as_str()));
-        // The wallet is replaced under the same name and Sync re-derives the cache.
-        let synced =
-            WalletSummary::from_wallet("public-test", &new, &summary.saved_accounts).unwrap();
-        view.set_cached(synced);
-        let new_address = derive(&new, &request, None).unwrap().address;
-        assert_ne!(new_address, old_address);
-        assert_eq!(view.known_address(), Some(new_address.as_str()));
+        let path = "m/44'/60'/0'/0/12";
+        let refreshed = |prefix: &str| {
+            let mut summary = indexed_summary(prefix);
+            summary.remember(Curve::Secp256k1, path, &format!("{prefix}eth12"));
+            summary
+        };
+        for (summary, address) in [
+            (refreshed("old"), Some("oldeth12")),
+            (refreshed("new"), Some("neweth12")),
+            (WalletSummary::named(WALLET.into()), None),
+        ] {
+            view.set_cached(summary);
+            assert_preview(&mut view, address, Curve::Secp256k1, path);
+            assert_snippets(&view, WALLET, "secp256k1", "index", "12");
+        }
     }
 
     #[test]
     fn switching_wallets_clears_the_previous_address_and_inputs() {
-        let mut view = AccountView::default();
-        view.set_cached(WalletSummary::named("first".into()));
+        let mut view = custom_view();
+        view.set_cached(indexed_summary(""));
+        assert_preview(
+            &mut view,
+            Some("eth0"),
+            Curve::Secp256k1,
+            "m/44'/60'/0'/0/0",
+        );
         view.index = "2".into();
-        view.cached.ethereum_address = Some("previous address".into());
+        assert_preview(
+            &mut view,
+            Some("eth2"),
+            Curve::Secp256k1,
+            "m/44'/60'/0'/0/2",
+        );
         view.message = "Address copied.".into();
         view.set_cached(WalletSummary::named("second".into()));
-        assert_eq!(view.request().unwrap().name, "second");
-        assert_eq!(view.index.complete().unwrap(), "0");
-        assert!(view.known_address().is_none());
         assert_eq!(view.message, "");
+        navigate(&mut view, "Custom Derivation Path…");
+        let (output, action) = click(&mut view, "Copy");
+        assert_address(&output, None);
+        assert_copy(action, "second", Curve::Secp256k1, "m/44'/60'/0'/0/0");
     }
 
     #[test]
     fn copy_and_snippets_follow_cached_rows_network_and_remembered_paths() {
         let mut view = AccountView::default();
-        let mut summary = WalletSummary::named("public-test".into());
-        summary.ethereum_accounts = vec!["eth0".into(), "eth1".into(), "eth2".into()];
-        summary.solana_accounts = vec!["sol0".into(), "sol1".into(), "sol2".into()];
+        let mut summary = indexed_summary("");
         // Even a standard Ethereum path stays explicit when selected from Remembered.
         let remembered = "m/44'/60'/0'/0/12";
         summary.remember(Curve::Secp256k1, remembered, "eth12");
@@ -864,53 +885,28 @@ mod tests {
         summary.remember(Curve::Secp256k1, change, "change7");
         view.set_cached(summary);
 
-        let ctx = test_ui::context();
-        let click = |view: &mut AccountView, label: &str| {
-            let screen = || test_ui::screen(560.0, 600.0);
-            let output = test_ui::panel(&ctx, screen(), |ui| {
-                assert!(view.show_section(ui, false).is_none());
-            });
-            let mut input = screen();
-            test_ui::click(&mut input, test_ui::text_rect(&output, label).center());
-            let mut action = None;
-            test_ui::panel(&ctx, input, |ui| action = view.show_section(ui, false));
-            action
-        };
-        let snippets = |view: &AccountView, curve: &str, field: &str, value: &str| {
-            assert!(view.can_snippet());
-            let wallet = &view.cached.name;
-            assert!(view.snippet(Sdk::Node).unwrap().contains(&format!(
-                "name: '{wallet}',\n  curve: '{curve}',\n  {field}: {value},"
-            )));
-            assert!(view.snippet(Sdk::Python).unwrap().ends_with(&format!(
-                "name=\"{wallet}\", curve=\"{curve}\", {field}={value})"
-            )));
-        };
         let copy = |view: &mut AccountView, label: &str, curve, path: &str| {
-            let request = click(view, label).expect("copy request");
-            assert_eq!(request.name, "public-test");
-            assert_eq!(request.curve, curve);
-            assert_eq!(request.path, path);
+            assert_copy(click(view, label).1, WALLET, curve, path);
         };
         copy(&mut view, "Account 2", Curve::Secp256k1, "m/44'/60'/0'/0/2");
-        snippets(&view, "secp256k1", "index", "2");
+        assert_snippets(&view, WALLET, "secp256k1", "index", "2");
 
-        assert!(click(&mut view, "Solana").is_none());
-        snippets(&view, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
-        assert!(click(&mut view, "Show Accounts 0–9 or Custom Path…").is_none());
-        assert!(click(&mut view, "Custom Derivation Path…").is_none());
+        navigate(&mut view, "Solana");
+        assert_snippets(&view, WALLET, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
+        navigate(&mut view, "Show Accounts 0–9 or Custom Path…");
+        navigate(&mut view, "Custom Derivation Path…");
         copy(&mut view, "sol2", Curve::Ed25519, "m/44'/501'/2'/0'");
-        snippets(&view, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
+        assert_snippets(&view, WALLET, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
 
-        assert!(click(&mut view, "Ethereum").is_none());
-        snippets(&view, "secp256k1", "index", "2");
+        navigate(&mut view, "Ethereum");
+        assert_snippets(&view, WALLET, "secp256k1", "index", "2");
         copy(
             &mut view,
             &format!("{remembered} · eth12"),
             Curve::Secp256k1,
             remembered,
         );
-        snippets(&view, "secp256k1", "path", "\"m/44'/60'/0'/0/12\"");
+        assert_snippets(&view, WALLET, "secp256k1", "path", "\"m/44'/60'/0'/0/12\"");
         copy(&mut view, "eth12", Curve::Secp256k1, remembered);
         copy(
             &mut view,
@@ -918,29 +914,30 @@ mod tests {
             Curve::Secp256k1,
             change,
         );
-        snippets(&view, "secp256k1", "path", "\"m/44'/60'/0'/1/7\"");
-        assert!(click(&mut view, "Back to 0–9").is_none());
-        snippets(&view, "secp256k1", "index", "2");
+        assert_snippets(&view, WALLET, "secp256k1", "path", "\"m/44'/60'/0'/1/7\"");
+        navigate(&mut view, "Back to 0–9");
+        assert_snippets(&view, WALLET, "secp256k1", "index", "2");
 
         view.set_cached(WalletSummary::named("other".into()));
-        snippets(&view, "secp256k1", "index", "0");
+        assert_snippets(&view, "other", "secp256k1", "index", "0");
     }
 
     #[test]
-    fn legacy_cache_exposes_custom_path() {
-        let mut legacy = AccountView::default();
-        legacy.set_cached(WalletSummary::named("public-test".into()));
-        legacy.cached.ethereum_address = Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".into());
-        let ctx = test_ui::context();
-        let output = test_ui::panel(&ctx, test_ui::screen(560.0, 240.0), |ui| {
-            theme::group(ui, |ui| legacy.show_cached_rows(ui, false));
-        });
-        let disclosure = test_ui::text_rect(&output, "Custom Derivation Path…");
-        let mut click = test_ui::screen(560.0, 240.0);
-        test_ui::click(&mut click, disclosure.center());
-        test_ui::panel(&ctx, click, |ui| {
-            theme::group(ui, |ui| legacy.show_cached_rows(ui, false));
-        });
-        assert_eq!(legacy.mode, AccountsViewMode::Custom);
+    fn legacy_defaults_preview_only_at_index_zero() {
+        let mut view = AccountView::default();
+        view.set_cached(WalletSummary::named(WALLET.into()));
+        view.cached.ethereum_address = Some("eth0".into());
+        view.cached.solana_address = Some("sol0".into());
+        navigate(&mut view, "Custom Derivation Path…");
+        assert_preview(
+            &mut view,
+            Some("eth0"),
+            Curve::Secp256k1,
+            "m/44'/60'/0'/0/0",
+        );
+        navigate(&mut view, "Solana");
+        assert_preview(&mut view, Some("sol0"), Curve::Ed25519, "m/44'/501'/0'/0'");
+        view.index = "1".into();
+        assert_preview(&mut view, None, Curve::Ed25519, "m/44'/501'/1'/0'");
     }
 }

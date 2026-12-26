@@ -906,9 +906,12 @@ mod tests {
         assert!(summary.validate_and_deduplicate().is_ok());
         assert_eq!(summary.ethereum_accounts.len(), CACHED_ACCOUNTS as usize);
         assert_eq!(summary.solana_accounts.len(), CACHED_ACCOUNTS as usize);
+        let eth2 = request(Curve::Secp256k1, "m/44'/60'/0'/0/2");
+        let expected = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc";
+        assert_eq!(derive(&stored, &eth2, None).unwrap().address, expected);
         assert_eq!(
-            summary.cached_account(Curve::Secp256k1, "m/44'/60'/0'/0/2"),
-            Some("0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc")
+            summary.cached_account(eth2.curve, &eth2.path),
+            Some(expected)
         );
         assert_eq!(
             summary.cached_account(Curve::Ed25519, "m/44'/501'/0'/0'"),

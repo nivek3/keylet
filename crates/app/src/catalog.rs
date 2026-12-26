@@ -534,6 +534,9 @@ impl PreferencesStore {
 }
 
 #[cfg(test)]
+pub(crate) use tests::with_preferences_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1248,27 +1251,32 @@ mod tests {
         fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
+    pub(crate) fn with_preferences_fixture(test: impl FnOnce(&PreferencesStore)) {
+        let dir = fixture_dir();
+        test(&PreferencesStore {
+            path: dir.join("preferences.json"),
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn preferences_store_persists_appearance() {
-        let dir = fixture_dir();
-        let prefs = PreferencesStore {
-            path: dir.join("preferences.json"),
-        };
-        assert_eq!(prefs.load_appearance(), Appearance::System);
-        for (mode, wire) in [
-            (Appearance::Dark, "dark"),
-            (Appearance::Light, "light"),
-            (Appearance::System, "system"),
-        ] {
-            prefs.save_appearance(mode).unwrap();
-            assert_eq!(
-                fs::read_to_string(&prefs.path).unwrap(),
-                format!(r#"{{"appearance":"{wire}"}}"#)
-            );
-            assert_eq!(prefs.load_appearance(), mode);
-        }
-        fs::write(&prefs.path, br#"{"appearance":"dark","extra":true}"#).unwrap();
-        assert_eq!(prefs.load_appearance(), Appearance::System);
-        fs::remove_dir_all(dir).unwrap();
+        with_preferences_fixture(|prefs| {
+            assert_eq!(prefs.load_appearance(), Appearance::System);
+            for (mode, wire) in [
+                (Appearance::Dark, "dark"),
+                (Appearance::Light, "light"),
+                (Appearance::System, "system"),
+            ] {
+                prefs.save_appearance(mode).unwrap();
+                assert_eq!(
+                    fs::read_to_string(&prefs.path).unwrap(),
+                    format!(r#"{{"appearance":"{wire}"}}"#)
+                );
+                assert_eq!(prefs.load_appearance(), mode);
+            }
+            fs::write(&prefs.path, br#"{"appearance":"dark","extra":true}"#).unwrap();
+            assert_eq!(prefs.load_appearance(), Appearance::System);
+        });
     }
 }

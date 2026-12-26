@@ -132,6 +132,7 @@ struct WalletApp {
     vault: Vault,
     stage: Stage,
     appearance: Appearance,
+    appearance_unsaved: bool,
     applied_dark: Option<bool>,
     setup: WalletSetup,
     advanced_details: bool,
@@ -196,6 +197,7 @@ impl WalletApp {
             vault,
             stage: Stage::Welcome,
             appearance,
+            appearance_unsaved: false,
             applied_dark: None,
             setup: WalletSetup::Import,
             advanced_details: false,
@@ -251,8 +253,6 @@ impl WalletApp {
 
     fn set_appearance(&mut self, ctx: &egui::Context, appearance: Appearance) {
         self.appearance = appearance;
-        let _ = PreferencesStore::for_group(&self.vault.group)
-            .and_then(|prefs| prefs.save_appearance(appearance));
         ctx.send_viewport_cmd(ViewportCommand::SetTheme(match appearance {
             Appearance::System => egui::SystemTheme::SystemDefault,
             Appearance::Light => egui::SystemTheme::Light,

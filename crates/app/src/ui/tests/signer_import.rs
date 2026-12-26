@@ -37,11 +37,7 @@ fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
         let output = draw(&mut app, screen(), true);
         test_ui::text_rect(&output, preview);
         assert!(test_ui::text_rect(&output, "Import Signer").right() <= 414.0);
-        for shape in &output.shapes {
-            if let egui::Shape::Text(text) = &shape.shape {
-                assert!(!text.galley.text().contains(&fixture));
-            }
-        }
+        assert!(!labels(&output).any(|label| label.contains(&fixture)));
         ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
         let mut edit = screen();
         edit.events.push(Event::Text("x".into()));

@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
 import { createPublicKey, verify } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { signWithSigner } from 'keylet';
 import { Signature, Transaction, computeAddress, encodeBase58, hashMessage, keccak256, recoverAddress, toUtf8Bytes, verifyMessage } from 'ethers-v6';
+import { helperFixture, macOnly } from './fixture.js';
 import type { SignerPublicKey, SignerSignature } from '../src/index.js';
 
 type NativeRequest = { name: string; payload: string; authTTL?: number };
@@ -18,17 +16,12 @@ type TestBridge = {
 };
 const bridge = createRequire(import.meta.url)('./keylet-test.node') as TestBridge;
 const sign = (request: NativeRequest) => bridge.signWithSignerForTest(request, helper);
-const macOnly = { skip: process.platform !== 'darwin' };
 
 // Public test keys only. Never fund these accounts.
 const hardhatAddress = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
 const packageJson = fileURLToPath(new URL('../package.json', import.meta.url));
-const folder = mkdtempSync(join(tmpdir(), 'keylet-public-signer-'));
-const helper = join(folder, 'signer.mjs');
-// A stand-in for `keylet signer …` that signs with real public test keys.
-writeFileSync(
-  helper,
-  `#!${process.execPath}
+// A stand-in for keylet signer using public test keys.
+const { helper, log } = helperFixture(`
 import { appendFileSync } from 'node:fs';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -47,7 +40,6 @@ const publicInfo = ed
   : { name, curve: 'secp256k1', publicKey: secp.compressedPublicKey };
 if (operation === 'public-key') { console.log(JSON.stringify(publicInfo)); process.exit(0); }
 for await (const line of createInterface({ input: process.stdin })) {
-  appendFileSync(process.argv[1] + '.frames', name + '\\n');
   if (name.startsWith('cancel')) fail('CANCELLED');
   const payload = Buffer.from(JSON.parse(line).payload.slice(2), 'hex');
   if (name.includes('tamper')) payload[0] ^= 1;
@@ -59,15 +51,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     console.log(JSON.stringify({ ...publicInfo, signature: signature.r + signature.s.slice(2), recoveryId: signature.yParity }));
   }
 }
-`
-);
-chmodSync(helper, 0o700);
-const starts = (name: string) =>
-  existsSync(helper + '.starts')
-    ? readFileSync(helper + '.starts', 'utf8')
-        .split('\n')
-        .filter((line) => line.split(' ')[1] === name)
-    : [];
+`);
+const starts = (name: string) => log('starts').filter((line) => line.split(' ')[1] === name);
 const hex = (bytes: Uint8Array) => `0x${Buffer.from(bytes).toString('hex')}`;
 
 test('Ed25519 signer signs raw bytes that verify against the reported Solana address', macOnly, async () => {
@@ -118,9 +103,10 @@ test('app errors and unverifiable signatures end the session; the next call star
     ['tamper-sign', 'INVALID_HELPER_RESPONSE'],
     ['evm-tamper-sign', 'INVALID_HELPER_RESPONSE'],
   ]) {
-    await assert.rejects(sign({ name, payload: digest }), { message: code });
-    await assert.rejects(sign({ name, payload: digest }), { message: code });
-    assert.equal(starts(name).length, 2, name);
+    for (const attempt of [1, 2]) {
+      await assert.rejects(sign({ name, payload: digest }), { message: code });
+      assert.equal(starts(name).length, attempt, name);
+    }
   }
   await assert.rejects(sign({ name: 'evm-short', payload: '0x00' }), { message: 'INVALID_INPUT' });
 });
@@ -135,6 +121,7 @@ test('public key requests return verified public information', macOnly, async ()
 });
 
 test('invalid signer requests fail before launching a helper', macOnly, async () => {
+  const before = log('starts');
   for (const request of [
     { name: 'invalid', payload: '0x' },
     { name: 'invalid', payload: '00' },
@@ -151,7 +138,7 @@ test('invalid signer requests fail before launching a helper', macOnly, async ()
     await assert.rejects(sign(request as never), { message: 'Invalid signer request' });
   }
   await assert.rejects(bridge.getSignerPublicKeyForTest({ name: 'bad\n' }, helper), { message: 'Invalid signer request' });
-  assert.equal(starts('invalid').length, 0);
+  assert.deepEqual(log('starts'), before);
 });
 
 test('signWithSigner accepts a Uint8Array view from another JS context', macOnly, async (t) => {

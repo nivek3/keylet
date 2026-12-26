@@ -1,4 +1,4 @@
-use super::import_form::WORDS;
+use super::import_phrase::{WORDS, import_details};
 use super::*;
 
 #[test]
@@ -8,11 +8,7 @@ fn import_accepts_blank_identifiers_but_rejects_malformed_ones() {
         (Curve::Ed25519, "Ed25519 public key (hex, optional)"),
     ] {
         let ctx = test_ui::context();
-        let mut app = test_app();
-        app.start_wallet_setup(WalletSetup::Import);
-        app.curve = curve;
-        app.path = crate::model::account_path(curve, 0);
-        app.name = "demo".into();
+        let mut app = import_details(curve);
         let screen = || test_ui::screen(440.0, 480.0);
         let draw = |app: &mut WalletApp, input| {
             test_ui::padded_panel(&ctx, input, 16, |ui| app.show_details(ui))
@@ -28,14 +24,11 @@ fn import_accepts_blank_identifiers_but_rejects_malformed_ones() {
         let overlong = format!("0x{}deadbeef", "11".repeat(bytes));
         let mut paste = screen();
         paste.events.push(Event::Paste(overlong.clone()));
-        let out = draw(&mut app, paste);
+        draw(&mut app, paste);
         assert_eq!(app.expected, overlong);
-        let mut click = screen();
-        test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
-        draw(&mut app, click);
-        assert_eq!(app.stage, Stage::Details);
         let padded = format!("0x{}{}", "11".repeat(bytes), " ".repeat(128));
         for (value, stage) in [
+            (overlong.as_str(), Stage::Details),
             (padded.as_str(), Stage::Details),
             ("0x123", Stage::Details),
             ("", Stage::Secrets),
@@ -66,11 +59,7 @@ fn import_checks_supplied_identifiers_before_saving() {
             WalletError::PublicKey,
         ),
     ] {
-        let mut app = test_app();
-        app.start_wallet_setup(WalletSetup::Import);
-        app.curve = curve;
-        app.path = crate::model::account_path(curve, 0);
-        app.name = "demo".into();
+        let mut app = import_details(curve);
         app.no_passphrase = true;
         app.import.paste_phrase(0, Some(WORDS)).unwrap();
         app.prepare_wallet().unwrap();

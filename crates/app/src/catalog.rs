@@ -790,11 +790,8 @@ mod tests {
 
     #[test]
     fn signer_cache_rejects_duplicate_names_and_preserves_unreadable_files() {
-        let dir = fixture_dir();
-        fs::create_dir(&dir).unwrap();
-        let catalog = SignerCatalog {
-            path: dir.join("signers.json"),
-        };
+        let catalog = signer_fixture();
+        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
         for bad in [
             b"invalid json".as_slice(),
             br#"[{"name":"bot"},{"name":"bot"}]"#,
@@ -806,7 +803,7 @@ mod tests {
             assert_eq!(outcome.entries[0].name, "healthy");
             assert_eq!(fs::read(&catalog.path).unwrap(), bad);
         }
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -814,10 +811,7 @@ mod tests {
         use crate::model::{Curve, SignerKey, SignerOrigin};
         use zeroize::Zeroizing;
 
-        let dir = fixture_dir();
-        let catalog = SignerCatalog {
-            path: dir.join("signers.json"),
-        };
+        let catalog = signer_fixture();
         assert_eq!(catalog.load().unwrap(), []);
         let key = SignerKey {
             curve: Curve::Ed25519,
@@ -828,7 +822,7 @@ mod tests {
         assert_eq!(catalog.load().unwrap(), [summary]);
         assert!(catalog.remove_after("sol-bot", |_| Ok(())).unwrap());
         assert_eq!(catalog.load().unwrap(), []);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -836,10 +830,7 @@ mod tests {
         use crate::model::{Curve, SignerKey, SignerOrigin};
         use zeroize::Zeroizing;
 
-        let dir = fixture_dir();
-        let catalog = SignerCatalog {
-            path: dir.join("signers.json"),
-        };
+        let catalog = signer_fixture();
         let key = SignerKey {
             curve: Curve::Ed25519,
             secret: Zeroizing::new([9; 32]),
@@ -892,7 +883,7 @@ mod tests {
         assert!(synced.saved);
         assert_eq!(synced.entries[0].origin, Some(cli_origin));
         assert_eq!(catalog.load().unwrap(), [cli_entry]);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]

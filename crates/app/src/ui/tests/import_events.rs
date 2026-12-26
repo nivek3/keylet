@@ -1,4 +1,4 @@
-use super::import_form::WORDS;
+use super::import_phrase::{WORDS, import_app, queue_paste};
 use super::*;
 
 fn screen() -> egui::RawInput {
@@ -15,21 +15,13 @@ fn draw(app: &mut WalletApp, ctx: &egui::Context, mut raw: egui::RawInput) -> eg
 }
 
 fn form(id: Id) -> (WalletApp, egui::Context) {
-    let mut app = test_app();
-    let ctx = test_ui::context();
-    app.name = "demo".into();
-    app.stage = Stage::Secrets;
+    let (mut app, ctx) = import_app();
     app.import.paste_phrase(0, Some(WORDS)).unwrap();
     app.import.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
     draw(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(id));
     draw(&mut app, &ctx, screen());
     (app, ctx)
-}
-
-fn paste(app: &mut WalletApp, text: &str) {
-    app.clipboard.copy(text).unwrap();
-    assert!(app.clipboard_gate.simulate_command_key("v", 9));
 }
 
 #[test]
@@ -49,12 +41,10 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
         }
         let out = draw(&mut app, &ctx, screen());
         test_ui::text_rect(&out, "This will clear 12 filled fields.");
-        assert!(!out.shapes.iter().any(
-            |s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "test" | "junk" | "fixture"))
-        ));
+        assert!(!labels(&out).any(|s| matches!(s, "test" | "junk" | "fixture")));
         assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
         assert!(app.import.mnemonic.visible_until.is_none());
-        paste(&mut app, WORDS);
+        queue_paste(&mut app, WORDS);
         let mut edit = screen();
         edit.events.push(Event::Text("x".into()));
         edit.events.push(Event::Key {
@@ -93,23 +83,19 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
 #[test]
 fn changed_board_never_displays_or_submits_an_unrequested_value() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
-    paste(&mut app, "today");
+    queue_paste(&mut app, "today");
     app.clipboard.copy("coffee").unwrap();
     let out = draw(&mut app, &ctx, screen());
-    assert!(
-        !out.shapes
-            .iter()
-            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="coffee"))
-    );
+    assert!(!labels(&out).any(|s| s == "coffee"));
     assert_eq!(app.import.phrase().err(), Some(WalletError::Mnemonic));
     assert_eq!(app.import.mnemonic.words[0].as_str(), "test");
 
     let (mut app, ctx) = form(Id::new("passphrase"));
     let mut raw = screen();
-    paste(&mut app, "first");
+    queue_paste(&mut app, "first");
     assert!(!app.clipboard_gate.simulate_key("\t", 48, false));
     test_ui::press(&mut raw, egui::Key::Tab);
-    paste(&mut app, "second");
+    queue_paste(&mut app, "second");
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
     assert!(app.passphrase.is_empty());
@@ -154,13 +140,9 @@ fn focus_and_selection_are_independent_of_frame_boundaries() {
                     raw = screen();
                 }
             }
-            paste(&mut app, "coffee");
+            queue_paste(&mut app, "coffee");
             let out = draw(&mut app, &ctx, raw);
-            assert!(
-                !out.shapes
-                    .iter()
-                    .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="coffee"))
-            );
+            assert!(!labels(&out).any(|s| s == "coffee"));
             draw(&mut app, &ctx, screen());
             assert_eq!(
                 app.passphrase.as_str(),
@@ -186,11 +168,11 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
     draw(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(23)));
     draw(&mut app, &ctx, screen());
-    paste(&mut app, "invalid length");
+    queue_paste(&mut app, "invalid length");
     draw(&mut app, &ctx, screen());
     assert_eq!(app.import.mnemonic.words.len(), 24);
     assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
-    paste(&mut app, WORDS);
+    queue_paste(&mut app, WORDS);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.prepare_wallet().unwrap().mnemonic, WORDS);
     draw(&mut app, &ctx, screen());
@@ -199,7 +181,7 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
         Some(ImportPhrase::id(11))
     );
     let replacement = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    paste(&mut app, replacement);
+    queue_paste(&mut app, replacement);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.prepare_wallet().unwrap().mnemonic, replacement);
 }
@@ -208,7 +190,7 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
 fn click_and_first_character_repair_a_failed_word_in_one_frame() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
     *app.import.mnemonic.words[11] = "jun".into();
-    paste(&mut app, "two words");
+    queue_paste(&mut app, "two words");
     draw(&mut app, &ctx, screen());
     assert!(app.import_blocked());
     let out = draw(&mut app, &ctx, screen());
@@ -235,7 +217,7 @@ fn click_then_tab_chain_starts_from_clicked_cell_without_prior_focus() {
     test_ui::click(&mut raw, test_ui::text_rect(&out, "11").center());
     test_ui::press(&mut raw, egui::Key::Tab);
     test_ui::press(&mut raw, egui::Key::Tab);
-    paste(&mut app, "coffee");
+    queue_paste(&mut app, "coffee");
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
@@ -262,14 +244,14 @@ fn unmatched_native_key_cannot_shift_paste_across_tab() {
     let mut raw = screen();
     assert!(!app.clipboard_gate.simulate_key("\t", 48, false));
     test_ui::press(&mut raw, egui::Key::Tab);
-    paste(&mut app, "coffee");
+    queue_paste(&mut app, "coffee");
     // Only AppKit sees this key-down, as when the input method consumes it.
     assert!(!app.clipboard_gate.simulate_key("", 0, false));
     draw(&mut app, &ctx, raw);
     assert_eq!(app.import.mnemonic.words[11].as_str(), "junk");
     assert!(app.passphrase.is_empty());
     assert!(app.import_blocked());
-    paste(&mut app, "coffee");
+    queue_paste(&mut app, "coffee");
     draw(&mut app, &ctx, screen());
     assert_eq!(app.passphrase.as_str(), "coffee");
     assert!(!app.import_blocked());
@@ -281,12 +263,12 @@ fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     app.import.paste_phrase(0, None).unwrap_err();
     app.import
         .record_passphrase_paste(0, Err(WalletError::Input));
-    paste(&mut app, "queued");
+    queue_paste(&mut app, "queued");
     let mut raw = screen();
     eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
     assert!(app.import.has_pending_input());
 
-    paste(&mut app, "later");
+    queue_paste(&mut app, "later");
     let mut bounce = screen();
     bounce.events = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
     draw(&mut app, &ctx, bounce);

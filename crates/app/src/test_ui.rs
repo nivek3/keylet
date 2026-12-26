@@ -56,6 +56,13 @@ pub(crate) fn press(input: &mut RawInput, key: egui::Key) {
     });
 }
 
+pub(crate) fn labels(out: &FullOutput) -> impl Iterator<Item = &str> {
+    out.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.text()),
+        _ => None,
+    })
+}
+
 pub(crate) fn text_rect(output: &FullOutput, label: &str) -> egui::Rect {
     output
         .shapes

@@ -794,35 +794,41 @@ mod tests {
         }
     }
 
+    fn show_modal(
+        ctx: &egui::Context,
+        [w, h]: [f32; 2],
+        show: impl Fn(&egui::Context) -> Option<Command>,
+    ) -> (egui::FullOutput, impl Fn(egui::Pos2) -> Option<Command>) {
+        let frame = move |click| {
+            let mut input = test_ui::screen(w, h);
+            if let Some(pos) = click {
+                test_ui::click(&mut input, pos);
+            }
+            let mut cmd = None;
+            let out = ctx.run(input, |ctx| cmd = show(ctx));
+            (out, cmd)
+        };
+        // Wait for egui to size and center the modal before clicking.
+        for _ in 0..4 {
+            assert!(frame(None).1.is_none(), "unexpected action before click");
+        }
+        (frame(None).0, move |pos| frame(Some(pos)).1)
+    }
+
     #[test]
     fn export_modal_revealed_keeps_copy_and_done_separate() {
         for (w, h) in [(600., 440.), (920., 640.)] {
             let ctx = test_ui::context();
             let controller = ExportController::new("demo".into(), None);
             let view = KeyView::Revealed(&[b'Z'; 88], now().unwrap() + Duration::from_secs(60));
-            let frame = |click| {
-                let mut raw = test_ui::screen(w, h);
-                if let Some(pos) = click {
-                    test_ui::click(&mut raw, pos);
-                }
-                let mut cmd = None;
-                let out = ctx.run(raw, |ctx| cmd = controller.modal_view(ctx, view));
-                (out, cmd)
-            };
-            for _ in 0..4 {
-                frame(None);
-            }
-            let out = frame(None).0;
+            let (out, click) = show_modal(&ctx, [w, h], |ctx| controller.modal_view(ctx, view));
             let copy = test_ui::text_rect(&out, "Copy Key");
             let done = test_ui::text_rect(&out, "Done");
             assert!(matches!(
-                frame(Some(copy.center())).1,
+                click(copy.center()),
                 Some(Command::Authorize(Action::Copy))
             ));
-            assert!(matches!(
-                frame(Some(done.center())).1,
-                Some(Command::Finish)
-            ));
+            assert!(matches!(click(done.center()), Some(Command::Finish)));
         }
     }
 
@@ -832,19 +838,8 @@ mod tests {
         let controller = ExportController::new("demo".into(), None);
         let deadline = now().unwrap() + Duration::from_secs(60);
         for view in [KeyView::Revealed(&[b'Z'; 88], deadline), KeyView::Masked] {
-            let frame = |pos: Option<egui::Pos2>| {
-                let mut raw = test_ui::screen(600., 440.);
-                if let Some(pos) = pos {
-                    test_ui::click(&mut raw, pos);
-                }
-                let mut cmd = None;
-                let out = ctx.run(raw, |ctx| cmd = controller.modal_view(ctx, view));
-                (out, cmd)
-            };
-            for _ in 0..4 {
-                frame(None);
-            }
-            let out = frame(None).0;
+            let (out, click) =
+                show_modal(&ctx, [600., 440.], |ctx| controller.modal_view(ctx, view));
             let y = match view {
                 KeyView::Revealed(..) => {
                     test_ui::text_rect(&out, "Z").center().y + LINE_HEIGHT / 2.
@@ -855,7 +850,7 @@ mod tests {
                         .y
                 }
             };
-            let cmd = frame(Some(egui::pos2(473., y))).1;
+            let cmd = click(egui::pos2(473., y));
             assert!(matches!(
                 (view, cmd),
                 (KeyView::Revealed(..), Some(Command::Hide))
@@ -876,21 +871,7 @@ mod tests {
                     ..Default::default()
                 };
                 let controller = ExportController::new(info.name.clone(), Some(info));
-                let frame = |click| {
-                    let mut raw = test_ui::screen(w, h);
-                    if let Some(pos) = click {
-                        test_ui::click(&mut raw, pos);
-                    }
-                    let mut cmd = None;
-                    let out = ctx.run(raw, |ctx| {
-                        cmd = controller.modal(ctx);
-                    });
-                    (out, cmd)
-                };
-                for _ in 0..4 {
-                    assert!(frame(None).1.is_none());
-                }
-                let (out, _) = frame(None);
+                let (out, click) = show_modal(&ctx, [w, h], |ctx| controller.modal(ctx));
                 let title = out
                     .shapes
                     .iter()
@@ -927,7 +908,7 @@ mod tests {
                     Some(Action::Copy) => copy.center(),
                     None => cancel.center(),
                 };
-                match (action, frame(Some(pos)).1) {
+                match (action, click(pos)) {
                     (None, Some(Command::Cancel)) => {}
                     (Some(expected), Some(Command::Authorize(actual))) => {
                         assert_eq!(expected, actual);

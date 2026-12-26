@@ -642,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_accounts_show_without_authentication_and_fall_back_to_the_mask() {
+    fn cached_and_derived_accounts_match_public_vectors_and_mask_unknown_addresses() {
         let wallet = StoredWallet {
             version: 1,
             mnemonic: "test test test test test test test test test test test junk".into(),
@@ -651,17 +651,31 @@ mod tests {
         let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
         let mut view = account_view();
         view.set_cached(summary.clone());
-        view.index = "2".into();
-        assert_eq!(
-            view.known_address(),
-            Some("0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc")
-        );
+        assert_eq!((view.curve, view.index.as_str()), (Curve::Secp256k1, "0"));
+        for (curve, index, expected) in [
+            (
+                Curve::Secp256k1,
+                "0",
+                "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+            ),
+            (
+                Curve::Secp256k1,
+                "2",
+                "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+            ),
+            (
+                Curve::Ed25519,
+                "0",
+                "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96",
+            ),
+        ] {
+            view.curve = curve;
+            view.index = index.into();
+            assert_eq!(view.known_address(), Some(expected));
+            let key = derive(&wallet, &view.request().unwrap(), None).unwrap();
+            assert_eq!(key.address, expected);
+        }
         view.curve = Curve::Ed25519;
-        view.index = "0".into();
-        assert_eq!(
-            view.known_address(),
-            Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96")
-        );
         // Beyond the cached range or off the standard path, the key must be read.
         view.index = (crate::model::CACHED_ACCOUNTS).to_string();
         assert!(view.known_address().is_none());
@@ -751,37 +765,6 @@ mod tests {
         assert_eq!(view.index, "0");
         assert!(view.known_address().is_none());
         assert_eq!(view.message, "");
-    }
-
-    #[test]
-    fn displayed_addresses_match_independent_public_vectors() {
-        let wallet = StoredWallet {
-            version: 1,
-            mnemonic: "test test test test test test test test test test test junk".into(),
-            passphrase: String::new(),
-        };
-        let mut view = account_view();
-        assert_eq!(
-            derive(&wallet, &view.request().unwrap(), None)
-                .unwrap()
-                .address,
-            "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
-        );
-        view.index = "2".into();
-        assert_eq!(
-            derive(&wallet, &view.request().unwrap(), None)
-                .unwrap()
-                .address,
-            "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
-        );
-        view.curve = Curve::Ed25519;
-        view.index = "0".into();
-        assert_eq!(
-            derive(&wallet, &view.request().unwrap(), None)
-                .unwrap()
-                .address,
-            "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96"
-        );
     }
 
     #[test]

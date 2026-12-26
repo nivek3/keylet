@@ -803,18 +803,17 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     mod import_events;
-    mod import_form;
-    mod import_grid;
     mod import_identifiers;
     mod import_keyboard;
+    mod import_phrase;
     mod import_recovery;
     mod signer_import;
 
-    use super::phrase::{backup_fields, phrase_actions, recovery_words};
+    use super::phrase::phrase_actions;
     use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
-    use crate::test_ui;
+    use crate::test_ui::{self, labels};
     use eframe::egui::{Id, TextEdit};
 
     #[test]
@@ -936,31 +935,33 @@ mod tests {
 
     #[test]
     fn twelve_backup_fields_and_actions_fit_compact_page() {
-        for width in [272.0, 360.0, 420.0] {
+        let mut app = test_app();
+        app.stage = Stage::Confirm;
+        app.setup = WalletSetup::Create;
+        app.backup_confirmation.shuffle();
+        // The sidebar leaves at least 380 points for the page, including margins.
+        for width in [380., 408., 468.] {
             let ctx = test_ui::context();
-            let mut confirmation = BackupConfirmation::default();
-            confirmation.shuffle();
-            test_ui::padded_panel(&ctx, test_ui::screen(width + 48.0, 360.0), 24, |ui| {
-                let bounds = ui.max_rect();
-                theme::page_header(ui, "Verify backup", None);
-                ui.label("Match each word to its number.");
-                ui.add_space(8.0);
-                let grid = ui.scope(|ui| backup_fields(ui, &mut confirmation));
+            let out = test_ui::padded_panel(
+                &ctx,
+                test_ui::screen(width, 400.),
+                theme::PAGE_MARGIN,
+                |ui| {
+                    let bounds = ui.max_rect();
+                    let page = ui.scope(|ui| app.page_body(ui, &ctx, true)).response.rect;
+                    assert!(bounds.contains_rect(page), "{width} {page:?} {bounds:?}");
+                },
+            );
+            let save = test_ui::text_rect(&out, "Save");
+            for index in 1..=12 {
+                assert!(test_ui::text_rect(&out, &format!("{index:02}")).bottom() < save.top());
+            }
+            for action in ["Skip & save", "Cancel"] {
                 assert!(
-                    bounds.contains_rect(grid.response.rect),
-                    "width={width}, grid={:?}, bounds={bounds:?}",
-                    grid.response.rect
+                    save.y_range()
+                        .contains(test_ui::text_rect(&out, action).center().y)
                 );
-                ui.add_space(16.0);
-                let actions = ui.scope(|ui| {
-                    theme::backup_buttons(ui, Some(theme::Action::secondary("Skip & save")), "Save")
-                });
-                assert!(
-                    bounds.contains_rect(actions.response.rect),
-                    "width={width}, actions={:?}, bounds={bounds:?}",
-                    actions.response.rect
-                );
-            });
+            }
         }
     }
 
@@ -1019,11 +1020,7 @@ mod tests {
                 app.page_content(ui, &ctx, true);
             });
             test_ui::text_rect(&output, title);
-            let contains = |text: &str| {
-                output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(text))
-                })
-            };
+            let contains = |text: &str| labels(&output).any(|label| label.contains(text));
             assert_eq!(
                 contains("Backup complete."),
                 outcome == WalletOutcome::BackupVerified
@@ -1144,69 +1141,48 @@ mod tests {
     }
 
     #[test]
-    fn hiding_phrase_keeps_card_and_actions_in_place() {
-        for width in [260.0, 356.0, 400.0, 560.0, 760.0] {
+    fn recovery_card_fits_and_keeps_its_height_when_hidden() {
+        for width in [260., 356., 360., 400., 452., 560., 760.] {
             for count in [12, 24] {
                 let ctx = test_ui::context();
+                let phrase = "abstract ".repeat(count);
                 let mut height = MIN_RECOVERY_CARD_HEIGHT;
-                let mut actions_top: Option<f32> = None;
-                for revealed in [true, false, true] {
-                    let phrase = "abstract ".repeat(count);
-                    test_ui::padded_panel(&ctx, test_ui::screen(width + 32.0, 900.0), 16, |ui| {
+                for shown in [true, false, true] {
+                    test_ui::padded_panel(&ctx, test_ui::screen(width, 900.), 0, |ui| {
                         let bounds = ui.max_rect();
-                        let card = theme::group(ui, |ui| {
-                            phrase_card(ui, revealed.then_some(phrase.as_str()), height)
-                        })
-                        .inner;
-                        assert!(
-                            bounds.contains_rect(card.rect),
-                            "width={width} count={count} card={:?}",
-                            card.rect
-                        );
-                        if !revealed {
+                        let card = phrase_card(ui, shown.then_some(phrase.as_str()), height).rect;
+                        assert!(bounds.contains_rect(card), "{width} {count} {card:?}");
+                        if height > 0. {
                             assert!(
-                                (card.rect.height() - height).abs() < 0.5,
-                                "hidden card should keep the revealed height"
+                                (card.height() - height).abs() < 0.5,
+                                "{width} {count} {shown}"
                             );
                         }
-                        if revealed {
-                            height = card.rect.height();
-                        }
-                        ui.add_space(14.0);
-                        let actions = ui.scope(|ui| phrase_actions(ui, revealed, false));
-                        let top = actions.response.rect.top();
-                        if let Some(previous) = actions_top {
-                            assert!(
-                                (top - previous).abs() < 0.5,
-                                "width={width} count={count} revealed={revealed}"
-                            );
-                        }
-                        actions_top = Some(top);
+                        height = card.height();
                     });
+                }
+                if width >= 560. && count == 12 {
+                    // Three 32-point rows, two 6-point gaps and 14 points of padding per side.
+                    assert!(height <= 136.5, "{width} {height}");
                 }
             }
         }
     }
 
     fn assert_preview_phrase_notice(output: &egui::FullOutput, height: f32) {
-        for shape in &output.shapes {
-            if let egui::Shape::Text(text) = &shape.shape {
-                let label = text.galley.text();
-                assert!(!matches!(label, "Copy" | "Copied" | "Clear clipboard"));
-                assert!(!label.starts_with("Clipboard clears"));
-            }
+        for label in labels(output) {
+            assert!(!matches!(label, "Copy" | "Copied" | "Clear clipboard"));
+            assert!(!label.starts_with("Clipboard clears"));
         }
         assert!(
             test_ui::text_rect(output, super::phrase::PREVIEW_BACKUP_NOTICE).bottom() <= height
         );
     }
 
-    #[test]
-    fn masked_backup_offers_save_later_without_revealing_words() {
+    fn backup_app(phrase: &str) -> WalletApp {
         let mut app = test_app();
         app.stage = Stage::Reveal;
         app.setup = WalletSetup::Create;
-        let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum buyer";
         app.pending = Some(PendingWallet::new(
             StoredWallet {
                 version: 1,
@@ -1215,35 +1191,37 @@ mod tests {
             },
             app.setup,
         ));
-        for width in [332.0, 392.0, 560.0] {
+        app
+    }
+
+    #[test]
+    fn masked_backup_keeps_controls_in_place_and_requires_focus_to_skip() {
+        for width in [332., 392., 420., 560.] {
+            let mut app = backup_app(import_phrase::WORDS);
             let ctx = test_ui::context();
-            let draw = |app: &mut WalletApp, input, focused| {
-                test_ui::padded_panel(&ctx, input, 16, |ui| app.show_reveal(ui, focused))
+            let draw = |app: &mut WalletApp, click, focused| {
+                let mut input = test_ui::screen(width + 32., 500.);
+                if let Some(pos) = click {
+                    test_ui::click(&mut input, pos);
+                }
+                test_ui::padded_panel(&ctx, input, 16, |ui| app.content(ui, &ctx, focused))
             };
-            let screen = || test_ui::screen(width + 32.0, 500.0);
-            let output = draw(&mut app, screen(), true);
-            let later = test_ui::text_rect(&output, "Skip");
-            let cancel = test_ui::text_rect(&output, "Cancel");
-            let show = test_ui::text_rect(&output, "Show");
-            assert!(
-                later.right() < cancel.left() && show.right() <= width + 16.0,
-                "{width}"
-            );
-            assert!(!output.shapes.iter().any(
-                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("abandon"))
-            ));
-            let mut input = screen();
-            test_ui::click(&mut input, later.center());
-            draw(&mut app, input, false);
+            let masked = draw(&mut app, None, true);
+            let skip = test_ui::text_rect(&masked, "Skip");
+            let cancel = test_ui::text_rect(&masked, "Cancel");
+            let show = test_ui::text_rect(&masked, "Show");
+            assert!(skip.right() < cancel.left() && cancel.right() < show.left());
+            assert!(show.right() <= width + 16., "{width}");
+            assert!((skip.center().y - cancel.center().y).abs() < 1.);
+            assert!((show.center().y - cancel.center().y).abs() < 1.);
+            assert!(!labels(&masked).any(|label| matches!(label, "test" | "junk")));
+            draw(&mut app, Some(skip.center()), false);
             assert_eq!(app.stage, Stage::Reveal);
             assert!(app.pending.as_ref().unwrap().for_save().is_err());
-            let mut input = screen();
-            test_ui::click(&mut input, show.center());
-            draw(&mut app, input, true);
+
+            draw(&mut app, Some(show.center()), true);
             assert_eq!(app.stage, Stage::Backup);
-            let visible = test_ui::padded_panel(&ctx, screen(), 16, |ui| {
-                app.show_backup(ui, &ctx, true);
-            });
+            let visible = draw(&mut app, None, true);
             assert!(
                 test_ui::text_rect(&visible, "Hide")
                     .center()
@@ -1254,32 +1232,25 @@ mod tests {
             let next = test_ui::text_rect(&visible, "Continue");
             assert!((next.center().y - show.center().y).abs() < 0.5);
             if cfg!(feature = "signer-lab") {
-                assert_preview_phrase_notice(&visible, 500.0);
+                assert_preview_phrase_notice(&visible, 500.);
             } else {
                 assert!(test_ui::text_rect(&visible, "Copy").top() > show.bottom());
             }
-            let mut input = screen();
-            test_ui::click(&mut input, show.center());
-            test_ui::padded_panel(&ctx, input, 16, |ui| app.show_backup(ui, &ctx, true));
+            draw(&mut app, Some(show.center()), true);
             assert_eq!(app.stage, Stage::Reveal);
             assert!(!app.clipboard.has_copy());
+            draw(&mut app, None, true);
+            draw(&mut app, Some(show.center()), true);
+            draw(&mut app, None, true);
+            draw(&mut app, Some(next.center()), true);
+            assert_eq!(app.stage, Stage::Confirm);
         }
     }
 
     #[test]
     fn backup_requires_show_again_after_expiry_or_focus_loss() {
         let ctx = test_ui::context();
-        let mut app = test_app();
-        app.stage = Stage::Reveal;
-        app.setup = WalletSetup::Create;
-        app.pending = Some(PendingWallet::new(
-            StoredWallet {
-                version: 1,
-                mnemonic: "test test test test test test test test test test test junk".into(),
-                passphrase: String::new(),
-            },
-            app.setup,
-        ));
+        let mut app = backup_app(import_phrase::WORDS);
         let screen = || test_ui::screen(590., 540.);
         let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
             eframe::App::raw_input_hook(app, &ctx, &mut input);
@@ -1287,11 +1258,7 @@ mod tests {
                 app.content(ui, &ctx, ctx.input(|i| i.focused));
             })
         };
-        let visible = |out: &egui::FullOutput| {
-            out.shapes
-                .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="junk"))
-        };
+        let visible = |out: &egui::FullOutput| labels(out).any(|label| label == "junk");
         for event in ["timeout", "blur", "fast switch"] {
             let masked = draw(&mut app, screen());
             assert!(!visible(&masked));
@@ -1317,41 +1284,6 @@ mod tests {
             assert!(!visible(&draw(&mut app, screen())), "{event}");
             assert_eq!(app.stage, Stage::Reveal);
             assert!(app.pending.as_ref().unwrap().for_save().is_err());
-        }
-    }
-
-    #[test]
-    fn backup_buttons_stay_on_one_row() {
-        for width in [392.0, 420.0, 560.0] {
-            let ctx = test_ui::context();
-            let render = |input| {
-                let mut clicks = None;
-                let output = test_ui::padded_panel(&ctx, input, 16, |ui| {
-                    let bounds = ui.max_rect();
-                    let row = ui.scope(|ui| {
-                        theme::backup_buttons(
-                            ui,
-                            Some(theme::Action::secondary("Copy")),
-                            "Continue",
-                        )
-                    });
-                    assert!(bounds.contains_rect(row.response.rect), "{width}");
-                    clicks = Some(row.inner);
-                });
-                (output, clicks.expect("button row drawn"))
-            };
-            let (output, _) = render(test_ui::screen(width + 32.0, 200.0));
-            let cancel = test_ui::text_rect(&output, "Cancel").center();
-            for label in ["Copy", "Cancel", "Continue"] {
-                let center = test_ui::text_rect(&output, label).center();
-                assert!((center.y - cancel.y).abs() < 1.0, "{label} at {width}");
-                let mut input = test_ui::screen(width + 32.0, 200.0);
-                test_ui::click(&mut input, center);
-                let (_, clicks) = render(input);
-                assert_eq!(clicks.leading, label == "Copy");
-                assert_eq!(clicks.secondary, label == "Cancel");
-                assert_eq!(clicks.default, label == "Continue");
-            }
         }
     }
 
@@ -1393,7 +1325,7 @@ mod tests {
                 app.message.clear();
                 app.revealed.show("example ".repeat(count), Instant::now());
                 let mut out = draw(&mut app, screen());
-                assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                assert!(test_ui::text_rect(&out, "Hide").center().distance(toggle) < 0.5);
                 if count == 24 {
                     let mut scroll = screen();
                     scroll.events.extend([
@@ -1419,7 +1351,7 @@ mod tests {
                     out = draw(&mut app, screen());
                     let clear = test_ui::text_rect(&out, "Clear clipboard");
                     assert!(clear.right() < test_ui::text_rect(&out, "Copied").left());
-                    assert!(test_ui::text_rect(&out, "Hide").contains(toggle));
+                    assert!(test_ui::text_rect(&out, "Hide").center().distance(toggle) < 0.5);
                     assert!(
                         out.shapes.iter().any(|shape| {
                             matches!(&shape.shape, egui::Shape::Text(t)
@@ -1432,23 +1364,29 @@ mod tests {
                 let mut hide = screen();
                 test_ui::click(&mut hide, toggle);
                 draw(&mut app, hide);
-                assert!(test_ui::text_rect(&draw(&mut app, screen()), "Show").contains(toggle));
+                let shown = test_ui::text_rect(&draw(&mut app, screen()), "Show");
+                assert!(shown.center().distance(toggle) < 0.5);
                 app.clipboard.clear();
             }
         }
     }
 
-    #[test]
-    fn search_shows_matching_category_without_leaving_forms() {
-        let ctx = test_ui::context();
+    fn app_with_signers() -> WalletApp {
         let mut app = test_app();
-        app.wallets.push(WalletSummary::named("trading".into()));
         app.signers = ["alpha", "bot"]
             .map(|name| SignerSummary {
                 name: name.into(),
                 ..Default::default()
             })
             .into();
+        app
+    }
+
+    #[test]
+    fn search_shows_matching_category_without_leaving_forms() {
+        let ctx = test_ui::context();
+        let mut app = app_with_signers();
+        app.wallets.push(WalletSummary::named("trading".into()));
         for (query, stage) in [
             ("t", Stage::Wallets),
             ("bot", Stage::Signers),
@@ -1517,37 +1455,6 @@ mod tests {
         reveal.clear();
         assert!(reveal.phrase.is_empty());
         assert!(reveal.visible(now, true).is_none());
-    }
-
-    #[test]
-    fn wide_backup_keeps_three_compact_rows() {
-        let ctx = test_ui::context();
-        test_ui::padded_panel(&ctx, test_ui::screen(560.0, 440.0), 0, |ui| {
-            let card = phrase_card(ui, Some(&"example ".repeat(12)), MIN_RECOVERY_CARD_HEIGHT);
-            // Three 32-point rows, two 6-point gaps and 14 points of padding per side.
-            assert!(card.rect.height() <= 136.5, "{:?}", card.rect);
-        });
-    }
-
-    #[test]
-    fn recovery_grid_fits_twelve_and_twenty_four_words() {
-        for width in [360.0, 400.0, 452.0] {
-            for count in [12, 24] {
-                let ctx = test_ui::context();
-                let raw = test_ui::screen(width + 32.0, 600.0);
-                test_ui::padded_panel(&ctx, raw, 16, |ui| {
-                    let bounds = ui.max_rect();
-                    let grid = ui.scope(|ui| {
-                        recovery_words(ui, &"abstract ".repeat(count), 0.0, theme::INK);
-                    });
-                    assert!(
-                        bounds.contains_rect(grid.response.rect),
-                        "width={width}, count={count}, bounds={bounds:?}, grid={:?}",
-                        grid.response.rect
-                    );
-                });
-            }
-        }
     }
 
     #[test]
@@ -1688,54 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_phrase_page_with_progress_hairline_keeps_actions_stationary() {
-        let ctx = test_ui::context();
-        let mut toggle_centers = Vec::new();
-        for (phrase, remaining) in [
-            (None, None),
-            (
-                Some("abandon amount liar amount expire adjust cage candy arch gather drum buyer"),
-                Some(52_u64),
-            ),
-            (None, None),
-        ] {
-            let output = test_ui::padded_panel(
-                &ctx,
-                test_ui::screen(560.0, 480.0),
-                theme::PAGE_MARGIN,
-                |ui| {
-                    theme::detail_header(ui, theme::ListItem::Wallet("trading"), "Seed Phrase");
-                    ui.add_space(14.0);
-                    theme::group(ui, |ui| {
-                        phrase_card(ui, phrase, MIN_RECOVERY_CARD_HEIGHT);
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                left: 14,
-                                right: 14,
-                                top: 0,
-                                bottom: 10,
-                            })
-                            .show(ui, |ui| {
-                                theme::progress_hairline(ui, remaining, 60);
-                            });
-                    });
-                    theme::footnote(ui, "Anyone with these words can take your funds.");
-                    ui.add_space(14.0);
-                    phrase_actions(ui, phrase.is_some(), false);
-                },
-            );
-            let label = if phrase.is_some() { "Hide" } else { "Show" };
-            toggle_centers.push(test_ui::text_rect(&output, label).center());
-        }
-        assert!(
-            toggle_centers
-                .iter()
-                .all(|pos| pos.distance(toggle_centers[0]) < 0.5),
-            "{toggle_centers:?}"
-        );
-    }
-
-    #[test]
     fn clicking_show_again_hides_instead_of_copying() {
         use super::phrase::PhraseAction;
         for width in [332.0, 560.0, 720.0] {
@@ -1773,23 +1632,17 @@ mod tests {
     }
 
     #[test]
-    fn settings_auth_labels_fit_narrow_window_without_truncation() {
+    fn settings_auth_labels_fit_beside_the_presets() {
         let ctx = test_ui::context();
-        let mut node = String::from("5");
-        let mut signer = String::from("0");
-        let output = test_ui::padded_panel(&ctx, test_ui::screen(400.0, 240.0), 16, |ui| {
-            theme::group(ui, |ui| {
-                theme::form_row(ui, "Node.js", |ui| {
-                    theme::text_field(ui, &mut node, 20, 56.0);
-                });
-                theme::group_separator(ui);
-                theme::form_row(ui, "Signer", |ui| {
-                    theme::text_field(ui, &mut signer, 20, 56.0);
-                });
-            });
+        let mut app = test_app();
+        let out = test_ui::padded_panel(&ctx, test_ui::screen(400., 600.), 16, |ui| {
+            app.show_settings(ui, &ctx);
         });
-        test_ui::text_rect(&output, "Node.js");
-        test_ui::text_rect(&output, "Signer");
+        for (caption, preset) in [("Node.js", "15m"), ("Signer", "1m")] {
+            let label = test_ui::text_rect(&out, caption);
+            let chip = test_ui::text_rect(&out, preset);
+            assert!(label.right() < chip.left() && chip.y_range().contains(label.center().y));
+        }
     }
 
     pub(super) fn test_app() -> WalletApp {
@@ -1826,7 +1679,7 @@ mod tests {
             };
             let initial = draw(&mut app, screen());
             test_ui::text_rect(&initial, "Signers");
-            assert!(!initial.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add Signer…")));
+            assert!(!labels(&initial).any(|label| label == "Add Signer…"));
             let mut click = screen();
             test_ui::click(&mut click, egui::pos2(864.0, 19.0));
             draw(&mut app, click);
@@ -2008,13 +1861,7 @@ mod tests {
                 test_ui::padded_panel(&ctx, input, 16, |ui| app.signer_detail(ui))
             };
             let first = draw(&mut app, screen());
-            let count = |label: &str| {
-                first
-                    .shapes
-                    .iter()
-                    .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
-                    .count()
-            };
+            let count = |label: &str| labels(&first).filter(|&text| text == label).count();
             let sign_only = state == verified(Policy::SignOnly);
             let export = crate::lab::ENABLED && !sign_only;
             assert_eq!(count("Signer · Ed25519 · Random on this Mac"), 1);
@@ -2043,9 +1890,16 @@ mod tests {
         }
     }
 
+    fn click_signer_action(app: &mut WalletApp, ctx: &egui::Context, label: &str) {
+        let mut draw = |input| test_ui::padded_panel(ctx, input, 16, |ui| app.signer_detail(ui));
+        let mut click = test_ui::screen(560., 560.);
+        let out = draw(click.clone());
+        test_ui::click(&mut click, test_ui::text_rect(&out, label).center());
+        draw(click);
+    }
+
     #[test]
     fn signer_delete_requires_cached_public_key_before_confirmation() {
-        let ctx = test_ui::context();
         let mut app = test_app();
         app.stage = Stage::Signers;
         app.signers = vec![SignerSummary {
@@ -2054,15 +1908,8 @@ mod tests {
         }];
         app.selected_signer = Some("unverified-bot".into());
 
-        let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
-            app.signer_detail(ui);
-        });
-        let delete_rect = test_ui::text_rect(&first, "Delete Signer…");
-        let mut click = test_ui::screen(560.0, 560.0);
-        test_ui::click(&mut click, delete_rect.center());
-        test_ui::padded_panel(&ctx, click, 16, |ui| {
-            app.signer_detail(ui);
-        });
+        let ctx = test_ui::context();
+        click_signer_action(&mut app, &ctx, "Delete Signer…");
 
         assert_eq!(app.stage, Stage::Signers);
         assert!(app.signer_view.delete_target.is_none());
@@ -2082,7 +1929,6 @@ mod tests {
     fn opening_source_wallet_clears_mismatched_search_query() {
         use crate::model::SignerOrigin;
 
-        let ctx = test_ui::context();
         let mut app = test_app();
         app.wallets = vec![WalletSummary::named("trading".into())];
         app.signers = vec![SignerSummary {
@@ -2100,15 +1946,7 @@ mod tests {
         app.stage = Stage::Signers;
         app.selected_signer = Some("bot".into());
 
-        let first = test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
-            app.signer_detail(ui);
-        });
-        let open_rect = test_ui::text_rect(&first, "Open");
-        let mut click = test_ui::screen(560.0, 560.0);
-        test_ui::click(&mut click, open_rect.center());
-        test_ui::padded_panel(&ctx, click, 16, |ui| {
-            app.signer_detail(ui);
-        });
+        click_signer_action(&mut app, &test_ui::context(), "Open");
 
         assert_eq!(app.stage, Stage::Wallets);
         assert_eq!(app.search, "");
@@ -2129,27 +1967,7 @@ mod tests {
 
     #[test]
     fn selecting_newly_created_signer_clears_mismatched_search_query() {
-        use crate::model::SignerOrigin;
-
-        let mut app = test_app();
-        app.signers = vec![
-            SignerSummary {
-                state: crate::model::record::State::Cached,
-                name: "alpha".into(),
-                curve: Some(Curve::Ed25519),
-                public_key: Some(format!("0x{}", "22".repeat(32))),
-                address: Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into()),
-                origin: Some(SignerOrigin::Random),
-            },
-            SignerSummary {
-                state: crate::model::record::State::Cached,
-                name: "bot".into(),
-                curve: Some(Curve::Ed25519),
-                public_key: Some(format!("0x{}", "11".repeat(32))),
-                address: Some("oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96".into()),
-                origin: Some(SignerOrigin::Random),
-            },
-        ];
+        let mut app = app_with_signers();
         app.search = "bot".into();
         app.stage = Stage::NewSigner;
         app.selected_signer = Some("bot".into());

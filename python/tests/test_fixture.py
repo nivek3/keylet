@@ -17,7 +17,7 @@ from keylet.keylet import (
 from public_helper import SIGNER_PAYLOAD, SIGNERS, VECTORS
 
 
-class PublicHelperTest(unittest.TestCase):
+class HelperFixture(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -26,6 +26,8 @@ class PublicHelperTest(unittest.TestCase):
         self.helper.write_text(f"#!{sys.executable}\n{script}")
         self.helper.chmod(0o700)
 
+
+class PublicHelperTest(HelperFixture):
     def get_pair(self, name, curve="secp256k1", **selection):
         return _get_key_pair_for_test(
             str(self.helper), name=name, curve=curve, auth_ttl=0, **selection
@@ -88,16 +90,8 @@ class PublicHelperTest(unittest.TestCase):
         self.assertFalse(self.helper.with_suffix(".expired").exists())
 
 
-class PublicSignerTest(unittest.TestCase):
+class PublicSignerTest(HelperFixture):
     DIGEST = hashlib.sha256(SIGNER_PAYLOAD).digest()
-
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        script = Path(__file__).with_name("public_helper.py").read_text()
-        self.helper = Path(folder.name) / "signer"
-        self.helper.write_text(f"#!{sys.executable}\n{script}")
-        self.helper.chmod(0o700)
 
     def sign(self, name, payload, **options):
         return _sign_with_signer_for_test(str(self.helper), name=name, payload=payload, **options)

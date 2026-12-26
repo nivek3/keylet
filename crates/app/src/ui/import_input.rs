@@ -448,7 +448,6 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ui;
     use Command::{Paste, Tab};
     use Field::{Password, Word};
     use egui::Modifiers;
@@ -613,41 +612,5 @@ mod tests {
         queue.clear_events();
         assert!(!queue.has_pending());
         assert_eq!(queue.take_commands(), (vec![], false));
-    }
-
-    #[test]
-    fn only_a_net_edit_or_successful_paste_repairs_each_password() {
-        let mut draft = ImportDraft::default();
-        for i in 0..2 {
-            draft.record_passphrase_paste(i, Err(WalletError::Input));
-        }
-        let mut value = Zeroizing::new("old".into());
-        let ctx = test_ui::context();
-        let screen = || test_ui::screen(460., 200.);
-        let mut draw = |draft: &mut ImportDraft, input| {
-            test_ui::panel(&ctx, input, |ui| {
-                draft.passphrase_field(ui, 0, "Password", &mut value);
-            });
-        };
-        draw(&mut draft, screen());
-        ctx.memory_mut(|m| m.request_focus(Id::new(PASSPHRASE_IDS[0])));
-        let mut replace = screen();
-        replace.events.push(egui::Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        });
-        replace.events.push(egui::Event::Text("old".into()));
-        draw(&mut draft, replace);
-        assert_eq!(draft.failed_passphrases, [true, true]);
-        let mut edit = screen();
-        edit.events.push(egui::Event::Text("x".into()));
-        draw(&mut draft, edit);
-        assert_eq!(draft.failed_passphrases, [false, true]);
-        assert_eq!(draft.ready().err(), Some(WalletError::Input));
-        draft.record_passphrase_paste(1, Ok(()));
-        assert!(draft.ready().is_ok());
     }
 }

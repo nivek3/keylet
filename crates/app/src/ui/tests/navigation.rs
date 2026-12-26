@@ -56,7 +56,7 @@ fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
 
 #[test]
 fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
-    for click_first in [true, false] {
+    for (click_first, extra_click) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut app = backup_app(import_phrase::WORDS);
         app.wallets.push(WalletSummary::named("other".into()));
         let ctx = test_ui::context();
@@ -68,12 +68,20 @@ fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
         };
         let out = draw(&mut app, screen());
         let mut input = screen();
-        test_ui::click(&mut input, test_ui::text_rect(&out, "other").center());
-        let shortcut = test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND);
+        let row = test_ui::text_rect(&out, "other").center();
+        let blank = egui::pos2(100., 600.);
         if click_first {
-            input.events.push(shortcut);
-        } else {
-            input.events.insert(0, shortcut);
+            test_ui::click(&mut input, row);
+        } else if extra_click {
+            test_ui::click(&mut input, blank);
+        }
+        input
+            .events
+            .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND));
+        if !click_first {
+            test_ui::click(&mut input, row);
+        } else if extra_click {
+            test_ui::click(&mut input, blank);
         }
         draw(&mut app, input);
         let out = draw(&mut app, screen());

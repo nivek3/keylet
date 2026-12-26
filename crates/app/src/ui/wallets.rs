@@ -6,13 +6,51 @@ use crate::{
     model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
     theme::{self, ListItem, RowValue},
 };
-use eframe::egui::{self, Align, Frame, Id, Layout, Margin, RichText, ViewportCommand};
+use eframe::egui::{self, Align, Event, Frame, Id, Key, Layout, Margin, RichText, ViewportCommand};
 use std::time::Instant;
 
 pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
+
+fn command_key(event: &Event) -> Option<Key> {
+    match event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.matches_logically(egui::Modifiers::COMMAND) => Some(*key),
+        _ => None,
+    }
+}
+
+fn primary_button_released(event: &Event) -> Option<bool> {
+    match event {
+        Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pressed,
+            ..
+        } => Some(!pressed),
+        _ => None,
+    }
+}
+
+// egui hit-tests the whole pass at the last pointer position. A new click
+// after a shortcut must not redirect a click completed before the shortcut.
+pub(super) fn preserve_draft_click(events: &mut Vec<Event>) {
+    let mut released = false;
+    let mut after_shortcut = false;
+    events.retain(|event| {
+        if let Some(up) = primary_button_released(event) {
+            released = up;
+            return !after_shortcut;
+        }
+        after_shortcut |= released && matches!(command_key(event), Some(Key::N | Key::Comma));
+        !(after_shortcut && matches!(event, Event::PointerMoved(_)))
+    });
+}
 
 fn clear_query(search: &mut String) {
     search.clear();
@@ -605,8 +643,6 @@ impl WalletApp {
     }
 
     fn browser_shortcuts(&mut self, ctx: &egui::Context) -> Option<PendingNavigation> {
-        use egui::{Event, Key, Modifiers, PointerButton};
-
         let draft = self.stage.has_draft();
         let mut find = false;
         let mut settings = false;
@@ -617,27 +653,16 @@ impl WalletApp {
                 // A sidebar row activates on release. Let it request navigation
                 // before a later shortcut can claim the discard prompt.
                 let accept = !draft || !(settings || add_wallet);
-                let key = match event {
-                    Event::PointerButton {
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    } if draft && accept => {
-                        sidebar_first = true;
-                        return true;
-                    }
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.matches_logically(Modifiers::COMMAND) => key,
-                    _ => return true,
-                };
-                match key {
-                    Key::F => find = true,
-                    Key::Comma => settings |= accept,
-                    Key::N => add_wallet |= accept,
+                if draft
+                    && accept
+                    && let Some(released) = primary_button_released(event)
+                {
+                    sidebar_first = released;
+                }
+                match command_key(event) {
+                    Some(Key::F) => find = true,
+                    Some(Key::Comma) => settings |= accept,
+                    Some(Key::N) => add_wallet |= accept,
                     _ => return true,
                 }
                 false

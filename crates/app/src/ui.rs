@@ -657,6 +657,12 @@ impl eframe::App for WalletApp {
             .edits
             .discard_stale_ime(raw, self.stage == Stage::NewSigner);
         self.order_wallet_events(ctx, raw);
+        if self.session == Session::Browse
+            && self.stage.has_draft()
+            && self.pending_navigation.is_none()
+        {
+            wallets::preserve_draft_click(&mut raw.events);
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {

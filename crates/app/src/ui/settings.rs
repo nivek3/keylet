@@ -209,9 +209,23 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Appearance card
-        theme::section(ui, "Appearance");
+    fn show_appearance(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        save: impl FnOnce(&str, Appearance) -> Result<()>,
+    ) {
+        let header = ui.next_widget_position();
+        let retry = if self.appearance_unsaved {
+            theme::section_with_trailing(ui, "Appearance", |ui| {
+                let retry = theme::secondary_compact(ui, "Retry");
+                ui.colored_label(theme::palette(ui).danger_ink, "Temporary. Save failed.");
+                retry.clicked()
+            })
+        } else {
+            theme::section(ui, "Appearance");
+            false
+        };
         let mut next_appearance = self.appearance;
         theme::group(ui, |ui| {
             theme::form_row(ui, "Theme", |ui| {
@@ -227,15 +241,33 @@ impl WalletApp {
                 );
             });
         });
-        if next_appearance != self.appearance {
+        let changed = next_appearance != self.appearance;
+        if changed {
             self.set_appearance(ctx, next_appearance);
         }
+        if changed || retry {
+            self.appearance_unsaved = save(&self.vault.group, next_appearance).is_err();
+            if self.appearance_unsaved {
+                ui.scroll_to_rect(
+                    egui::Rect::from_two_pos(header, ui.next_widget_position()),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn authentication_saved(&mut self) {
+        self.show_wallet_catalogs();
+        self.show_toast("Authentication reuse saved");
+    }
+
+    pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.show_appearance(ui, ctx, |group, appearance| {
+            super::PreferencesStore::for_group(group)?.save_appearance(appearance)
+        });
 
         match self.authentication.show(ui, &self.vault) {
-            Some(Ok(())) => {
-                self.show_wallet_catalogs();
-                self.show_toast("Settings saved");
-            }
+            Some(Ok(())) => self.authentication_saved(),
             Some(Err(message)) => self.message = message,
             None => {}
         }

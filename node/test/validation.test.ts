@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { assertRelease } from './assert-release.mjs';
 import { macOnly } from './fixture.js';
 import { getKeyPair, getSignerPublicKey, signWithSigner } from 'keylet';
 
-test('release addon has no test path override', macOnly, () => {
+test('release addon rejects invalid requests and has no test path overrides', macOnly, async () => {
   const bridge = createRequire(import.meta.url)('../dist/keylet.node');
-  assert.equal('getKeyPairForTest' in bridge, false);
-  assert.equal('signWithSignerForTest' in bridge, false);
-  assert.equal('getSignerPublicKeyForTest' in bridge, false);
+  await assertRelease(bridge, getKeyPair);
+});
+
+for (const method of ['getKeyPairForTest', 'signWithSignerForTest', 'getSignerPublicKeyForTest']) {
+  test(`release check rejects a bridge exposing ${method}`, async () => {
+    await assert.rejects(assertRelease({ [method]: () => {} }, getKeyPair), new RegExp(method));
+  });
+}
+
+test('release check rejects an unexpected error from the supplied public entry point', async () => {
+  const getKeyPair = async () => { throw new Error('Unexpected SDK failure'); };
+  await assert.rejects(assertRelease({}, getKeyPair), /Unexpected SDK failure/);
 });
 
 // Bundle discovery has Rust unit tests; Node checks the public boundary.
@@ -21,7 +31,6 @@ test('Rust bridge rejects invalid public selection before helper discovery', mac
     { curve: 'p256' },
     { curve: null },
     { name: 'bad\n' },
-    { name: '' },
     { helperPath: 'relative' },
     { helperPath: '/tmp/helper' },
     { unknown: true },

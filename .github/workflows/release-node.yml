@@ -116,6 +116,15 @@ jobs:
               assert all(m.isfile() and m.size > 0 for m in members), 'Invalid package file'
           PY
 
+      - name: Get the release check from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-check
+          persist-credentials: false
+          sparse-checkout: node/test/assert-release.mjs
+          sparse-checkout-cone-mode: false
+
       - name: Check installation outside the source checkout
         run: |
           mkdir -p "$RUNNER_TEMP/npm-smoke"
@@ -124,16 +133,13 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/npm-release/*.tgz
           lipo node_modules/keylet/dist/keylet.node -verify_arch arm64
           lipo node_modules/keylet/dist/keylet.node -verify_arch x86_64
+          cp "$GITHUB_WORKSPACE/.release-check/node/test/assert-release.mjs" .
           node --input-type=module <<'JS'
-          import assert from 'node:assert/strict';
           import { createRequire } from 'node:module';
           import { getKeyPair } from 'keylet';
+          import { assertRelease } from './assert-release.mjs';
           const bridge = createRequire(import.meta.url)('./node_modules/keylet/dist/keylet.node');
-          assert.equal('getKeyPairForTest' in bridge, false);
-          await assert.rejects(
-            getKeyPair({ name: '', curve: 'secp256k1' }),
-            { message: 'Invalid wallet selection' },
-          );
+          await assertRelease(bridge, getKeyPair);
           JS
 
       - name: Upload npm package

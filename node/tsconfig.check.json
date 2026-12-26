@@ -2,6 +2,8 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
+    "allowJs": true,
+    "checkJs": true,
     "noEmit": true
   },
   "include": ["src/**/*.ts", "test/**/*.ts", "examples/**/*.ts"]

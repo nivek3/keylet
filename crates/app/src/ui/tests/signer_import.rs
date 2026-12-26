@@ -242,16 +242,17 @@ fn signer_edit_can_switch_twice_in_one_frame() {
     assert!(labels(&out).any(|s| s.contains("Clear or replace")));
 }
 
-#[test]
-fn signer_edit_search_receives_only_the_text_after_the_click() {
-    let ctx = test_ui::context();
+fn screen() -> egui::RawInput {
+    test_ui::screen(960.0, 680.0)
+}
+
+fn signer_window(ctx: &egui::Context) -> impl FnMut(egui::RawInput) -> egui::FullOutput + '_ {
     let mut app = test_app();
     app.start_new_signer();
-    let mut draw = |mut raw: egui::RawInput| {
-        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-        test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true))
+    let mut draw = move |mut raw: egui::RawInput| {
+        eframe::App::raw_input_hook(&mut app, ctx, &mut raw);
+        test_ui::padded_panel(ctx, raw, 0, |ui| app.wallet_browser(ui, ctx, true))
     };
-    let screen = || test_ui::screen(960.0, 680.0);
     let first = draw(screen());
     let mut click = screen();
     test_ui::click(
@@ -259,6 +260,13 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
         test_ui::text_rect(&first, "Import Key").center(),
     );
     draw(click);
+    draw
+}
+
+#[test]
+fn signer_edit_search_receives_only_the_text_after_the_click() {
+    let ctx = test_ui::context();
+    let mut draw = signer_window(&ctx);
     let search = ctx
         .read_response(Id::new("wallet-search"))
         .unwrap()
@@ -321,7 +329,7 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     let out = draw(typing);
     test_ui::text_rect(&out, "findmore");
     test_ui::text_rect(&out, "••••••••");
-    assert_eq!(app.stage, Stage::NewSigner);
+    test_ui::text_rect(&out, "Import Key");
 }
 
 #[test]
@@ -404,20 +412,7 @@ fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
         ("wallet-search", "Random Key", "fixturex"),
     ] {
         let ctx = test_ui::context();
-        let mut app = test_app();
-        app.start_new_signer();
-        let mut draw = |mut raw: egui::RawInput| {
-            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-            test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true))
-        };
-        let screen = || test_ui::screen(960.0, 680.0);
-        let first = draw(screen());
-        let mut click = screen();
-        test_ui::click(
-            &mut click,
-            test_ui::text_rect(&first, "Import Key").center(),
-        );
-        draw(click);
+        let mut draw = signer_window(&ctx);
         ctx.memory_mut(|m| m.request_focus(Id::new(source)));
         let mut compose = screen();
         compose
@@ -456,5 +451,71 @@ fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
             test_ui::text_rect(&out, expected);
             test_ui::text_rect(&out, "•••••");
         }
+    }
+}
+
+#[test]
+fn signer_edit_escape_dismisses_an_empty_search_candidate_before_returning() {
+    for split in [false, true] {
+        let ctx = test_ui::context();
+        let mut draw = signer_window(&ctx);
+        ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+        let mut key = screen();
+        key.events.push(Event::Text("draft".into()));
+        draw(key);
+        ctx.memory_mut(|m| m.request_focus(Id::new("wallet-search")));
+        let mut compose = screen();
+        compose
+            .events
+            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        draw(compose);
+        let mut cancel = screen();
+        cancel.events.push(Event::Ime(Disabled));
+        if split {
+            draw(cancel);
+            cancel = screen();
+        }
+        test_ui::press(&mut cancel, egui::Key::Escape);
+        draw(cancel);
+        test_ui::text_rect(&draw(screen()), "•••••");
+        let mut back = screen();
+        test_ui::press(&mut back, egui::Key::Escape);
+        draw(back);
+        assert!(!labels(&draw(screen())).any(|s| s == "Import Key"));
+    }
+}
+
+#[test]
+fn signer_edit_clearing_search_ends_its_composition_before_a_new_key_commit() {
+    for escape in [false, true] {
+        let ctx = test_ui::context();
+        let mut draw = signer_window(&ctx);
+        ctx.memory_mut(|m| m.request_focus(Id::new("wallet-search")));
+        let mut query = screen();
+        query.events.push(Event::Text("query".into()));
+        draw(query);
+        let mut compose = screen();
+        compose
+            .events
+            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        draw(compose);
+        let mut clear = screen();
+        if escape {
+            test_ui::press(&mut clear, egui::Key::Escape);
+        } else {
+            let bar = ctx
+                .read_response(Id::new("wallet-search-background"))
+                .unwrap()
+                .rect;
+            test_ui::click(&mut clear, bar.right_center() - egui::vec2(16., 0.));
+        }
+        draw(clear);
+        test_ui::text_rect(&draw(screen()), "Search");
+        ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+        let mut commit = screen();
+        commit.events.push(Event::Ime(Commit("fixture".into())));
+        let out = draw(commit);
+        test_ui::text_rect(&out, "Search");
+        test_ui::text_rect(&out, "•••••••");
     }
 }

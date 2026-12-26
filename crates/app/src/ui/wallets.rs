@@ -484,7 +484,8 @@ impl WalletApp {
     }
 
     pub(super) fn clear_search(&mut self) {
-        if !self.search.is_empty() {
+        let composing = self.end_search_composition();
+        if !self.search.is_empty() || composing {
             clear_query(&mut self.search);
             // Navigation can clear the query after the sidebar has rendered.
             self.reset_search_editor = true;
@@ -529,11 +530,14 @@ impl WalletApp {
         });
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
-        let escape = !self.search.is_empty()
+        let had_candidate = self.search_had_candidate(&search);
+        let escape = (had_candidate || !self.search.is_empty())
             && (search.has_focus() || search.lost_focus())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape {
             self.clear_search();
+        } else if search.changed() && self.search.is_empty() {
+            self.end_search_composition();
         }
         if escape || search.changed() {
             self.revealed.clear();

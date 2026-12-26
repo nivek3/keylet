@@ -54,6 +54,7 @@ impl Composition {
 pub(super) struct SignerEdits {
     pub(super) name: Option<Id>,
     composing: Composition,
+    search_candidate: bool,
     pass: Option<u64>,
     edits: Vec<Edit>,
     target: Option<Id>,
@@ -167,6 +168,28 @@ fn committed_text(event: &mut Event) -> Option<&mut String> {
 }
 
 impl WalletApp {
+    // A cancelled preedit and the Escape that dismissed it can be delivered
+    // separately. Remember that search was composing until the user edits
+    // again or leaves search, without keeping the provisional text.
+    pub(in crate::ui) fn search_had_candidate(&mut self, search: &egui::Response) -> bool {
+        let edits = &mut self.signer_view.edits;
+        let previous = edits.search_candidate;
+        edits.search_candidate = search.has_focus()
+            && !search.changed()
+            && (previous || matches!(edits.composing, Composition::Editing(id) if id == search.id));
+        previous
+    }
+
+    pub(in crate::ui) fn end_search_composition(&mut self) -> bool {
+        let edits = &mut self.signer_view.edits;
+        edits.search_candidate = false;
+        if matches!(edits.composing, Composition::Editing(id) if id == Id::new(SEARCH_ID)) {
+            edits.composing = Composition::Idle;
+            return true;
+        }
+        false
+    }
+
     // Even after leaving Import Key, a commit from its old IME session
     // must not reach the new page. A new session belongs to that page.
     pub(in crate::ui) fn discard_stale_signer_ime(&mut self, raw: &mut egui::RawInput) {

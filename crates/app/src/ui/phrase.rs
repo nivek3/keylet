@@ -21,9 +21,6 @@ pub(super) const MIN_RECOVERY_CARD_HEIGHT: f32 = 0.0;
 /// Height the word grid's rows are sized against.
 const WORD_GRID_HEIGHT: f32 = 156.0;
 const WORD_INPUT_LIMIT: usize = 4096;
-// egui limits characters. Keep one extra so a truncated edit always
-// exceeds the byte limit, even when every character is ASCII.
-pub(super) const SECRET_INPUT_LIMIT: usize = crate::model::MAX_SECRET_BYTES + 1;
 const CELL_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 pub(super) struct BackupConfirmation {
@@ -491,12 +488,12 @@ pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Op
 // egui can report a change on a no-op Backspace or a replacement with the
 // original value. Snapshot only on the first mutation of a failed field and
 // compare after the entire edit, including any word splitting.
-struct TrackedSecretBuffer {
-    value: Zeroizing<String>,
+struct TrackedSecretBuffer<T: Zeroize> {
+    value: Zeroizing<T>,
     before: Option<Zeroizing<String>>,
 }
 
-impl TextBuffer for TrackedSecretBuffer {
+impl<T: TextBuffer + Zeroize + 'static> TextBuffer for TrackedSecretBuffer<T> {
     fn type_id(&self) -> std::any::TypeId {
         std::any::TypeId::of::<Self>()
     }
@@ -511,21 +508,23 @@ impl TextBuffer for TrackedSecretBuffer {
 
     fn insert_text(&mut self, text: &str, char_index: usize) -> usize {
         if !text.is_empty() {
-            self.before.get_or_insert_with(|| self.value.clone());
+            self.before
+                .get_or_insert_with(|| Zeroizing::new(self.value.as_str().to_owned()));
         }
         self.value.insert_text(text, char_index)
     }
 
     fn delete_char_range(&mut self, range: std::ops::Range<usize>) {
-        if !range.is_empty() && range.start < self.value.chars().count() {
-            self.before.get_or_insert_with(|| self.value.clone());
+        if !range.is_empty() && range.start < self.value.as_str().chars().count() {
+            self.before
+                .get_or_insert_with(|| Zeroizing::new(self.value.as_str().to_owned()));
         }
         self.value.delete_char_range(range);
     }
 }
 
-pub(super) fn track_secret_edit(
-    value: &mut Zeroizing<String>,
+pub(super) fn track_secret_edit<T: TextBuffer + Zeroize + Default + 'static>(
+    value: &mut Zeroizing<T>,
     failed: bool,
     edit: impl FnOnce(&mut dyn TextBuffer) -> egui::Response,
 ) -> (egui::Response, Option<Zeroizing<String>>) {
@@ -738,7 +737,7 @@ mod tests {
     #[test]
     fn failed_field_snapshots_only_the_first_real_mutation() {
         let mut buffer = TrackedSecretBuffer {
-            value: Zeroizing::new("字a".into()),
+            value: Zeroizing::new(String::from("字a")),
             before: None,
         };
         buffer.delete_previous_char(CCursor::new(0));

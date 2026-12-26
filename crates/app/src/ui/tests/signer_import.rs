@@ -39,21 +39,25 @@ fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
         test_ui::text_rect(&output, preview);
         assert!(test_ui::text_rect(&output, "Import Signer").right() <= 414.0);
         assert!(!labels(&output).any(|label| label.contains(&fixture)));
-        let append_suffix = |app: &mut WalletApp| {
-            ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
-            let mut edit = screen();
-            test_ui::press(&mut edit, egui::Key::End);
-            edit.events.push(Event::Text("x".into()));
-            test_ui::text_rect(
-                &draw(app, edit, true),
-                "Check the private key and selected curve.",
-            );
-        };
-        append_suffix(&mut app);
+        ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+        let mut edit = screen();
+        test_ui::press(&mut edit, egui::Key::End);
+        edit.events.push(Event::Text("xy".into()));
+        test_ui::press(&mut edit, egui::Key::Backspace);
+        test_ui::text_rect(
+            &draw(&mut app, edit, true),
+            "Check the private key and selected curve.",
+        );
+
         let mut correct = screen();
         test_ui::press(&mut correct, egui::Key::Backspace);
         test_ui::text_rect(&draw(&mut app, correct, true), preview);
-        append_suffix(&mut app);
+        let mut large = screen();
+        large.events.push(Event::Text("界".repeat(10000)));
+        test_ui::press(&mut large, egui::Key::Backspace);
+        let invalid = draw(&mut app, large, true);
+        assert!(!labels(&invalid).any(|label| label == preview));
+        assert!(labels(&invalid).any(|label| label.contains("Clear or replace")));
         click(&mut app, "Paste");
         test_ui::text_rect(&draw(&mut app, screen(), true), preview);
         draw(&mut app, screen(), false);

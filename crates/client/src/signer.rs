@@ -302,7 +302,7 @@ fn sign_with(
         HelperProcess::spawn(&mut command, &cancelled)?
     };
     process.write_line(&json!({ "payload": encode_hex(&payload) }), &cancelled)?;
-    let (line, err) = process.read_line(Reply::Signer, TIMEOUT, cancelled)?;
+    let (line, err) = process.read_line(Reply::SignerSession, TIMEOUT, cancelled)?;
     let signature = parse_signature(&key.name, &payload, &line, &err)?;
     if pool.can_retain(ttl) {
         lease.session = Some(Session {
@@ -556,16 +556,21 @@ mod tests {
 
     #[test]
     fn cancelling_during_discovery_prevents_launch() {
-        let cancelled = std::cell::Cell::new(false);
-        let result = public_key_with(
-            &json!({"name": "sol"}),
-            || {
-                cancelled.set(true);
-                Ok(PathBuf::from("/dev/null/not-an-executable"))
-            },
-            || cancelled.get(),
-        );
-        assert_eq!(result.err(), Some(WalletError::Cancelled.into()));
+        for discovery in [
+            Ok(PathBuf::from("/dev/null/not-an-executable")),
+            Err(ClientError::AppNotFound),
+        ] {
+            let cancelled = std::cell::Cell::new(false);
+            let result = public_key_with(
+                &json!({"name": "sol"}),
+                || {
+                    cancelled.set(true);
+                    discovery
+                },
+                || cancelled.get(),
+            );
+            assert_eq!(result.err(), Some(WalletError::Cancelled.into()));
+        }
     }
 
     #[test]
@@ -931,7 +936,7 @@ done"#
             "printf '%1025d' 0 >&2",
         ] {
             assert_eq!(
-                shell(script).read_line(Reply::Signer, Duration::from_secs(2), || false),
+                shell(script).read_line(Reply::SignerSession, Duration::from_secs(2), || false),
                 Err(InvalidHelperResponse)
             );
         }
@@ -954,13 +959,13 @@ done"#
         let mut process = shell("/bin/sleep 2");
         assert_eq!(
             process
-                .read_line(Reply::Signer, Duration::from_millis(40), || false)
+                .read_line(Reply::SignerSession, Duration::from_millis(40), || false)
                 .err(),
             Some(ClientError::AuthenticationTimeout)
         );
         assert_eq!(
             process
-                .read_line(Reply::Signer, Duration::from_secs(5), || true)
+                .read_line(Reply::SignerSession, Duration::from_secs(5), || true)
                 .err(),
             Some(ClientError::Wallet(WalletError::Cancelled))
         );

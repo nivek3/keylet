@@ -74,7 +74,7 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> BridgeRe
 
 /// Only the wallet protocol has a separate, private, fixed-length channel.
 pub(super) enum Reply<'a> {
-    Signer,
+    SignerSession,
     PublicKey,
     Wallet {
         socket: &'a mut UnixStream,
@@ -138,7 +138,7 @@ impl HelperProcess {
     ) -> BridgeResult<(Vec<u8>, Vec<u8>)> {
         let (limit, interval_ms) = match reply {
             Reply::Wallet { .. } => (2_048, 10),
-            Reply::Signer | Reply::PublicKey => (4_096, 5),
+            Reply::SignerSession | Reply::PublicKey => (4_096, 5),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let deadline = Instant::now() + timeout;
@@ -146,7 +146,7 @@ impl HelperProcess {
             check_cancelled(&cancelled)?;
             let key_done = match &mut reply {
                 Reply::Wallet { socket, key } => drain(*socket, key, 32)?,
-                Reply::Signer | Reply::PublicKey => true,
+                Reply::SignerSession | Reply::PublicKey => true,
             };
             let stdout = self.0.stdout.as_mut().ok_or(WalletError::Transport)?;
             let stderr = self.0.stderr.as_mut().ok_or(WalletError::Transport)?;
@@ -156,7 +156,7 @@ impl HelperProcess {
                 Reply::Wallet { key, .. } if key.len() == 32 && out.last() == Some(&b'\n') => {
                     return Ok((out, err));
                 }
-                Reply::Signer if out.contains(&b'\n') => break,
+                Reply::SignerSession if out.contains(&b'\n') => break,
                 _ => {}
             }
             if let Some(status) = self.0.try_wait().map_err(|_| WalletError::Transport)?

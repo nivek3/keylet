@@ -535,7 +535,7 @@ impl WalletApp {
         }
         if !matches!(
             self.stage,
-            Stage::Fatal | Stage::Wallets | Stage::Signers | Stage::ViewPhrase
+            Stage::Fatal | Stage::Wallets | Stage::Signers | Stage::Settings | Stage::ViewPhrase
         ) && !self.message.is_empty()
         {
             let p = theme::palette(ui);
@@ -552,7 +552,17 @@ impl WalletApp {
 
     fn page_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
         let p = theme::palette(ui);
-        if matches!(self.stage, Stage::Wallets | Stage::Signers) && !self.message.is_empty() {
+        // Keep the error in the title row so Save stays visible at the minimum window size.
+        if self.stage == Stage::Settings && !self.message.is_empty() {
+            ui.horizontal(|ui| {
+                ui.heading(self.title());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.message).color(p.danger_ink)).wrap(),
+                );
+            });
+            ui.add_space(4.0);
+        } else if matches!(self.stage, Stage::Wallets | Stage::Signers) && !self.message.is_empty()
+        {
             ui.colored_label(p.danger_ink, &self.message);
             ui.add_space(8.0);
         }
@@ -584,7 +594,8 @@ impl WalletApp {
                         | Stage::ViewPhrase
                         | Stage::Delete
                         | Stage::DeleteSigner
-                ) {
+                ) && (self.stage != Stage::Settings || self.message.is_empty())
+                {
                     let wallet = match self.stage {
                         Stage::Success(_) => Some(self.name.as_str()),
                         Stage::Secrets if self.session == Session::Import => {

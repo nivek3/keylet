@@ -169,3 +169,43 @@ fn non_minute_seconds_are_never_rounded_into_a_valid_draft() {
     assert_eq!(auth.signer_minutes, "0");
     assert_eq!(auth.session_label(), "Ask every time");
 }
+
+#[test]
+fn settings_errors_and_save_are_visible_at_minimum_window_size() {
+    let check = |app: &mut WalletApp| {
+        let ctx = test_ui::context();
+        let input = test_ui::screen(660., 440.);
+        let window = input.screen_rect.unwrap();
+        let output = test_ui::padded_panel(&ctx, input, 0, |ui| {
+            app.wallet_browser(ui, &ctx, true);
+        });
+        for label in ["Settings", app.message.as_str(), "Save"] {
+            assert_eq!(
+                test_ui::labels(&output).filter(|&t| t == label).count(),
+                1,
+                "{label}"
+            );
+            assert!(
+                window.contains_rect(test_ui::text_rect(&output, label)),
+                "{label}"
+            );
+        }
+    };
+
+    let mut app = crate::ui::tests::test_app();
+    app.stage = Stage::Settings;
+    let mut store = Store::new();
+    for signer in [Err(WalletError::Settings), Ok(61)] {
+        store.signer = signer;
+        app.message = app.authentication.open(&store);
+        check(&mut app);
+    }
+
+    app.message = app.authentication.save(&store).unwrap_err();
+    check(&mut app);
+    store.signer = Ok(300);
+    store.fail = Some("signer");
+    app.authentication.open(&store);
+    app.message = app.authentication.save(&store).unwrap_err();
+    check(&mut app);
+}

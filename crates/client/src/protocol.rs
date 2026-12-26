@@ -19,7 +19,9 @@ pub(super) fn reply<T: DeserializeOwned>(line: &[u8], err: &[u8]) -> BridgeResul
     if !err.iter().all(u8::is_ascii_whitespace) || !line.trim_ascii_start().starts_with(b"{") {
         return Err(ClientError::InvalidHelperResponse);
     }
-    serde_json::from_slice(line).map_err(|_| ClientError::InvalidHelperResponse)
+    // Validate the entire frame, including strings in fields Serde skips.
+    let text = std::str::from_utf8(line).map_err(|_| ClientError::InvalidHelperResponse)?;
+    serde_json::from_str(text).map_err(|_| ClientError::InvalidHelperResponse)
 }
 
 // With serde(default), a missing field is None. Present values must decode as T.

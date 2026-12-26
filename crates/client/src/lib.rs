@@ -395,6 +395,18 @@ mod tests {
     }
 
     #[test]
+    fn wallet_reply_validates_utf8_in_unknown_fields() {
+        let mut line =
+            br#"{"name":"test","curve":"ed25519","path":"m/0'","publicKey":"0x00","extra":"x"}"#
+                .to_vec();
+        let decode = |bytes: &[u8]| protocol::reply::<KeyPairReply>(bytes, b"");
+        assert!(decode(&line).is_ok());
+        let last = line.len() - 3;
+        line[last] = 0xff;
+        assert_eq!(decode(&line).err(), Some(InvalidHelperResponse));
+    }
+
+    #[test]
     fn keypair_response_rejects_metadata_and_key_mismatches() {
         // RFC 8032 public test vector, never use for funds.
         let key = wallet_crypto::decode_hex(

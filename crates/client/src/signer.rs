@@ -20,7 +20,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio},
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{Condvar, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -81,10 +81,19 @@ struct Session {
     last_used: Instant,
 }
 
+impl Session {
+    fn remaining(&self, key: &SessionKey, now: Instant) -> Option<Duration> {
+        Some(Duration::from_secs(key.ttl?).saturating_sub(now.duration_since(self.last_used)))
+    }
+}
+
+type Slots = HashMap<SessionKey, Option<Session>>;
+
 // A present key with no session reserves a slot while a caller uses or closes its helper.
 #[derive(Default)]
 struct SessionPool {
-    slots: Mutex<HashMap<SessionKey, Option<Session>>>,
+    slots: Mutex<Slots>,
+    timer_started: OnceLock<bool>,
     available: Condvar,
 }
 
@@ -113,22 +122,15 @@ impl Drop for SessionLease<'_> {
 }
 
 /// Prefer a dead or expired idle helper. Otherwise make room with the oldest idle helper.
-fn idle_session_to_close(
-    slots: &mut HashMap<SessionKey, Option<Session>>,
-    key: &SessionKey,
-) -> Option<SessionKey> {
+fn idle_session_to_close(slots: &mut Slots, key: &SessionKey) -> Option<SessionKey> {
     let now = Instant::now();
     let needs_room = slots.len() >= MAX_SESSIONS && !slots.contains_key(key);
     let mut oldest = None;
     for (other, slot) in slots {
         let Some(session) = slot else { continue };
-        if other == key {
-            continue;
-        }
+        // Check the requested key too, even if the timer has not run yet.
         if !matches!(session.process.child.try_wait(), Ok(None))
-            || other
-                .ttl
-                .is_some_and(|ttl| now.duration_since(session.last_used) > Duration::from_secs(ttl))
+            || session.remaining(other, now) == Some(Duration::ZERO)
         {
             return Some(other.clone());
         }
@@ -140,6 +142,62 @@ fn idle_session_to_close(
 }
 
 impl SessionPool {
+    // A single timer serves all explicitly capped sessions. If it cannot
+    // start, close the helper after signing instead of caching it indefinitely.
+    fn can_retain(&'static self, ttl: Option<u64>) -> bool {
+        match ttl {
+            None => true,
+            Some(0) => false,
+            Some(_) => *self.timer_started.get_or_init(|| {
+                thread::Builder::new()
+                    .name("keylet-signer-expiry".into())
+                    .spawn(move || self.expire_idle())
+                    .is_ok()
+            }),
+        }
+    }
+
+    fn expire_idle(&self) {
+        loop {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let next = slots
+                .iter()
+                .filter_map(|(key, slot)| Some((slot.as_ref()?.remaining(key, now)?, key)))
+                .min_by_key(|(remaining, _)| *remaining);
+            match next {
+                Some((Duration::ZERO, key)) => {
+                    let key = key.clone();
+                    self.close(slots, &key);
+                }
+                Some((wait, _)) => {
+                    // Large SDK TTLs can exceed the platform's timed wait range.
+                    drop(
+                        self.available
+                            .wait_timeout(slots, wait.min(Duration::from_hours(24))),
+                    );
+                }
+                None => drop(self.available.wait(slots)),
+            }
+        }
+    }
+
+    fn close(&self, mut slots: MutexGuard<'_, Slots>, key: &SessionKey) {
+        let session = slots.get_mut(key).and_then(Option::take);
+        drop(slots);
+        // Keep the slot reserved until the child has been reaped outside the lock.
+        let closing = SessionLease {
+            pool: self,
+            key,
+            session: None,
+        };
+        drop(session);
+        drop(closing);
+    }
+
     fn checkout<'a>(
         &'a self,
         key: &'a SessionKey,
@@ -151,16 +209,7 @@ impl SessionPool {
             }
             let mut slots = self.slots.lock().map_err(|_| WalletError::Keychain)?;
             if let Some(retire) = idle_session_to_close(&mut slots, key) {
-                let session = slots.get_mut(&retire).and_then(Option::take);
-                drop(slots);
-                // Count this helper against the limit until its child has been reaped.
-                let closing = SessionLease {
-                    pool: self,
-                    key: &retire,
-                    session: None,
-                };
-                drop(session);
-                drop(closing);
+                self.close(slots, &retire);
                 continue;
             }
             let has_room = slots.len() < MAX_SESSIONS;
@@ -290,21 +339,9 @@ fn sign_with(
         name,
         ttl,
     };
-    let mut lease = SESSIONS
-        .get_or_init(SessionPool::default)
-        .checkout(&key, &cancelled)?;
-    let mut cached = lease.session.take();
-    if let Some(session) = &mut cached
-        && session
-            .process
-            .child
-            .try_wait()
-            .map_err(|_| WalletError::Transport)?
-            .is_some()
-    {
-        cached = None;
-    }
-    let mut process = if let Some(session) = cached {
+    let pool = SESSIONS.get_or_init(SessionPool::default);
+    let mut lease = pool.checkout(&key, &cancelled)?;
+    let mut process = if let Some(session) = lease.session.take() {
         session.process
     } else {
         let mut args = vec!["signer".to_owned(), "session".to_owned(), key.name.clone()];
@@ -317,10 +354,12 @@ fn sign_with(
     process.write_line(&frame.to_string())?;
     let (line, err) = process.read_line(TIMEOUT, &cancelled)?;
     let signature = parse_signature(&key.name, &payload, &line, &err)?;
-    lease.session = Some(Session {
-        process,
-        last_used: Instant::now(),
-    });
+    if pool.can_retain(ttl) {
+        lease.session = Some(Session {
+            process,
+            last_used: Instant::now(),
+        });
+    }
     Ok(signature)
 }
 
@@ -861,9 +900,17 @@ done"#
 
         // A session idle longer than its authTTL can no longer skip a prompt.
         sign(1).unwrap();
-        thread::sleep(Duration::from_millis(1100));
-        sign(1000).unwrap();
-        assert!(!helper_sessions(&helper).contains(&Some(1)));
+        // No other request should be necessary to close an idle helper.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while helper_sessions(&helper).contains(&Some(1)) {
+            assert!(Instant::now() < deadline, "idle helper was never reaped");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let before = starts();
+        sign(1).unwrap();
+        assert_eq!(starts(), before + 1);
+        sign(0).unwrap();
+        assert!(!helper_sessions(&helper).contains(&Some(0)));
         assert!(helper_sessions(&helper).contains(&Some(1000)));
         fs::remove_dir_all(root).unwrap();
     }

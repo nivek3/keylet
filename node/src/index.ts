@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
+import { isUint8Array } from 'node:util/types';
 import { isMainThread } from 'node:worker_threads';
 
 export type Hex = `0x${string}`;
@@ -91,7 +92,7 @@ export async function getKeyPair(selection: WalletSelection): Promise<KeyPair> {
 }
 
 function payloadHex(payload: unknown): unknown {
-  return payload instanceof Uint8Array ? `0x${Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('hex')}` : payload;
+  return isUint8Array(payload) ? `0x${Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('hex')}` : payload;
 }
 
 /**

@@ -72,6 +72,11 @@ struct SessionRequest {
 }
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<u8>> {
+    // Serde also accepts positional arrays for structs. Require a JSON object,
+    // retaining the derived deserializer's duplicate and unknown field checks.
+    if !frame.trim_ascii_start().starts_with(b"{") {
+        return Err(WalletError::Input);
+    }
     let request: SessionRequest = serde_json::from_slice(frame).map_err(|_| WalletError::Input)?;
     let payload = decode_hex(&request.payload).ok_or(WalletError::Input)?;
     if payload.is_empty() || payload.len() > MAX_SIGNER_PAYLOAD_BYTES {
@@ -486,6 +491,9 @@ mod tests {
         );
         for invalid in [
             &br#"{"payload":"0x"}"#[..],
+            br#"["0x01"]"#,
+            br#"  ["0x01"]"#,
+            br#"{"payload":"0x01","payload":"0x02"}"#,
             br#"{"payload":"00ff"}"#,
             br#"{"payload":"0x0ff"}"#,
             br#"{"payload":"0xzz"}"#,

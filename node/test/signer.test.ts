@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { signWithSigner } from 'keylet';
 import { Signature, Transaction, computeAddress, encodeBase58, hashMessage, keccak256, recoverAddress, toUtf8Bytes, verifyMessage } from 'ethers-v6';
 import type { SignerPublicKey, SignerSignature } from '../src/index.js';
 
@@ -150,4 +152,17 @@ test('invalid signer requests fail before launching a helper', macOnly, async ()
   }
   await assert.rejects(bridge.getSignerPublicKeyForTest({ name: 'bad\n' }, helper), { message: 'Invalid signer request' });
   assert.equal(starts('invalid').length, 0);
+});
+
+test('signWithSigner accepts a Uint8Array view from another JS context', macOnly, async (t) => {
+  const native = createRequire(import.meta.url)('../dist/keylet.node');
+  t.mock.method(native, 'signWithSigner', sign);
+  const payload = runInNewContext('Uint8Array.of(9, 42, 43, 8).subarray(1, 3)');
+  const name = 'sol-realm';
+  const expected = await sign({ name, payload: '0x2a2b' });
+  assert.deepEqual(await signWithSigner({ name, payload }), expected);
+  assert.deepEqual(await signWithSigner({ name, payload: Buffer.from([42, 43]) }), expected);
+  await assert.rejects(signWithSigner({ name, payload: runInNewContext('Uint16Array.of(42)') }), {
+    message: 'Invalid signer request',
+  });
 });

@@ -39,14 +39,18 @@ elif tool == "cargo":
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(target + "\\n")
 elif tool == "lipo":
+    created = pathlib.Path(__file__).with_name("lipo-output")
     if args[0] == "-create":
         fail_if_requested("create")
-        pathlib.Path(args[-1]).write_text("".join(pathlib.Path(p).read_text() for p in args[1:args.index("-output")]))
+        output = pathlib.Path(args[-1])
+        output.write_text("".join(pathlib.Path(p).read_text() for p in args[1:args.index("-output")]))
+        created.write_text(str(output.resolve()))
     else:
         assert len(args) == 3 and args[1] == "-verify_arch" and args[2] in ("arm64", "x86_64")
+        output = pathlib.Path(args[0])
+        assert output.samefile(created.read_text())
+        assert set(output.read_text().splitlines()) == {"aarch64-apple-darwin", "x86_64-apple-darwin"}
         fail_if_requested(f"verify {args[2]}")
-        target = "aarch64" if args[2] == "arm64" else "x86_64"
-        assert f"{target}-apple-darwin" in pathlib.Path(args[0]).read_text().splitlines()
 elif tool == "codesign":
     fail_if_requested("codesign")
     assert args[:3] == ["--force", "--sign", "-"]

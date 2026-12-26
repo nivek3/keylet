@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     TextStyle, Ui,
 };
-pub(crate) use public_input::PublicInput;
+pub(crate) use public_input::{PublicInput, ordered_editor};
 
 /// Visual theme mode for the Keylet window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1159,7 +1159,9 @@ pub fn text_field(ui: &mut Ui, value: &mut PublicInput, width: f32) -> egui::Res
     let width = width.min(ui.available_width() - chrome).max(40.0);
     let field = frame.show(ui, |ui| {
         ui.set_width(width);
-        with_ime_commits(ui, |ui| value.edit(ui))
+        ordered_editor(ui, ui.next_auto_id(), |ui| {
+            with_ime_commits(ui, |ui| value.edit(ui))
+        })
     });
     if value.complete().is_err() {
         let p = palette(ui);

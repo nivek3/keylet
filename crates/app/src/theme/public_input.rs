@@ -1,5 +1,8 @@
 use crate::model::{Result, WalletError};
-use eframe::egui::{self, Key, TextBuffer, TextEdit, Ui, text_edit::TextEditState};
+use eframe::egui::{
+    self, Event, FocusDirection, Key, PointerButton, TextBuffer, TextEdit, Ui,
+    text_edit::TextEditState,
+};
 
 // Editing room for correcting a paste. Domain limits still apply on submission.
 const EDIT_BYTES: usize = 1024;
@@ -116,4 +119,108 @@ impl TextBuffer for PublicInput {
         // Undo/redo during recovery must leave the restored prefix incomplete.
         text.clone_into(&mut self.text);
     }
+}
+
+enum Departure {
+    Click(egui::Pos2),
+    Tab,
+    Backtab,
+}
+
+fn departure(events: &[Event]) -> Option<(usize, Departure)> {
+    let mut editing = false;
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            Event::PointerButton {
+                pressed: true,
+                button: PointerButton::Primary,
+                pos,
+                ..
+            } => {
+                return editing.then_some((index, Departure::Click(*pos)));
+            }
+            Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let tab = if modifiers.shift {
+                    Departure::Backtab
+                } else {
+                    Departure::Tab
+                };
+                return editing.then_some((index, tab));
+            }
+            Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::Copy
+            | Event::Ime(egui::ImeEvent::Commit(_))
+            | Event::Key { pressed: true, .. } => editing = true,
+            _ => {}
+        }
+    }
+    None
+}
+
+// TextEdit normally sees the final pointer/focus state and the entire pass.
+// Finish the outgoing field's edits before navigation, even if egui already
+// gave focus to an incoming field drawn earlier. Never queue an action.
+pub(crate) fn ordered_editor(
+    ui: &mut Ui,
+    id: egui::Id,
+    draw: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
+    let Some((index, leave)) = ui.input(|input| departure(&input.events)) else {
+        return draw(ui);
+    };
+    let (outgoing, focus) = ui.memory(|m| (m.had_focus_last_frame(id), m.focused()));
+    if !outgoing {
+        // Hide only the prefix while rendering the potential destination.
+        let prefix = ui.input_mut(|i| i.events.drain(..index).collect::<Vec<_>>());
+        let result = draw(ui);
+        ui.input_mut(|i| {
+            i.events.splice(..0, prefix);
+        });
+        return result;
+    }
+
+    let pointer = match leave {
+        Departure::Click(pos) => {
+            if ui
+                .ctx()
+                .read_response(id)
+                .is_some_and(|r| r.interact_rect.contains(pos))
+            {
+                return draw(ui);
+            }
+            Some(ui.input_mut(|i| std::mem::take(&mut i.pointer)))
+        }
+        Departure::Tab => {
+            ui.memory_mut(|m| m.move_focus(FocusDirection::None));
+            None
+        }
+        // egui already defers backward navigation to the next pass.
+        Departure::Backtab => None,
+    };
+    let mut tail = ui.input_mut(|i| i.events.split_off(index));
+    ui.memory_mut(|m| m.request_focus(id));
+    let result = draw(ui);
+    ui.input_mut(|i| i.events.append(&mut tail));
+    if let Some(pointer) = pointer {
+        ui.input_mut(|i| i.pointer = pointer);
+        ui.memory_mut(|m| {
+            m.surrender_focus(id);
+            if let Some(restore) = focus.filter(|old| *old != id) {
+                m.request_focus(restore);
+            }
+        });
+    } else if matches!(leave, Departure::Tab) {
+        ui.memory_mut(|m| {
+            m.move_focus(FocusDirection::Next);
+            m.interested_in_focus(id, ui.layer_id());
+        });
+    }
+    result
 }

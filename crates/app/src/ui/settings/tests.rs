@@ -108,6 +108,80 @@ fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
     }
 }
 
+#[test]
+fn edits_on_each_side_of_a_click_follow_their_own_duration() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+    for (from, to, node, signer) in [("77", "88", 15, 883), ("88", "77", 773, 15)] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut focus = egui::RawInput::default();
+        test_ui::click(&mut focus, test_ui::text_rect(&out, from).center());
+        draw(&mut auth, focus.events);
+        let mut edit = egui::RawInput::default();
+        edit.events.extend([
+            test_ui::key_event(Key::A, Modifiers::COMMAND),
+            Event::Ime(ImeEvent::Commit("15".into())),
+        ]);
+        test_ui::click(&mut edit, test_ui::text_rect(&out, to).right_center());
+        edit.events.push(Event::Text("3".into()));
+        draw(&mut auth, edit.events);
+        auth.save(&store).unwrap();
+        assert_eq!(
+            store.writes.take(),
+            [("node", node * 60), ("signer", signer * 60)]
+        );
+    }
+}
+
+#[test]
+fn saving_minutes_applies_edits_before_the_click_or_tab_only_once() {
+    use egui::{Event, Key, Modifiers};
+    for (field, node, signer) in [("77", 900, 5280), ("88", 4620, 900)] {
+        for tab in [false, true] {
+            for valid in [false, true] {
+                let store = Store::new();
+                let mut auth = AuthenticationReuse::default();
+                auth.open(&store);
+                let ctx = test_ui::context();
+                let draw = minute_form(&ctx, &store);
+                let initial = draw(&mut auth, vec![]);
+                let mut click = egui::RawInput::default();
+                test_ui::click(&mut click, test_ui::text_rect(&initial, field).center());
+                let out = draw(&mut auth, click.events);
+                let mut submit = test_ui::screen(460., 440.);
+                submit
+                    .events
+                    .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+                submit.events.push(Event::Paste(if valid {
+                    "15x".into()
+                } else {
+                    "x".repeat(2048)
+                }));
+                test_ui::press(&mut submit, Key::Backspace);
+                if tab {
+                    test_ui::press(&mut submit, Key::Tab);
+                    draw(&mut auth, std::mem::take(&mut submit.events));
+                }
+                test_ui::click(&mut submit, test_ui::text_rect(&out, "Save").center());
+                submit.events.push(Event::Text("9".into()));
+                let mut saved = None;
+                test_ui::padded_panel(&ctx, submit, 16, |ui| saved = auth.show(ui, &store));
+                if valid {
+                    assert_eq!(saved, Some(Ok(())));
+                    assert_eq!(store.writes.take(), [("node", node), ("signer", signer)]);
+                } else {
+                    assert!(saved.unwrap().is_err(), "{:?}", store.writes);
+                    assert!(store.writes.borrow().is_empty());
+                }
+            }
+        }
+    }
+}
+
 fn minute_form<'a>(
     ctx: &'a egui::Context,
     store: &'a Store,

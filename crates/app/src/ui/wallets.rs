@@ -527,7 +527,12 @@ impl WalletApp {
             reset_search_editor(ui.ctx());
         }
         let search = self.signer_editor(ui, Some(Id::new(SEARCH_ID)), |app, ui| {
-            wallet_search(ui, &mut app.search)
+            if app.blocks_clipboard() {
+                return wallet_search(ui, &mut app.search);
+            }
+            theme::ordered_editor(ui, Id::new(SEARCH_ID), |ui| {
+                wallet_search(ui, &mut app.search)
+            })
         });
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().

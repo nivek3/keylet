@@ -178,6 +178,15 @@ impl WalletSummary {
         }
     }
 
+    /// Match only the authenticated wallet's name when selecting paths to re-derive.
+    pub fn refresh(name: &str, wallet: &StoredWallet, hints: &[Self]) -> Result<Self> {
+        let remembered = hints
+            .iter()
+            .find(|row| row.name == name)
+            .map_or(&[][..], |row| &row.saved_accounts[..]);
+        Self::from_wallet(name, wallet, remembered)
+    }
+
     /// Rebuilds the display cache from a Keychain read. `remembered` paths are
     /// re-derived from the wallet, never copied, so a stale or tampered catalog entry
     /// cannot survive a read; paths that no longer validate are dropped.

@@ -696,11 +696,7 @@ impl Vault {
             .into_iter()
             .map(|name| {
                 let wallet = self.read(&name, &context)?;
-                let remembered = previous
-                    .iter()
-                    .find(|old| old.name == name)
-                    .map_or(&[][..], |old| &old.saved_accounts[..]);
-                WalletSummary::from_wallet(&name, &wallet, remembered)
+                WalletSummary::refresh(&name, &wallet, previous)
             })
             .collect()
     }

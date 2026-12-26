@@ -412,8 +412,10 @@ impl WalletApp {
     fn sync_wallets(&mut self) {
         self.prepare_authentication();
         // Keychain rebuilds the derived caches and re-derives remembered paths.
-        let summaries = || self.vault.summaries(&self.wallets);
-        match Catalog::for_group(&self.vault.group).and_then(|c| c.sync(summaries)) {
+        let vault = &self.vault;
+        match Catalog::for_group(&vault.group)
+            .and_then(|c| c.sync(&self.wallets, |hints| vault.summaries(hints)))
+        {
             Ok(entries) => {
                 self.wallets = entries;
                 self.message.clear();
@@ -428,7 +430,6 @@ impl WalletApp {
                 return;
             }
         }
-        let vault = &self.vault;
         match SignerCatalog::for_group(&vault.group)
             .and_then(|c| c.sync(|disk| vault.signer_summaries(disk)))
         {

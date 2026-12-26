@@ -86,24 +86,36 @@ impl<'a> JsonStore<'a> {
         Self { path, stem }
     }
 
-    fn read_bytes(&self) -> Result<Option<Vec<u8>>> {
+    // Read one extra byte to distinguish an oversized file from an I/O error.
+    fn read_prefix(&self) -> Result<Option<Vec<u8>>> {
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.path)
         {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(WalletError::Catalog),
         };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(WalletError::Catalog);
+        }
         let mut bytes = Vec::new();
         file.take((MAX_STORE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| WalletError::Catalog)?;
-        if bytes.len() > MAX_STORE_BYTES {
+        Ok(Some(bytes))
+    }
+
+    fn read_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.read_prefix()?;
+        if bytes
+            .as_ref()
+            .is_some_and(|raw| raw.len() > MAX_STORE_BYTES)
+        {
             return Err(WalletError::Catalog);
         }
-        Ok(Some(bytes))
+        Ok(bytes)
     }
 
     /// Only a missing file is empty. A corrupt file must never be overwritten as empty.
@@ -219,13 +231,48 @@ impl Catalog {
         self.write(names).map(|_| ())
     }
 
+    // A failed cache write can leave additional paths in the window. Keep those
+    // as older hints without displacing or reordering any paths saved on disk.
+    fn add_window_hints(hints: &mut Vec<WalletSummary>, window: &[WalletSummary]) {
+        let disk_len = hints.len();
+        for old in window.iter().filter(|old| !old.saved_accounts.is_empty()) {
+            let Ok(index) = hints[..disk_len].binary_search_by(|row| row.name.cmp(&old.name))
+            else {
+                hints.push(old.clone());
+                continue;
+            };
+            let row = &mut hints[index];
+            // Only re-derivation knows which legacy paths are now covered by
+            // cached indices. Let WalletSummary::remember enforce the limit then.
+            for saved in old.saved_accounts.iter().rev() {
+                if row.cached_account(saved.curve, &saved.path).is_none() {
+                    row.saved_accounts.insert(0, saved.clone());
+                }
+            }
+        }
+    }
+
+    /// Only the authenticated callback determines wallet names and addresses.
+    /// The combined cache just suggests paths to re-derive for matching names.
     pub fn sync(
         &self,
-        authenticated_entries: impl FnOnce() -> Result<Vec<WalletSummary>>,
+        window: &[WalletSummary],
+        authenticated_entries: impl FnOnce(&[WalletSummary]) -> Result<Vec<WalletSummary>>,
     ) -> Result<Vec<WalletSummary>> {
         let store = self.store();
-        let revision = store.revision()?;
-        let entries = authenticated_entries()?;
+        let (revision, bytes) = {
+            let _lock = store.lock()?;
+            (store.revision()?, store.read_prefix()?)
+        };
+        // Explicit sync can repair missing, oversized or malformed data, but an
+        // I/O failure above must never be mistaken for an empty catalog.
+        let mut hints = bytes
+            .filter(|raw| raw.len() <= MAX_STORE_BYTES)
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .and_then(|rows| Self::validate(rows).ok())
+            .unwrap_or_default();
+        Self::add_window_hints(&mut hints, window);
+        let entries = authenticated_entries(&hints)?;
         let _lock = store.lock()?;
         if store.revision()? != revision {
             return Err(WalletError::CatalogChanged);
@@ -472,15 +519,58 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn rederive_public_wallet(hints: &[WalletSummary]) -> Result<Vec<WalletSummary>> {
+        let wallet = crate::model::StoredWallet {
+            version: 1,
+            mnemonic: "test test test test test test test test test test test junk".into(),
+            passphrase: String::new(),
+        };
+        Ok(vec![WalletSummary::refresh("public-test", &wallet, hints)?])
+    }
+
+    #[test]
+    fn sync_rederives_paths_saved_after_the_window_loaded() {
+        use crate::model::Curve::Secp256k1;
+
+        let catalog = fixture();
+        let mut wallet = rederive_public_wallet(&[]).unwrap().remove(0);
+        catalog.upsert(wallet.clone()).unwrap();
+        let window = catalog.load().unwrap();
+        let path = "m/44'/60'/0'/0/12";
+        let stale = "0x0000000000000000000000000000000000000000";
+        wallet.remember(Secp256k1, path, stale);
+        catalog.upsert(wallet).unwrap();
+        catalog.upsert(WalletSummary::named("gone".into())).unwrap();
+
+        let synced = catalog.sync(&window, rederive_public_wallet).unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].name, "public-test");
+        let address = synced[0]
+            .cached_account(Secp256k1, path)
+            .expect("newly saved path");
+        assert_ne!(address, stale);
+        assert_eq!(catalog.load().unwrap(), synced);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn sync_preserves_writes_made_during_authentication() {
+        use crate::model::Curve::Ed25519;
+
         let catalog = fixture();
+        let window = catalog.load().unwrap();
+        let mut newer = rederive_public_wallet(&[]).unwrap().remove(0);
+        let path = "m/44'/501'/12'/0'";
+        newer.remember(Ed25519, path, "oeYf6KAJkLYhBuR8CiGc6L4D4Xtfepr85fuDgA9kq96");
         let result = std::thread::scope(|scope| {
-            catalog.sync(|| {
+            catalog.sync(&window, |hints| {
+                assert_eq!(hints, []);
                 let (send, receive) = std::sync::mpsc::channel();
                 let catalog = &catalog;
+                let entry = newer.clone();
                 scope.spawn(move || {
-                    let _ = send.send(catalog.upsert(WalletSummary::named("new-wallet".into())));
+                    let _ = send.send(catalog.upsert(entry));
                 });
                 receive
                     .recv_timeout(std::time::Duration::from_secs(2))
@@ -489,7 +579,131 @@ mod tests {
             })
         });
         assert_eq!(result, Err(WalletError::CatalogChanged));
-        assert_eq!(names(catalog.load().unwrap()), ["new-wallet"]);
+        assert_eq!(catalog.load().unwrap(), [newer]);
+
+        let retried = catalog.sync(&window, rederive_public_wallet).unwrap();
+        assert!(retried[0].cached_account(Ed25519, path).is_some());
+        assert_eq!(catalog.load().unwrap(), retried);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sync_recovers_window_paths_when_repairing_a_missing_or_invalid_catalog() {
+        use crate::model::Curve::Secp256k1;
+
+        let catalog = fixture();
+        let mut window = rederive_public_wallet(&[]).unwrap();
+        let path = "m/44'/60'/0'/0/15";
+        let stale = "0x0000000000000000000000000000000000000000";
+        window[0].remember(Secp256k1, path, stale);
+        let restored = catalog.sync(&window, rederive_public_wallet).unwrap();
+        assert_ne!(restored[0].cached_account(Secp256k1, path).unwrap(), stale);
+        assert_eq!(catalog.load().unwrap(), restored);
+
+        let broken = b"invalid metadata";
+        fs::write(&catalog.path, broken).unwrap();
+        assert_eq!(
+            catalog.sync(&window, |_| Err(WalletError::Cancelled)),
+            Err(WalletError::Cancelled)
+        );
+        assert_eq!(fs::read(&catalog.path).unwrap(), broken);
+        let invalid = WalletSummary::named("bad name".into());
+        assert_eq!(
+            catalog.sync(&window, |_| Ok(vec![invalid])),
+            Err(WalletError::Catalog)
+        );
+        assert_eq!(fs::read(&catalog.path).unwrap(), broken);
+        assert_eq!(
+            catalog.sync(&window, rederive_public_wallet).unwrap(),
+            restored
+        );
+        assert_eq!(catalog.load().unwrap(), restored);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sync_can_repair_an_oversized_catalog_without_using_a_truncated_prefix() {
+        let catalog = fixture();
+        catalog
+            .upsert(WalletSummary::named("stale".into()))
+            .unwrap();
+        let mut raw = fs::read(&catalog.path).unwrap();
+        raw.resize(MAX_STORE_BYTES + 2, b' ');
+        fs::write(&catalog.path, raw).unwrap();
+        assert_eq!(catalog.load(), Err(WalletError::Catalog));
+        let restored = catalog
+            .sync(&[], |hints| {
+                assert_eq!(hints, []);
+                rederive_public_wallet(hints)
+            })
+            .unwrap();
+        assert_eq!(catalog.load().unwrap(), restored);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sync_does_not_replace_a_catalog_that_cannot_be_read() {
+        let catalog = fixture();
+        let target = catalog.path.with_file_name("other.json");
+        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
+        fs::write(&target, br#"[{"name":"other"}]"#).unwrap();
+        std::os::unix::fs::symlink(&target, &catalog.path).unwrap();
+        assert_eq!(catalog.sync(&[], |_| Ok(vec![])), Err(WalletError::Catalog));
+        assert_eq!(fs::read_link(&catalog.path).unwrap(), target);
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sync_rejects_a_fifo_without_waiting_for_a_writer() {
+        let catalog = fixture();
+        let dir = catalog.path.parent().unwrap().to_owned();
+        fs::create_dir(&dir).unwrap();
+        let path = std::ffi::CString::new(catalog.path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path is a live, NUL-terminated path inside the test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(catalog.sync(&[], |_| Ok(Vec::new())));
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.expect("sync blocked on a FIFO"),
+            Err(WalletError::Catalog)
+        );
+    }
+
+    #[test]
+    fn sync_fills_spare_capacity_with_distinct_window_paths_before_disk_paths() {
+        use crate::model::{Curve::Secp256k1, MAX_SAVED_ACCOUNTS, account_path};
+
+        let catalog = fixture();
+        let mut window = rederive_public_wallet(&[]).unwrap();
+        let mut disk = window[0].clone();
+        let stale = "0x0000000000000000000000000000000000000000";
+        // A legacy catalog can remember index 2 before the index cache exists.
+        // Rebuilding the cache must free that slot for a custom path.
+        disk.ethereum_accounts.clear();
+        disk.remember(Secp256k1, &account_path(Secp256k1, 2), stale);
+        for index in 100..100 + MAX_SAVED_ACCOUNTS as u32 - 1 {
+            disk.remember(Secp256k1, &account_path(Secp256k1, index), stale);
+        }
+        assert_eq!(disk.saved_accounts.len(), MAX_SAVED_ACCOUNTS);
+        disk.saved_accounts[2].path = "m/44h/60h/00h/0/101".into();
+        catalog.upsert(disk).unwrap();
+        // The alias must not consume the one free slot or displace a newer disk path.
+        for index in [12, 13, 101] {
+            window[0].remember(Secp256k1, &account_path(Secp256k1, index), stale);
+        }
+        let synced = catalog.sync(&window, rederive_public_wallet).unwrap();
+        let saved = &synced[0].saved_accounts;
+        assert_eq!(saved.len(), MAX_SAVED_ACCOUNTS);
+        assert_eq!(saved[0].path, account_path(Secp256k1, 13));
+        for (index, account) in saved[1..].iter().enumerate() {
+            assert_eq!(account.path, account_path(Secp256k1, 100 + index as u32));
+        }
+        assert_eq!(catalog.load().unwrap(), synced);
         fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
@@ -551,7 +765,7 @@ mod tests {
             0o600
         );
         assert_eq!(
-            c.sync(|| Err(WalletError::Cancelled)),
+            c.sync(&[], |_| Err(WalletError::Cancelled)),
             Err(WalletError::Cancelled)
         );
         assert_eq!(names(c.load().unwrap()), ["first", "second"]);
@@ -562,7 +776,7 @@ mod tests {
         assert!(c.upsert(WalletSummary::named("third".into())).is_err());
         assert_eq!(
             names(
-                c.sync(|| Ok(vec![WalletSummary::named("restored".into())]))
+                c.sync(&[], |_| Ok(vec![WalletSummary::named("restored".into())]))
                     .unwrap()
             ),
             ["restored"]
@@ -572,8 +786,10 @@ mod tests {
                 .is_err()
         );
         assert!(
-            c.sync(|| Ok(vec![WalletSummary::named("invalid name".into())]))
-                .is_err()
+            c.sync(&[], |_| Ok(vec![WalletSummary::named(
+                "invalid name".into()
+            )]))
+            .is_err()
         );
         assert_eq!(names(c.load().unwrap()), ["restored"]);
         fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
@@ -645,12 +861,7 @@ mod tests {
     #[test]
     fn public_addresses_persist_without_secret_fields() {
         let c = fixture();
-        let wallet = crate::model::StoredWallet {
-            version: 1,
-            mnemonic: "test test test test test test test test test test test junk".into(),
-            passphrase: String::new(),
-        };
-        let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
+        let summary = rederive_public_wallet(&[]).unwrap().remove(0);
         c.upsert(summary.clone()).unwrap();
         assert_eq!(c.load().unwrap(), [summary]);
         let stored: serde_json::Value =

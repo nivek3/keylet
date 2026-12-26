@@ -1,5 +1,6 @@
 mod accounts;
 mod delete;
+mod editor_input;
 mod import_input;
 mod passphrase;
 mod phrase;
@@ -18,6 +19,7 @@ use crate::{
         WalletError, WalletSetup, WalletSummary,
     },
 };
+use editor_input::EditorInput;
 use eframe::egui::{self, Event, ViewportCommand};
 use import_input::ImportDraft;
 use phrase::{BackupConfirmation, ImportPhrase, PhraseReveal};
@@ -142,6 +144,7 @@ struct WalletApp {
     curve: Curve,
     expected: PublicInput,
     import: ImportDraft,
+    wallet_edits: EditorInput,
     backup_confirmation: BackupConfirmation,
     backup_visible_until: Option<Instant>,
     pending: Option<PendingWallet>,
@@ -207,6 +210,7 @@ impl WalletApp {
             curve: Curve::Secp256k1,
             expected: PublicInput::default(),
             import: ImportDraft::default(),
+            wallet_edits: EditorInput::default(),
             backup_confirmation: BackupConfirmation::default(),
             backup_visible_until: None,
             pending: None,
@@ -298,6 +302,8 @@ impl WalletApp {
 
     fn wipe_draft(&mut self) {
         self.signer_view.clear_import();
+        self.import.lose_focus(&mut self.wallet_edits);
+        self.wallet_edits.discard_form();
         self.account_view = accounts::AccountView::default();
         self.revealed.clear();
         self.clipboard.clear();
@@ -638,8 +644,10 @@ impl eframe::App for WalletApp {
             raw.focused = false;
             ctx.request_repaint();
         }
-        self.discard_stale_signer_ime(raw);
-        self.order_import_events(ctx, raw);
+        self.signer_view
+            .edits
+            .discard_stale_ime(raw, self.stage == Stage::NewSigner);
+        self.order_wallet_events(ctx, raw);
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -1482,15 +1490,14 @@ mod tests {
     fn clipboard_editor_copies_cuts_and_pastes_only_on_public_pages() {
         let mut app = test_app();
         let ctx = test_ui::context();
-        let mut text = String::from("public fixture");
+        app.search = "public fixture".into();
         let mut frame = |stage, events: Vec<Event>| {
             app.stage = stage;
-            let mut raw = test_ui::screen(600., 440.);
+            let mut raw = test_ui::screen(920., 740.);
             raw.events = events;
             eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-            let output = test_ui::panel(&ctx, raw, |ui| {
-                ui.add(TextEdit::singleline(&mut text)).request_focus();
-            });
+            let output =
+                test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true));
             let copy = output
                 .platform_output
                 .commands
@@ -1499,25 +1506,28 @@ mod tests {
                     egui::OutputCommand::CopyText(value) => Some(value),
                     _ => None,
                 });
-            (text.clone(), copy)
+            (app.search.clone(), copy)
         };
-        let select_all = || Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        };
+        let select_all = || test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND);
         frame(Stage::Wallets, vec![]);
+        ctx.memory_mut(|m| m.request_focus(Id::new(wallets::SEARCH_ID)));
         let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Copy]);
         assert_eq!(value, "public fixture");
         assert_eq!(copy.as_deref(), Some("public fixture"));
-        let (value, copy) = frame(
-            Stage::ViewPhrase,
-            vec![Event::Cut, Event::Paste("blocked".into())],
-        );
-        assert_eq!(value, "public fixture");
-        assert!(copy.is_none());
+        for stage in [Stage::Secrets, Stage::Confirm, Stage::ViewPhrase] {
+            let (value, copy) = frame(
+                stage,
+                vec![
+                    select_all(),
+                    Event::Copy,
+                    Event::Cut,
+                    Event::Paste("blocked".into()),
+                ],
+            );
+            assert_eq!(value, "public fixture");
+            assert!(copy.is_none());
+            assert!(ctx.memory(|m| m.has_focus(Id::new(wallets::SEARCH_ID))));
+        }
         let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Cut]);
         assert_eq!(value, "");
         assert_eq!(copy.as_deref(), Some("public fixture"));
@@ -1567,7 +1577,6 @@ mod tests {
             (Stage::Delete, false),
             (Stage::Fatal, false),
         ] {
-            assert_eq!(stage.blocks_clipboard(), blocked);
             let events = vec![
                 Event::Copy,
                 Event::Cut,
@@ -1593,25 +1602,6 @@ mod tests {
             );
             assert_eq!(raw.dropped_files, []);
             assert_eq!(raw.hovered_files, []);
-
-            let ctx = egui::Context::default();
-            let mut text = String::new();
-            test_ui::panel(&ctx, egui::RawInput::default(), |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut text)
-                        .id(Id::new("clipboard-field"))
-                        .password(blocked),
-                )
-                .request_focus();
-            });
-            test_ui::panel(&ctx, raw, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut text)
-                        .id(Id::new("clipboard-field"))
-                        .password(blocked),
-                );
-            });
-            assert_eq!(text, if blocked { "t" } else { "public sentinelt" });
         }
     }
 

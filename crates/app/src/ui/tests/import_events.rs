@@ -2,6 +2,7 @@ use super::import_phrase::{
     WORDS, click_label, import_app, passphrase_errors, queue_paste, type_passphrases,
 };
 use super::*;
+use egui::{ImeEvent, Key, Modifiers};
 
 fn screen() -> egui::RawInput {
     test_ui::screen(920.0, 740.0)
@@ -48,13 +49,8 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
         queue_paste(&mut app, WORDS);
         let mut edit = screen();
         edit.events.push(Event::Text("x".into()));
-        edit.events.push(Event::Key {
-            key: egui::Key::N,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        });
+        edit.events
+            .push(test_ui::key_event(Key::N, Modifiers::COMMAND));
         test_ui::press(&mut edit, egui::Key::Tab);
         draw(&mut app, &ctx, edit);
         assert!(app.pending_navigation.is_none());
@@ -152,6 +148,11 @@ fn focus_and_selection_are_independent_of_frame_boundaries() {
                 if backward { "old" } else { "" }
             );
             assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
+            assert_eq!(
+                ctx.memory(egui::Memory::focused),
+                Some(Id::new("passphrase"))
+            );
+            assert!(!app.import.has_pending_input());
         }
     }
 }
@@ -178,10 +179,12 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
         ctx.memory(egui::Memory::focused),
         Some(ImportPhrase::id(11))
     );
+    ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(3)));
     let replacement = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     queue_paste(&mut app, replacement);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.prepare_wallet().unwrap().mnemonic, replacement);
+    assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(3)));
 }
 
 #[test]
@@ -280,4 +283,375 @@ fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     queue_paste(&mut app, "retry");
     draw(&mut app, &ctx, screen());
     assert_eq!(app.import.ready().err(), Some(WalletError::Mnemonic));
+}
+
+fn begin_composition() -> egui::RawInput {
+    let mut input = screen();
+    input.events.extend([
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit("candidate".into())),
+    ]);
+    input
+}
+
+fn wallet_editor(stage: Stage, setup: WalletSetup, id: Id) -> (WalletApp, egui::Context) {
+    let (mut app, ctx) = import_app();
+    app.stage = stage;
+    app.setup = setup;
+    draw(&mut app, &ctx, screen());
+    ctx.memory_mut(|m| m.request_focus(id));
+    draw(&mut app, &ctx, screen());
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    (app, ctx)
+}
+
+#[test]
+fn wallet_editor_keeps_private_edits_out_of_search_and_undo() {
+    use Stage::{Confirm, Secrets};
+    use WalletSetup::{Create, Import};
+    let search = Id::new(wallets::SEARCH_ID);
+    let [first, second] = passphrase::PASSPHRASE_IDS.map(Id::new);
+    let word = ImportPhrase::id(11);
+    let backup = Id::new("backup-word-0");
+    for (stage, setup, owner) in [
+        (Secrets, Create, first),
+        (Secrets, Import, second),
+        (Secrets, Import, word),
+        (Confirm, Create, backup),
+    ] {
+        let delayed = owner != first;
+        let (mut app, ctx) = wallet_editor(stage, setup, owner);
+        let mut edit = screen();
+        if delayed {
+            draw(&mut app, &ctx, begin_composition());
+        } else {
+            edit.events.push(Event::Text("alpha".into()));
+        }
+        if owner == word {
+            edit.events
+                .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        } else {
+            let rect = ctx.read_response(search).unwrap().rect;
+            let pos = if owner == backup {
+                rect.left_center() - egui::vec2(6., 0.)
+            } else {
+                rect.center()
+            };
+            test_ui::click(&mut edit, pos);
+        }
+        if delayed {
+            draw(&mut app, &ctx, edit);
+            draw(&mut app, &ctx, screen());
+            edit = screen();
+            edit.events.extend([
+                Event::Ime(ImeEvent::Disabled),
+                Event::Ime(ImeEvent::Commit("alpha".into())),
+                Event::Ime(ImeEvent::Disabled),
+            ]);
+        }
+        edit.events.push(Event::Text("beta".into()));
+        let out = draw(&mut app, &ctx, edit);
+        assert_eq!(app.search, "beta");
+        test_ui::text_rect(&out, "beta");
+        assert!(ctx.memory(|m| m.has_focus(search)));
+        let [pass, repeat] = app.import.passphrase.values();
+        for (field, value) in [
+            (first, pass),
+            (second, repeat),
+            (word, app.import.mnemonic.words[11].as_str()),
+            (backup, app.backup_confirmation.words[0].as_str()),
+        ] {
+            assert_eq!(value, if owner == field { "alpha" } else { "" });
+        }
+        for modifiers in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
+            let mut undo = screen();
+            undo.events.push(test_ui::key_event(Key::Z, modifiers));
+            let out = draw(&mut app, &ctx, undo);
+            assert!(!labels(&out).any(|s| s.contains("alpha") || s.contains("candidate")));
+            assert!(matches!(app.search.as_str(), "" | "beta"));
+        }
+    }
+}
+
+#[test]
+fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
+    for (leave, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, ctx) =
+            wallet_editor(Stage::Secrets, WalletSetup::Import, ImportPhrase::id(0));
+        let mut compose = screen();
+        if queued {
+            compose.events.extend([
+                Event::Text("x".into()),
+                test_ui::key_event(Key::Tab, Modifiers::NONE),
+            ]);
+        }
+        compose.events.extend(begin_composition().events);
+        draw(&mut app, &ctx, compose);
+        assert_eq!(app.import.has_pending_input(), queued);
+        if leave {
+            app.navigate_back();
+        } else {
+            let mut blur = screen();
+            blur.events
+                .extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+            draw(&mut app, &ctx, blur);
+        }
+        let mut find = screen();
+        find.events
+            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        draw(&mut app, &ctx, find);
+        let mut late = screen();
+        late.events.extend([
+            Event::Ime(ImeEvent::Disabled),
+            Event::Ime(ImeEvent::Commit("alpha".into())),
+            Event::Ime(ImeEvent::Disabled),
+        ]);
+        draw(&mut app, &ctx, late);
+        assert_eq!(app.search, "");
+        assert_eq!(
+            app.import.mnemonic.words[0].as_str(),
+            if queued && !leave { "x" } else { "" }
+        );
+        let mut fresh = begin_composition();
+        fresh.events.extend([
+            Event::Ime(ImeEvent::Disabled), // cancel
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Commit("beta".into())),
+            Event::Ime(ImeEvent::Disabled),
+        ]);
+        draw(&mut app, &ctx, fresh);
+        assert_eq!(app.search, "beta");
+    }
+}
+
+#[test]
+fn wallet_editor_tab_keeps_both_edits_in_display_order() {
+    for stage in [Stage::Secrets, Stage::Confirm] {
+        let ids = match stage {
+            Stage::Secrets => passphrase::PASSPHRASE_IDS,
+            _ => ["backup-word-0", "backup-word-11"],
+        }
+        .map(Id::new);
+        for (index, modifiers) in [(0, Modifiers::NONE), (1, Modifiers::SHIFT)] {
+            let (mut app, ctx) = wallet_editor(stage, WalletSetup::Create, ids[index]);
+            // Verify the displayed order, independent of the numbered labels.
+            if stage == Stage::Confirm {
+                app.backup_confirmation.order.swap(1, 11);
+            }
+            let mut edit = screen();
+            edit.events.extend([
+                Event::Text("alpha".into()),
+                test_ui::key_event(Key::Tab, modifiers),
+                Event::Text("omega".into()),
+            ]);
+            draw(&mut app, &ctx, edit);
+            draw(&mut app, &ctx, screen());
+            let values = match stage {
+                Stage::Secrets => app.import.passphrase.values(),
+                _ => [0, 11].map(|i| app.backup_confirmation.words[i].as_str()),
+            };
+            assert_eq!(values[index], "alpha");
+            assert_eq!(values[1 - index], "omega");
+            assert_eq!(ctx.memory(egui::Memory::focused), Some(ids[1 - index]));
+        }
+    }
+}
+
+#[test]
+fn consecutive_clicks_do_not_steal_the_previous_edit() {
+    let first = Id::new("passphrase");
+    let second = Id::new("repeat-passphrase");
+    let (mut app, ctx) = form(first);
+    for id in [second, first] {
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut fill = screen();
+        fill.events.push(Event::Text("alpha".into()));
+        draw(&mut app, &ctx, fill);
+    }
+    draw(&mut app, &ctx, screen());
+    let second = ctx.read_response(second).unwrap().rect.center();
+    let mut edit = screen();
+    for pos in [second, egui::pos2(2., 2.)] {
+        edit.events
+            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        edit.events.push(Event::Text("beta".into()));
+        test_ui::click(&mut edit, pos);
+    }
+    draw(&mut app, &ctx, edit);
+    for _ in 0..3 {
+        draw(&mut app, &ctx, screen());
+    }
+    assert_eq!(app.import.passphrase.values(), ["beta"; 2]);
+    assert!(!app.import.has_pending_input());
+}
+
+#[test]
+fn wallet_focus_split_word_does_not_reclaim_focus_after_find() {
+    for delayed in [false, true] {
+        let (mut app, ctx) =
+            wallet_editor(Stage::Secrets, WalletSetup::Import, ImportPhrase::id(0));
+        let mut edit = screen();
+        if delayed {
+            draw(&mut app, &ctx, begin_composition());
+        } else {
+            edit.events.push(Event::Text("alpha ".into()));
+        }
+        edit.events
+            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        edit.events.push(Event::Text("beta".into()));
+        draw(&mut app, &ctx, edit);
+        if delayed {
+            let mut late = screen();
+            late.events
+                .push(Event::Ime(ImeEvent::Commit("alpha ".into())));
+            draw(&mut app, &ctx, late);
+        }
+        let mut more = screen();
+        more.events.push(Event::Text("gamma".into()));
+        draw(&mut app, &ctx, more);
+        assert_eq!(app.search, "betagamma");
+        assert_eq!(app.import.mnemonic.words[0].as_str(), "alpha");
+        assert_eq!(app.import.mnemonic.words[1].as_str(), "");
+    }
+}
+
+#[test]
+fn wallet_focus_search_can_tab_after_typing() {
+    let search = Id::new(wallets::SEARCH_ID);
+    for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+        let (mut app, ctx) = wallet_editor(Stage::Secrets, WalletSetup::Import, search);
+        let mut edit = screen();
+        edit.events.extend([
+            Event::Text("alpha".into()),
+            test_ui::key_event(Key::Tab, modifiers),
+        ]);
+        draw(&mut app, &ctx, edit);
+        draw(&mut app, &ctx, screen());
+        assert_eq!(app.search, "alpha");
+        assert!(!ctx.memory(|m| m.has_focus(search)));
+    }
+}
+
+#[test]
+fn wallet_focus_click_places_the_caret_between_selection_and_find() {
+    for find in [false, true] {
+        let field = Id::new("passphrase");
+        let (mut app, ctx) = wallet_editor(Stage::Secrets, WalletSetup::Create, field);
+        let mut fill = screen();
+        fill.events.push(Event::Text("alpha".into()));
+        draw(&mut app, &ctx, fill);
+        let mut edit = screen();
+        edit.events
+            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        test_ui::click(
+            &mut edit,
+            ctx.read_response(field).unwrap().rect.left_center() + egui::vec2(1., 0.),
+        );
+        edit.events.push(Event::Text("x".into()));
+        if find {
+            edit.events.extend([
+                test_ui::key_event(Key::F, Modifiers::COMMAND),
+                Event::Text("beta".into()),
+            ]);
+        }
+        draw(&mut app, &ctx, edit);
+        for _ in 0..3 {
+            draw(&mut app, &ctx, screen());
+        }
+        assert_eq!(app.import.passphrase.values()[0], "xalpha");
+        assert_eq!(app.search, if find { "beta" } else { "" });
+    }
+}
+
+#[test]
+fn wallet_focus_search_background_release_accepts_fresh_text() {
+    let (mut app, ctx) = wallet_editor(
+        Stage::Confirm,
+        WalletSetup::Create,
+        Id::new("backup-word-0"),
+    );
+    let mut press = screen();
+    let rect = ctx.read_response(Id::new(wallets::SEARCH_ID)).unwrap().rect;
+    test_ui::click(&mut press, rect.left_center() - egui::vec2(6., 0.));
+    let mut release = screen();
+    release
+        .events
+        .extend([press.events.pop().unwrap(), Event::Text("beta".into())]);
+    draw(&mut app, &ctx, press);
+    draw(&mut app, &ctx, release);
+    assert_eq!(app.search, "beta");
+}
+
+#[test]
+fn wallet_focus_only_the_active_word_can_advance_after_a_delayed_commit() {
+    let (mut app, ctx) = wallet_editor(Stage::Secrets, WalletSetup::Import, ImportPhrase::id(7));
+    draw(&mut app, &ctx, begin_composition());
+    ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
+    let mut input = screen();
+    input.events.extend([
+        Event::Ime(ImeEvent::Commit("alpha ".into())),
+        Event::Text("beta ".into()),
+    ]);
+    draw(&mut app, &ctx, input);
+    assert_eq!(app.import.mnemonic.words[7].as_str(), "alpha");
+    assert_eq!(app.import.mnemonic.words[0].as_str(), "beta");
+    assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
+}
+
+#[test]
+fn wallet_focus_cli_find_has_no_search_to_receive_input() {
+    let (mut app, ctx) = import_app();
+    app.session = Session::Import;
+    let render = |app: &mut WalletApp, events: Vec<Event>| {
+        let mut input = screen();
+        input.events = events;
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        test_ui::padded_panel(&ctx, input, 16, |ui| app.page_content(ui, &ctx, true));
+    };
+    let id = Id::new("passphrase");
+    render(&mut app, vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    render(
+        &mut app,
+        vec![
+            Event::Text("alpha".into()),
+            test_ui::key_event(Key::F, Modifiers::COMMAND),
+            Event::Text("beta".into()),
+        ],
+    );
+    render(&mut app, vec![Event::Text("gamma".into())]);
+    assert_eq!(app.import.passphrase.values()[0], "alphabetagamma");
+    assert!(ctx.memory(|m| m.has_focus(id)));
+}
+
+#[test]
+fn wallet_editor_ignores_composition_started_while_losing_focus() {
+    for modal in [false, true] {
+        let (mut app, ctx) =
+            wallet_editor(Stage::Secrets, WalletSetup::Create, Id::new("passphrase"));
+        let mut interrupted = begin_composition();
+        if modal {
+            app.pending_navigation = Some(PendingNavigation::OpenSettings);
+        } else {
+            interrupted
+                .events
+                .extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        }
+        draw(&mut app, &ctx, interrupted);
+        app.pending_navigation = None;
+        let mut find = screen();
+        find.events
+            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        draw(&mut app, &ctx, find);
+        let mut late = screen();
+        late.events.extend([
+            Event::Ime(ImeEvent::Disabled),
+            Event::Ime(ImeEvent::Commit("alpha".into())),
+            Event::Ime(ImeEvent::Disabled),
+            Event::Text("beta".into()),
+        ]);
+        draw(&mut app, &ctx, late);
+        assert_eq!(app.import.passphrase.values(), [""; 2]);
+        assert_eq!(app.search, "beta");
+    }
 }

@@ -1,4 +1,4 @@
-use super::WalletApp;
+use super::{WalletApp, editor_input::EditorInput};
 use crate::{
     macos::Clipboard,
     model::{Result, WalletError},
@@ -38,6 +38,10 @@ impl Default for BackupConfirmation {
 }
 
 impl BackupConfirmation {
+    pub(super) fn field_name(index: usize) -> String {
+        format!("backup-word-{index}")
+    }
+
     pub(super) fn clear(&mut self) {
         for word in &mut self.words {
             word.zeroize();
@@ -65,7 +69,11 @@ impl BackupConfirmation {
     }
 }
 
-pub(super) fn backup_fields(ui: &mut egui::Ui, confirmation: &mut BackupConfirmation) {
+pub(super) fn backup_fields(
+    ui: &mut egui::Ui,
+    confirmation: &mut BackupConfirmation,
+    edits: &EditorInput,
+) {
     let width = ((ui.available_width() - 16.0) / 3.0).floor();
     egui::Grid::new("backup-confirmation")
         .num_columns(3)
@@ -75,13 +83,16 @@ pub(super) fn backup_fields(ui: &mut egui::Ui, confirmation: &mut BackupConfirma
             for (position, index) in confirmation.order.into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.set_width(width);
-                    secret_field(
-                        ui,
-                        &format!("{:02}", index + 1),
-                        &format!("backup-word-{index}"),
-                        &mut *confirmation.words[index],
-                        WORD_INPUT_LIMIT,
-                    );
+                    let id = BackupConfirmation::field_name(index);
+                    edits.show(ui, Id::new(&id), |ui| {
+                        secret_field(
+                            ui,
+                            &format!("{:02}", index + 1),
+                            &id,
+                            &mut *confirmation.words[index],
+                            WORD_INPUT_LIMIT,
+                        )
+                    });
                 });
                 if position % 3 == 2 {
                     ui.end_row();
@@ -260,7 +271,12 @@ impl ImportPhrase {
         count
     }
 
-    pub(super) fn show_words(&mut self, ui: &mut egui::Ui, paste_failed: &mut bool) {
+    pub(super) fn show_words(
+        &mut self,
+        ui: &mut egui::Ui,
+        paste_failed: &mut bool,
+        edits: &EditorInput,
+    ) {
         let mut next = None;
         word_grid(ui, self.words.len(), 0.0, |ui, i, label, rect| {
             let word = &mut self.words[i];
@@ -272,19 +288,26 @@ impl ImportPhrase {
                 ..CELL_PADDING
             };
             let (field, before) = track_secret_edit(word, *paste_failed, |buffer| {
-                secret_edit(
-                    &mut editor,
-                    Self::id(i),
-                    buffer,
-                    WORD_INPUT_LIMIT,
-                    self.visible_until.is_some(),
-                    margin,
-                )
-                .labelled_by(label)
+                edits.show(&mut editor, Self::id(i), |ui| {
+                    secret_edit(
+                        ui,
+                        Self::id(i),
+                        buffer,
+                        WORD_INPUT_LIMIT,
+                        self.visible_until.is_some(),
+                        margin,
+                    )
+                    .labelled_by(label)
+                })
             });
             if field.changed() {
-                if self.words[i].contains(' ') {
-                    next = self.split_typed_words(i);
+                // A late commit can finish a different word in the same pass.
+                // Split both, but let only the focused word choose the next cell.
+                if self.words[i].contains(' ')
+                    && let Some(index) = self.split_typed_words(i)
+                    && field.has_focus()
+                {
+                    next = Some(index);
                 }
                 if before.is_some_and(|old| old != self.words[i]) {
                     *paste_failed = false;
@@ -764,26 +787,29 @@ mod tests {
             let mut phrase = ImportPhrase::default();
             *phrase.words[11] = original.into();
             let mut failed = true;
+            let edits = EditorInput::default();
             let id = ImportPhrase::id(11);
             let screen = || test_ui::screen(460., 670.);
-            test_ui::panel(&ctx, screen(), |ui| phrase.show_words(ui, &mut failed));
+            test_ui::panel(&ctx, screen(), |ui| {
+                phrase.show_words(ui, &mut failed, &edits);
+            });
             ctx.memory_mut(|m| m.request_focus(id));
             set_cursor(&ctx, id, original.len());
             let mut space = screen();
             space.events.push(egui::Event::Text(" ".into()));
-            test_ui::panel(&ctx, space, |ui| phrase.show_words(ui, &mut failed));
+            test_ui::panel(&ctx, space, |ui| phrase.show_words(ui, &mut failed, &edits));
             assert_eq!(phrase.words[11].as_str(), original);
             assert!(failed);
 
             let mut undo = screen();
             undo.events.push(egui::Event::Text("x".into()));
             test_ui::press(&mut undo, egui::Key::Backspace);
-            test_ui::panel(&ctx, undo, |ui| phrase.show_words(ui, &mut failed));
+            test_ui::panel(&ctx, undo, |ui| phrase.show_words(ui, &mut failed, &edits));
             assert_eq!(phrase.words[11].as_str(), original);
             assert!(failed);
             let mut edit = screen();
             edit.events.push(egui::Event::Text("x".into()));
-            test_ui::panel(&ctx, edit, |ui| phrase.show_words(ui, &mut failed));
+            test_ui::panel(&ctx, edit, |ui| phrase.show_words(ui, &mut failed, &edits));
             assert!(!failed);
         }
     }

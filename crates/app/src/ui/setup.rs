@@ -328,13 +328,15 @@ impl WalletApp {
             theme::stepper(ui, self.setup_steps(), 1);
         }
         if focused {
+            self.prepare_wallet_editors(ctx);
             if self.setup == WalletSetup::Import {
-                self.apply_import_commands(ctx);
-                self.import.show_phrase(ui);
+                self.import.show_phrase(ui, &mut self.wallet_edits);
             }
-            self.import.passphrase.show(ui, self.setup);
+            self.import
+                .passphrase
+                .show(ui, self.setup, &self.wallet_edits);
         } else {
-            self.import.lose_focus();
+            self.import.lose_focus(&mut self.wallet_edits);
             ui.label("Focus this window to enter wallet secrets.");
         }
         ui.add_space(20.0);
@@ -482,7 +484,8 @@ impl WalletApp {
         if focused {
             ui.label("Match each word to its number.");
             ui.add_space(8.0);
-            backup_fields(ui, &mut self.backup_confirmation);
+            self.prepare_wallet_editors(ui.ctx());
+            backup_fields(ui, &mut self.backup_confirmation, &self.wallet_edits);
         } else {
             ui.label("Focus this window to enter your backup.");
         }

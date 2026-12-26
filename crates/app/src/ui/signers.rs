@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod creation_tests;
 mod input;
+use super::editor_input::EditorInput;
 use super::secret_input::{SecretInput, secret_input_field};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
@@ -62,7 +63,8 @@ pub(super) struct SignerView {
     pub(super) curve: Curve,
     pub(super) source_wallet: String,
     pub(super) path: PublicInput,
-    edits: input::SignerEdits,
+    name_id: Option<egui::Id>,
+    pub(super) edits: EditorInput,
     private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
     pub(super) exportable: bool,
@@ -79,7 +81,8 @@ impl Default for SignerView {
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
             preview: None,
-            edits: input::SignerEdits::default(),
+            name_id: None,
+            edits: EditorInput::default(),
             private_key: Zeroizing::default(),
             exportable: false,
             delete_target: None,
@@ -90,7 +93,7 @@ impl Default for SignerView {
 
 impl SignerView {
     pub(super) fn clear_import(&mut self) {
-        self.edits.clear_import();
+        self.edits.discard(egui::Id::new(IMPORT_ID));
         self.private_key.zeroize();
         self.import_changed();
     }
@@ -520,12 +523,14 @@ impl WalletApp {
             theme::hint(ui, "Focus this window to enter a private key.");
             return;
         }
-        let field = self.signer_editor(ui, Some(egui::Id::new(IMPORT_ID)), |app, ui| {
+        let id = egui::Id::new(IMPORT_ID);
+        self.prepare_signer_editor(ui, Some(id));
+        let field = self.signer_view.edits.show(ui, id, |ui| {
             secret_input_field(
                 ui,
                 "Private Key",
                 IMPORT_ID,
-                &mut *app.signer_view.private_key,
+                &mut *self.signer_view.private_key,
             )
         });
         let view = &mut self.signer_view;
@@ -588,10 +593,14 @@ impl WalletApp {
         .changed();
         ui.add_space(10.0);
 
-        let name_id = self.signer_editor(ui, self.signer_view.edits.name, |app, ui| {
-            theme::public_field(ui, "Signer Name", &mut app.signer_view.name)
+        self.prepare_signer_editor(ui, self.signer_view.name_id);
+        let mut name =
+            |ui: &mut egui::Ui| theme::public_field(ui, "Signer Name", &mut self.signer_view.name);
+        self.signer_view.name_id = Some(if let Some(id) = self.signer_view.name_id {
+            self.signer_view.edits.show(ui, id, name)
+        } else {
+            name(ui)
         });
-        self.signer_view.edits.name = Some(name_id);
 
         theme::label(ui, "Curve");
         let curve_changed = theme::segmented(

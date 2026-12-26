@@ -1,18 +1,33 @@
 use super::{IMPORT_ID, WalletApp};
-use crate::ui::wallets::SEARCH_ID;
-use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
+use crate::ui::wallets::{SEARCH_BACKGROUND, SEARCH_ID};
+use eframe::egui::{self, Event, Id, ImeEvent, Key, TextBuffer, Ui};
+
+struct Edit {
+    index: usize,
+    owner: Id,
+    click: Option<egui::Vec2>,
+}
 
 #[derive(Default)]
 pub(super) struct SignerEdits {
     pub(super) name: Option<Id>,
-    pub(super) composing: Option<Id>,
+    composing: Option<Id>,
     pass: Option<u64>,
-    edits: Vec<(usize, Id)>,
+    edits: Vec<Edit>,
     target: Option<Id>,
+    route: bool,
     tab: Option<Id>,
 }
 
 impl SignerEdits {
+    pub(super) fn clear_import(&mut self) {
+        // A late commit still belongs to the discarded draft, never to
+        // whichever public editor takes focus after the window returns.
+        self.composing = self.composing.map(|_| Id::NULL);
+        self.edits.clear();
+        self.tab = None;
+    }
+
     // egui resolves focus before giving a TextEdit the entire pass. Track the
     // recipient of each edit once, before search or either form field runs.
     fn prepare(&mut self, ctx: &egui::Context) {
@@ -22,11 +37,8 @@ impl SignerEdits {
         }
         self.edits.clear();
         self.tab = None;
-        let fields = [
-            Some(Id::new(IMPORT_ID)),
-            self.name,
-            Some(Id::new(SEARCH_ID)),
-        ];
+        let search = Id::new(SEARCH_ID);
+        let fields = [Some(Id::new(IMPORT_ID)), self.name, Some(search)];
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.contains(&Some(*id)));
@@ -37,10 +49,16 @@ impl SignerEdits {
                     rects.push((id, field.interact_rect));
                 }
             }
+            if let Some(background) = ctx.read_response(Id::new(SEARCH_BACKGROUND)) {
+                rects.push((search, background.interact_rect));
+            }
         }
+        self.route = false;
         let mut disabled = None;
+        let mut click = None;
         ctx.input(|input| {
-            for (index, event) in input.events.iter().enumerate() {
+            for (index, event) in input.raw.events.iter().enumerate() {
+                self.route |= matches!(event, Event::Ime(_));
                 let prior = disabled.take();
                 let owner = match event {
                     Event::PointerButton {
@@ -49,10 +67,10 @@ impl SignerEdits {
                         pos,
                         ..
                     } => {
-                        target = rects
-                            .iter()
-                            .find(|(_, rect)| rect.contains(*pos))
-                            .map(|&(id, _)| id);
+                        self.route = true;
+                        let hit = rects.iter().find(|(_, rect)| rect.contains(*pos));
+                        target = hit.map(|&(id, _)| id);
+                        click = hit.map(|&(_, rect)| *pos - rect.min);
                         None
                     }
                     Event::Ime(ImeEvent::Enabled) => {
@@ -70,22 +88,43 @@ impl SignerEdits {
                     }
                     Event::Ime(ImeEvent::Commit(_)) => self.composing.take().or(prior).or(target),
                     Event::Key {
+                        key: Key::F,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_logically(egui::Modifiers::COMMAND) => {
+                        self.route = true;
+                        target = Some(search);
+                        click = None;
+                        None
+                    }
+                    Event::Key {
                         key: Key::Tab,
                         pressed: true,
                         modifiers,
                         ..
                     } if !modifiers.shift && !self.edits.is_empty() => {
+                        self.route = true;
                         self.tab = target;
                         None
                     }
                     Event::Text(_) | Event::Key { pressed: true, .. } => target,
                     _ => None,
                 };
-                if let Some(id) = owner {
-                    self.edits.push((index, id));
+                if let Some(owner) = owner {
+                    self.edits.push(Edit {
+                        index,
+                        owner,
+                        click: click.filter(|_| target == Some(owner)),
+                    });
                 }
             }
         });
+        // Escape surrenders focus before widgets run. Let search consume
+        // it even if IME cancellation occurred in the same pass.
+        if target.is_none() && self.edits.is_empty() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.route = false;
+        }
         self.target = target;
     }
 }
@@ -98,6 +137,32 @@ fn committed_text(event: &mut Event) -> Option<&mut String> {
 }
 
 impl WalletApp {
+    // egui's pointer snapshot only describes the last click. For a field
+    // entered and left in this pass, use TextEdit's single-line layout to
+    // recover the earlier cursor. Only masked glyphs go into the font cache.
+    fn position_intermediate_click(&self, ui: &Ui, id: Id, offset: egui::Vec2) {
+        let text = if id == Id::new(IMPORT_ID) {
+            std::iter::repeat_n(
+                egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
+                self.signer_view.private_key.as_str().chars().count(),
+            )
+            .collect()
+        } else if id == Id::new(SEARCH_ID) {
+            self.search.clone()
+        } else {
+            self.signer_view.name.as_str().to_owned()
+        };
+        let font = egui::FontSelection::Default.resolve(ui.style());
+        let job = egui::text::LayoutJob::simple_singleline(
+            text,
+            font,
+            ui.visuals().widgets.inactive.text_color(),
+        );
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        let cursor = galley.cursor_from_pos(offset);
+        crate::ui::phrase::set_cursor(ui.ctx(), id, cursor.index);
+    }
+
     pub(in crate::ui) fn signer_editor<T>(
         &mut self,
         ui: &mut Ui,
@@ -111,33 +176,30 @@ impl WalletApp {
         let ctx = ui.ctx().clone();
         edits.prepare(&ctx);
         let Some(id) = id else { return draw(self, ui) };
-        let focused = ctx.memory(egui::Memory::focused);
-        if edits.tab.is_none()
-            && focused == edits.target
-            && !ctx.input(|i| {
-                i.pointer.primary_pressed() || i.events.iter().any(|e| matches!(e, Event::Ime(_)))
-            })
-        {
+        if !edits.route {
             return draw(self, ui);
         }
-        // A shortcut (e.g. Cmd+F) may already have moved focus during this pass.
-        let moved = edits.target != Some(id)
-            || (focused != Some(id) && !ctx.input(|i| i.pointer.primary_pressed()));
-        let finish_previous = moved && edits.edits.iter().any(|&(_, owner)| owner == id);
+        let focused = ctx.memory(egui::Memory::focused);
+        let first = edits.edits.iter().find(|edit| edit.owner == id);
+        let finish_previous = edits.target != Some(id) && first.is_some();
+        let click = first.and_then(|edit| edit.click);
         let tab = edits.tab == Some(id);
+        let focus_search = id == Id::new(SEARCH_ID)
+            && edits.target == Some(id)
+            && (!ctx.input(|i| i.pointer.primary_pressed())
+                || ctx
+                    .read_response(Id::new(SEARCH_BACKGROUND))
+                    .is_some_and(|bg| bg.clicked()));
 
         // Move only this editor's commits into its input. Keep the original
         // event list intact even if a widget consumes a key while editing.
         let mut slots = Vec::new();
-        let (mut original, pointer) = ctx.input_mut(|input| {
-            let mut original = std::mem::take(&mut input.events);
-            for &(index, owner) in &edits.edits {
-                if owner != id {
-                    continue;
-                }
-                let event = &mut original[index];
+        let (original, pointer) = ctx.input_mut(|input| {
+            let original = std::mem::take(&mut input.events);
+            for edit in edits.edits.iter().filter(|edit| edit.owner == id) {
+                let event = &mut input.raw.events[edit.index];
                 if let Some(text) = committed_text(event) {
-                    slots.push(index);
+                    slots.push(edit.index);
                     input.events.push(Event::Text(std::mem::take(text)));
                 } else if matches!(event, Event::Key { .. }) {
                     input.events.push(event.clone());
@@ -145,12 +207,15 @@ impl WalletApp {
             }
             (
                 original,
-                finish_previous.then(|| std::mem::take(&mut input.pointer)),
+                (finish_previous || focus_search).then(|| std::mem::take(&mut input.pointer)),
             )
         });
+        if finish_previous && let Some(offset) = click {
+            self.position_intermediate_click(ui, id, offset);
+        }
         // Keep the previous selection while finishing that editor. For a
         // trailing Tab, let egui advance focus only after the edit.
-        if finish_previous || tab {
+        if finish_previous || focus_search || tab {
             ctx.memory_mut(|m| {
                 if tab {
                     m.move_focus(egui::FocusDirection::None);
@@ -179,7 +244,7 @@ impl WalletApp {
                 .into_iter()
                 .zip(input.events.iter_mut().filter_map(committed_text))
             {
-                if let Some(original) = committed_text(&mut original[slot]) {
+                if let Some(original) = committed_text(&mut input.raw.events[slot]) {
                     *original = std::mem::take(text);
                 }
             }

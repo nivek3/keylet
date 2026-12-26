@@ -12,6 +12,7 @@ use std::time::Instant;
 const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 pub(super) const SEARCH_ID: &str = "wallet-search";
+pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
 
 fn clear_query(search: &mut String) {
     search.clear();
@@ -31,7 +32,7 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
             ui.available_rect_before_wrap().min,
             egui::vec2(ui.available_width(), 30.0),
         ),
-        Id::new("wallet-search-background"),
+        Id::new(SEARCH_BACKGROUND),
         egui::Sense::CLICK,
     );
     let field = theme::input_frame_ui(ui)

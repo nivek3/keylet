@@ -274,22 +274,112 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     test_ui::text_rect(&out, "•••••••");
 
     let mut escape = screen();
+    escape.events.push(Event::Ime(egui::ImeEvent::Disabled));
     test_ui::press(&mut escape, egui::Key::Escape);
     let cleared = draw(escape);
     test_ui::text_rect(&cleared, "•••••••");
     let cleared = draw(screen());
     test_ui::text_rect(&cleared, "Search");
 
+    let icon = ctx
+        .read_response(Id::new("wallet-search-background"))
+        .unwrap()
+        .rect
+        .left_center()
+        + egui::vec2(4., 0.);
+    ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+    let mut input = screen();
+    test_ui::click(&mut input, icon);
+    input.events.push(Event::Text("icon".into()));
+    test_ui::text_rect(&draw(input), "icon");
+    let mut escape = screen();
+    test_ui::press(&mut escape, egui::Key::Escape);
+    draw(escape);
+
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut find = screen();
     find.events.push(Event::Text("x".into()));
     find.events
         .extend(key_input(egui::Key::F, egui::Modifiers::COMMAND).events);
-    draw(find);
+    find.events.push(Event::Text("find".into()));
+    test_ui::text_rect(&draw(find), "find");
     let mut typing = screen();
     typing.events.push(Event::Text("more".into()));
     let out = draw(typing);
-    test_ui::text_rect(&out, "more");
+    test_ui::text_rect(&out, "findmore");
     test_ui::text_rect(&out, "••••••••");
     assert_eq!(app.stage, Stage::NewSigner);
+}
+
+#[test]
+fn signer_edit_is_discarded_when_the_curve_changes_in_the_same_frame() {
+    let (mut app, ctx, _) = signer_edit_form();
+    for (target, edit) in [
+        ("secp256k1 (EVM / BTC)", Event::Text("fixture".into())),
+        (
+            "Ed25519 (Solana)",
+            Event::Ime(egui::ImeEvent::Commit("fixture".into())),
+        ),
+    ] {
+        let out = draw_signer(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+        let mut input = egui::RawInput::default();
+        input.events.push(edit);
+        test_ui::click(&mut input, test_ui::text_rect(&out, target).center());
+        let out = draw_signer(&mut app, &ctx, input.events);
+        test_ui::text_rect(
+            &out,
+            "Keep the original key backed up. Paste leaves your clipboard unchanged.",
+        );
+    }
+}
+
+#[test]
+fn signer_edit_late_commit_after_focus_loss_is_discarded() {
+    use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
+    let (mut app, ctx, name) = signer_edit_form();
+    draw_signer(
+        &mut app,
+        &ctx,
+        vec![Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))],
+    );
+    let mut input = egui::RawInput::default();
+    test_ui::click(&mut input, name);
+    draw_signer(&mut app, &ctx, input.events);
+    draw_signer(
+        &mut app,
+        &ctx,
+        vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+    );
+    let out = draw_signer(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Ime(Disabled),
+            Event::Ime(Commit("fixture".into())),
+            Event::Ime(Disabled),
+            Event::Text("x".into()),
+        ],
+    );
+    test_ui::text_rect(&out, "demox");
+}
+
+#[test]
+fn signer_edit_uses_the_intermediate_click_position() {
+    let (mut app, ctx, _) = signer_edit_form();
+    let out = draw_signer(&mut app, &ctx, vec![]);
+    let key = ctx
+        .read_response(Id::new("signer-import"))
+        .unwrap()
+        .rect
+        .center();
+    let mut input = egui::RawInput::default();
+    test_ui::click(
+        &mut input,
+        test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
+    );
+    input.events.push(Event::Text("x".into()));
+    test_ui::click(&mut input, key);
+    let out = draw_signer(&mut app, &ctx, input.events);
+    test_ui::text_rect(&out, "xdemo");
 }

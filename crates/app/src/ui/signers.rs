@@ -100,7 +100,7 @@ fn trim_if_complete(value: &str, input_limit: usize) -> &str {
 
 impl SignerView {
     pub(super) fn clear_import(&mut self) {
-        self.edits.composing = None;
+        self.edits.clear_import();
         self.private_key.zeroize();
         self.import_changed();
     }

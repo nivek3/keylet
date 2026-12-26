@@ -2,18 +2,24 @@ use super::*;
 
 const BACK: egui::Pos2 = egui::pos2(239., 19.);
 
+fn app_frame(
+    app: &mut WalletApp,
+    ctx: &egui::Context,
+    mut input: egui::RawInput,
+) -> egui::FullOutput {
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    ctx.run(input, |ctx| {
+        eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+    })
+}
+
 #[test]
 fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
     let mut app = import_phrase::import_details(Curve::Secp256k1);
     app.wallets.push(WalletSummary::named("other".into()));
     let ctx = test_ui::context();
     let screen = || test_ui::screen(920., 640.);
-    let draw = |app: &mut WalletApp, mut input| {
-        eframe::App::raw_input_hook(app, &ctx, &mut input);
-        ctx.run(input, |ctx| {
-            eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
-        })
-    };
+    let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
     draw(&mut app, screen());
     app.select_wallet("other".into());
     // The toolbar may still receive a click before the modal's first frame.
@@ -46,6 +52,44 @@ fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
     assert_eq!(app.stage, Stage::Wallets);
     assert_eq!(app.selected_wallet.as_deref(), Some("other"));
     assert!(app.pending_navigation.is_none());
+}
+
+#[test]
+fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
+    for click_first in [true, false] {
+        let mut app = backup_app(import_phrase::WORDS);
+        app.wallets.push(WalletSummary::named("other".into()));
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(920., 640.);
+        let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
+            // Keep the synthetic backup window out of system secure input.
+            input.focused = false;
+            app_frame(app, &ctx, input)
+        };
+        let out = draw(&mut app, screen());
+        let mut input = screen();
+        test_ui::click(&mut input, test_ui::text_rect(&out, "other").center());
+        let shortcut = test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND);
+        if click_first {
+            input.events.push(shortcut);
+        } else {
+            input.events.insert(0, shortcut);
+        }
+        draw(&mut app, input);
+        let out = draw(&mut app, screen());
+        test_ui::text_rect(&out, "Discard wallet setup?");
+        assert!(app.pending.is_some());
+        let mut discard = screen();
+        test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
+        draw(&mut app, discard);
+        assert!(app.pending.is_none());
+        if click_first {
+            assert_eq!(app.stage, Stage::Wallets);
+            assert_eq!(app.selected_wallet.as_deref(), Some("other"));
+        } else {
+            assert_eq!(app.stage, Stage::Welcome);
+        }
+    }
 }
 
 #[test]

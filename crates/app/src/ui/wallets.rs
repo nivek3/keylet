@@ -604,29 +604,36 @@ impl WalletApp {
         }
     }
 
-    fn browser_shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Event, Key, Modifiers};
+    fn browser_shortcuts(&mut self, ctx: &egui::Context) -> Option<PendingNavigation> {
+        use egui::{Event, Key, Modifiers, PointerButton};
 
+        let draft = self.stage.has_draft();
         let mut find = false;
         let mut settings = false;
         let mut add_wallet = false;
+        let mut sidebar_first = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
-                let Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    return true;
+                // A sidebar row activates on release. Let it request navigation
+                // before a later shortcut can claim the discard prompt.
+                let accept = !draft || !(settings || add_wallet);
+                let key = match event {
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } if draft && accept => {
+                        sidebar_first = true;
+                        return true;
+                    }
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_logically(Modifiers::COMMAND) => key,
+                    _ => return true,
                 };
-                if !modifiers.matches_logically(Modifiers::COMMAND) {
-                    return true;
-                }
-                // Only the first navigation request may open a discard prompt,
-                // even when several shortcuts arrive in the same frame.
-                let accept = !self.stage.has_draft() || !(settings || add_wallet);
                 match key {
                     Key::F => find = true,
                     Key::Comma => settings |= accept,
@@ -641,18 +648,24 @@ impl WalletApp {
             ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
         }
         if self.stage == Stage::Fatal {
-            return;
+            return None;
         }
-        if settings {
-            self.request_navigation(PendingNavigation::OpenSettings);
+        for (pressed, target) in [
+            (settings, PendingNavigation::OpenSettings),
+            (add_wallet, PendingNavigation::AddWallet),
+        ] {
+            if pressed {
+                if sidebar_first {
+                    return Some(target);
+                }
+                self.request_navigation(target);
+            }
         }
-        if add_wallet {
-            self.request_navigation(PendingNavigation::AddWallet);
-        }
+        None
     }
 
     pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        self.browser_shortcuts(ctx);
+        let after_sidebar = self.browser_shortcuts(ctx);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {
@@ -675,6 +688,9 @@ impl WalletApp {
                 });
         } else {
             self.sync_search_selection();
+        }
+        if let Some(target) = after_sidebar {
+            self.request_navigation(target);
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.canvas))

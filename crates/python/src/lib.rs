@@ -201,6 +201,11 @@ impl SignerPublicKey {
 }
 
 fn sign_input(name: &str, payload: &[u8], auth_ttl: Option<&Bound<'_, PyAny>>) -> PyResult<Value> {
+    if !wallet_crypto::valid_signer_payload_len(payload.len()) {
+        return Err(PyValueError::new_err(
+            ClientError::InvalidSignerRequest.to_string(),
+        ));
+    }
     let mut input = json!({ "name": name, "payload": wallet_crypto::encode_hex(payload) });
     if let Some(auth_ttl) = auth_ttl {
         input["authTTL"] =

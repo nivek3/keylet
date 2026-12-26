@@ -126,6 +126,7 @@ test('invalid signer requests fail before launching a helper', macOnly, async ()
     { name: 'invalid', payload: '0x' },
     { name: 'invalid', payload: '00' },
     { name: 'invalid', payload: '0x0' },
+    { name: 'invalid', payload: '0Xff' },
     { name: 'invalid', payload: '0xzz' },
     { name: 'invalid', payload: `0x${'00'.repeat(1233)}` },
     { name: 'invalid\n', payload: '0x00' },
@@ -152,4 +153,80 @@ test('signWithSigner accepts a Uint8Array view from another JS context', macOnly
   await assert.rejects(signWithSigner({ name, payload: runInNewContext('Uint16Array.of(42)') }), {
     message: 'Invalid signer request',
   });
+});
+
+test('signWithSigner signs the first and only payload read, including class and hidden properties', macOnly, async (t) => {
+  const native = createRequire(import.meta.url)('../dist/keylet.node');
+  t.mock.method(native, 'signWithSigner', sign);
+  const name = 'sol-snapshot';
+  const expected = await sign({ name, payload: '0x2a', authTTL: 60 });
+  let reads = 0;
+  const request = {
+    name,
+    authTTL: 60,
+    get payload() { return Uint8Array.of(++reads === 1 ? 42 : 43); },
+  };
+  const actual = await signWithSigner(request);
+  assert.equal(reads, 1);
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(starts(name), ['session sol-snapshot --ttl 60']);
+
+  class Request {
+    name = 'sol-snapshot';
+    get payload() { return '0x2A'; }
+  }
+  assert.deepEqual(await signWithSigner(new Request()), expected);
+  const hidden = Object.defineProperty({ name, payload: Buffer.of(42) }, 'payload', { enumerable: false });
+  assert.deepEqual(await signWithSigner(hidden), expected);
+});
+
+test('signWithSigner preserves caller exceptions and forwards unknown fields for validation', macOnly, async (t) => {
+  const native = createRequire(import.meta.url)('../dist/keylet.node');
+  t.mock.method(native, 'signWithSigner', sign);
+  const request = { name: 'sol-extra', payload: '0xff' };
+  const error = Object.assign(new TypeError('caller'), { code: 'InvalidArg' });
+  for (const field of ['name', 'payload', 'authTTL', 'unknown']) {
+    const throwing = Object.defineProperty({ ...request }, field, { enumerable: true, get() { throw error; } });
+    await assert.rejects(signWithSigner(throwing), (e) => e === error);
+  }
+  const extra = { ...request, helperPath: 'extra' };
+  await assert.rejects(signWithSigner(extra), { message: 'Invalid signer request' });
+});
+
+test('signWithSigner bounds the view and hex string before calling the bridge', macOnly, async (t) => {
+  const native = createRequire(import.meta.url)('../dist/keylet.node');
+  const forward = t.mock.method(native, 'signWithSigner', sign);
+  const name = 'sol-size';
+  const bytes = Buffer.alloc(4096).fill(0xab, 10, 10 + 1232);
+  const detached = new Uint8Array(1);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  for (const payload of [detached, bytes.subarray(0, 0), bytes.subarray(0, 1233), '0x', hex(bytes.subarray(0, 1233))]) {
+    await assert.rejects(signWithSigner({ name, payload }), { message: 'Invalid signer request' });
+  }
+  assert.equal(forward.mock.callCount(), 0);
+  for (const size of [1, 1232]) {
+    const payload = bytes.subarray(10, 10 + size);
+    const mixed = '0x' + 'aB'.repeat(size);
+    const expected = await sign({ name, payload: mixed });
+    assert.deepEqual(await signWithSigner({ name, payload }), expected);
+    assert.deepEqual(await signWithSigner({ name, payload: mixed }), expected);
+  }
+});
+
+test('signWithSigner rejects invalid request shapes without forwarding a payload', macOnly, async (t) => {
+  const native = createRequire(import.meta.url)('../dist/keylet.node');
+  const forward = t.mock.method(native, 'signWithSigner', sign);
+  const name = 'sol-shape';
+  for (const request of [
+    null,
+    Object.assign([], { name, payload: '0xff' }),
+    { name, payload: [42] },
+    { name, payload: new DataView(new ArrayBuffer(1)) },
+    { name, payload: '0Xff' },
+    { name, payload: '0xfff' },
+    { name, payload: '0xgg' },
+  ]) {
+    await assert.rejects(signWithSigner(request as never), { message: 'Invalid signer request' });
+  }
+  assert.equal(forward.mock.callCount(), 0);
 });

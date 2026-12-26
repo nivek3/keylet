@@ -1,14 +1,20 @@
 # Testing
 
-Run from the repository root:
+On macOS, install Node development dependencies from the repository root after checkout or a lockfile change.
 
 ```sh
 pnpm --dir node install --frozen-lockfile --ignore-scripts
-bash scripts/check-native.sh
-pnpm --dir node run build
-pnpm --dir node run check
-pnpm --dir node test
 ```
+
+Run the same checks as the macOS CI job with one command.
+
+```sh
+bash scripts/check-native.sh --all
+```
+
+The script checks Rust formatting, runs Clippy with warnings treated as errors, runs workspace and Python packaging tests, builds the Node addon and declarations, checks TypeScript, and runs Node integration tests. It stops at the first failure. It sets `MACOSX_DEPLOYMENT_TARGET=14.0` to match the bridge build so Cargo can reuse compiled dependencies.
+
+For just the Rust workspace and Python packaging tests, run `bash scripts/check-native.sh` without arguments. This needs no Node dependencies.
 
 Rust tests cover derivation vectors, backup confirmation, protected Keychain queries, secure input, clipboard restrictions, the public catalog, deletion plans, and helper transport. Python tests validate packaging with synthetic public profile metadata and exercise universal-addon packaging with stub build tools. `pnpm --dir node test` first builds a separate debug addon for public-fixture transport tests covering both curves, key correspondence, authentication serialization, process isolation, and failure handling. Its fixture-only entry point is excluded from release builds and the npm package; public validation and release-artifact tests use the release addon.
 
@@ -18,7 +24,7 @@ App discovery tests use synthetic bundles to cover renamed apps, executable meta
 
 ## CI
 
-`Checks` generates TypeScript declarations, checks TypeScript, and runs Python packaging tests on Ubuntu in parallel with Rust tests, the release addon build, and Node integration tests on macOS. Declarations are needed for the examples' package-name imports in a clean checkout. The macOS job uses `MACOSX_DEPLOYMENT_TARGET=14.0` throughout, matching the bridge build script so Cargo can reuse compiled dependencies. Export the same value locally before running the commands above to avoid rebuilding dependencies between Rust tests and the bridge build.
+The Ubuntu job runs `bash scripts/check-native.sh --portable` after the same Node install step. It generates declarations before checking TypeScript so the examples can import the package in a clean checkout, then runs Python packaging tests without building any native code. CI also runs `cargo audit` separately on Ubuntu.
 
 PR updates cancel older `Checks` runs for the same PR. Each push to `main` has a unique concurrency group and completes independently, including documentation changes. PRs changing only Markdown or `docs/` files do not trigger `Checks`; mixed source and documentation changes still run both jobs. Manual runs remain available.
 

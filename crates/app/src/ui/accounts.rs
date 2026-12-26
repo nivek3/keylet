@@ -433,10 +433,17 @@ mod tests {
         view
     }
 
-    fn indexed_summary() -> WalletSummary {
+    fn indexed_summary(prefix: &str) -> WalletSummary {
+        let accounts = |network: &str| {
+            (0..3)
+                .map(|i| format!("{prefix}{network}{i}"))
+                .collect::<Vec<_>>()
+        };
         let mut summary = WalletSummary::named(WALLET.into());
-        summary.ethereum_accounts = vec!["eth0".into(), "eth1".into(), "eth2".into()];
-        summary.solana_accounts = vec!["sol0".into(), "sol1".into(), "sol2".into()];
+        summary.ethereum_accounts = accounts("eth");
+        summary.solana_accounts = accounts("sol");
+        summary.ethereum_address = summary.ethereum_accounts.first().cloned();
+        summary.solana_address = summary.solana_accounts.first().cloned();
         summary
     }
 
@@ -599,7 +606,7 @@ mod tests {
     #[test]
     fn index_edit_updates_preview_address_and_copy_request_together() {
         let mut view = custom_view();
-        view.set_cached(indexed_summary());
+        view.set_cached(indexed_summary(""));
         let (edited, action) = edit_and_copy(&mut view, "0", "1");
         let path = "m/44'/60'/0'/0/1";
         test_ui::text_rect(&edited, path);
@@ -614,6 +621,7 @@ mod tests {
         view.curve = Curve::Ed25519;
         view.full_path = true;
         view.path = crate::model::SOL_DERIVATION_PATH.into();
+        view.cached.ethereum_address = Some("eth0".into());
         view.cached.solana_address = Some("cached".into());
         assert_preview(
             &mut view,
@@ -762,6 +770,7 @@ mod tests {
             (Some("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), true),
         ] {
             view.cached.ethereum_address = address.map(Into::into);
+            view.cached.solana_address = address.map(|_| "sol0".into());
             view.copied = address.filter(|_| copied).map(Into::into);
             test_ui::panel(&ctx, test_ui::screen(600.0, 400.0), |ui| {
                 let card = theme::group(ui, |ui| {
@@ -780,7 +789,7 @@ mod tests {
     fn uncached_indices_and_nonstandard_paths_leave_the_preview_blank() {
         let mut view = custom_view();
         view.curve = Curve::Ed25519;
-        view.set_cached(indexed_summary());
+        view.set_cached(indexed_summary(""));
         assert_preview(&mut view, Some("sol0"), Curve::Ed25519, "m/44'/501'/0'/0'");
         view.index = "10".into();
         assert_preview(&mut view, None, Curve::Ed25519, "m/44'/501'/10'/0'");
@@ -823,11 +832,16 @@ mod tests {
         let mut view = custom_view();
         view.index = "12".into();
         let path = "m/44'/60'/0'/0/12";
-        for address in [Some("old"), Some("new"), None] {
-            let mut summary = WalletSummary::named(WALLET.into());
-            if let Some(address) = address {
-                summary.remember(Curve::Secp256k1, path, address);
-            }
+        let refreshed = |prefix: &str| {
+            let mut summary = indexed_summary(prefix);
+            summary.remember(Curve::Secp256k1, path, &format!("{prefix}eth12"));
+            summary
+        };
+        for (summary, address) in [
+            (refreshed("old"), Some("oldeth12")),
+            (refreshed("new"), Some("neweth12")),
+            (WalletSummary::named(WALLET.into()), None),
+        ] {
             view.set_cached(summary);
             assert_preview(&mut view, address, Curve::Secp256k1, path);
             assert_snippets(&view, WALLET, "secp256k1", "index", "12");
@@ -837,7 +851,7 @@ mod tests {
     #[test]
     fn switching_wallets_clears_the_previous_address_and_inputs() {
         let mut view = custom_view();
-        view.set_cached(indexed_summary());
+        view.set_cached(indexed_summary(""));
         assert_preview(
             &mut view,
             Some("eth0"),
@@ -863,7 +877,7 @@ mod tests {
     #[test]
     fn copy_and_snippets_follow_cached_rows_network_and_remembered_paths() {
         let mut view = AccountView::default();
-        let mut summary = indexed_summary();
+        let mut summary = indexed_summary("");
         // Even a standard Ethereum path stays explicit when selected from Remembered.
         let remembered = "m/44'/60'/0'/0/12";
         summary.remember(Curve::Secp256k1, remembered, "eth12");

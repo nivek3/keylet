@@ -209,3 +209,28 @@ fn settings_errors_and_save_are_visible_at_minimum_window_size() {
     app.message = app.authentication.save(&store).unwrap_err();
     check(&mut app);
 }
+
+#[test]
+fn settings_title_stays_aligned_with_the_form_when_an_error_appears() {
+    let mut app = crate::ui::tests::test_app();
+    app.stage = Stage::Settings;
+    for width in [660., 1280.] {
+        let ctx = test_ui::context();
+        let render = |app: &mut WalletApp| {
+            test_ui::padded_panel(&ctx, test_ui::screen(width, 440.), 0, |ui| {
+                app.wallet_browser(ui, &ctx, true);
+            })
+        };
+        app.message.clear();
+        let before = render(&mut app);
+        app.message = "Unable to read settings. Enter a duration to save.".into();
+        let after = render(&mut app);
+        let left = |out| test_ui::text_rect(out, "Settings").left();
+        assert!(
+            (left(&before) - left(&after)).abs() < 1.,
+            "{width}: {} -> {}",
+            left(&before),
+            left(&after)
+        );
+    }
+}

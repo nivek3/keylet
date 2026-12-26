@@ -56,6 +56,20 @@ enum Stage {
 }
 
 impl Stage {
+    fn page_column(self, ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+        let max_width = match self {
+            Self::Wallets | Self::Signers | Self::ViewPhrase => 720.0,
+            Self::Delete | Self::DeleteSigner | Self::Settings | Self::NewSigner => 540.0,
+            Self::Reveal | Self::Backup => 560.0,
+            _ => 460.0,
+        };
+        let width = ui.available_width().min(max_width);
+        ui.vertical_centered(|ui| {
+            ui.set_width(width);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), content);
+        });
+    }
+
     fn blocks_clipboard(self) -> bool {
         matches!(
             self,
@@ -554,11 +568,14 @@ impl WalletApp {
         let p = theme::palette(ui);
         // Keep the error in the title row so Save stays visible at the minimum window size.
         if self.stage == Stage::Settings && !self.message.is_empty() {
-            ui.horizontal(|ui| {
-                ui.heading(self.title());
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.message).color(p.danger_ink)).wrap(),
-                );
+            self.stage.page_column(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(self.title());
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.message).color(p.danger_ink))
+                            .wrap(),
+                    );
+                });
             });
             ui.add_space(4.0);
         } else if matches!(self.stage, Stage::Wallets | Stage::Signers) && !self.message.is_empty()
@@ -576,38 +593,26 @@ impl WalletApp {
     }
 
     fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let max_width = match self.stage {
-            Stage::Wallets | Stage::Signers | Stage::ViewPhrase => 720.0,
-            Stage::Delete | Stage::DeleteSigner | Stage::Settings | Stage::NewSigner => 540.0,
-            Stage::Reveal | Stage::Backup => 560.0,
-            _ => 460.0,
-        };
-        let width = ui.available_width().min(max_width);
-        ui.vertical_centered(|ui| {
-            ui.set_width(width);
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                // Wallet and signer pages draw their own header with an icon.
-                if !matches!(
-                    self.stage,
-                    Stage::Wallets
-                        | Stage::Signers
-                        | Stage::ViewPhrase
-                        | Stage::Delete
-                        | Stage::DeleteSigner
-                ) && (self.stage != Stage::Settings || self.message.is_empty())
-                {
-                    let wallet = match self.stage {
-                        Stage::Success(_) => Some(self.name.as_str()),
-                        Stage::Secrets if self.session == Session::Import => {
-                            Some(self.name.as_str())
-                        }
-                        _ => None,
-                    };
-                    theme::page_header(ui, self.title(), wallet);
-                }
-                let has_pending = self.pending_navigation.is_some();
-                self.content(ui, ctx, focused && !has_pending);
-            });
+        self.stage.page_column(ui, |ui| {
+            // Wallet and signer pages draw their own header with an icon.
+            if !matches!(
+                self.stage,
+                Stage::Wallets
+                    | Stage::Signers
+                    | Stage::ViewPhrase
+                    | Stage::Delete
+                    | Stage::DeleteSigner
+            ) && (self.stage != Stage::Settings || self.message.is_empty())
+            {
+                let wallet = match self.stage {
+                    Stage::Success(_) => Some(self.name.as_str()),
+                    Stage::Secrets if self.session == Session::Import => Some(self.name.as_str()),
+                    _ => None,
+                };
+                theme::page_header(ui, self.title(), wallet);
+            }
+            let has_pending = self.pending_navigation.is_some();
+            self.content(ui, ctx, focused && !has_pending);
         });
     }
 }

@@ -1,14 +1,13 @@
 //! Only decoded signer keys leave this module. Text is never part of a creation
 //! request, a public summary, an error, or a command-line option.
 use super::{Curve, Result, SignerKey, WalletError};
+use crate::model::MAX_SECRET_BYTES;
 use std::{
     fs::File,
     io::{IsTerminal, Read},
     os::fd::AsFd,
 };
 use zeroize::Zeroizing;
-
-const LIMIT: usize = 4096;
 
 pub(super) fn stdin_key(curve: Curve) -> Result<SignerKey> {
     if std::io::stdin().is_terminal() {
@@ -24,9 +23,9 @@ pub(super) fn stdin_key(curve: Curve) -> Result<SignerKey> {
 }
 
 fn read_key(curve: Curve, input: impl Read) -> Result<SignerKey> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES + 1));
     input
-        .take((LIMIT + 1) as u64)
+        .take((MAX_SECRET_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| WalletError::Transport)?;
     parse_key(
@@ -36,7 +35,7 @@ fn read_key(curve: Curve, input: impl Read) -> Result<SignerKey> {
 }
 
 pub(crate) fn parse_key(curve: Curve, text: &str) -> Result<SignerKey> {
-    if text.len() > LIMIT {
+    if text.len() > MAX_SECRET_BYTES {
         return Err(WalletError::Input);
     }
     let text = text.trim_ascii();
@@ -166,7 +165,7 @@ mod tests {
             "gg".repeat(32),
             "0x".into(),
             format!("{SEED}\n{SEED}"),
-            format!("{SEED}{}", " ".repeat(LIMIT)),
+            format!("{SEED}{}", " ".repeat(MAX_SECRET_BYTES)),
             bs58::encode(&raw).into_string(),
             bs58::encode(&raw[32..]).into_string(),
             serde_json::to_string(&raw).unwrap(),

@@ -3,6 +3,7 @@ mod delete;
 mod import_input;
 mod passphrase;
 mod phrase;
+mod secret_input;
 mod settings;
 mod setup;
 mod signers;

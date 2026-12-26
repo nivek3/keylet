@@ -6,6 +6,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crate::error::{Result, WalletError};
 
+pub(crate) const MAX_SECRET_BYTES: usize = 4096;
+
 pub const ETH_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
 pub const SOL_DERIVATION_PATH: &str = "m/44'/501'/0'/0'";
 /// Account indices whose public addresses are cached for display without a key read.
@@ -427,7 +429,9 @@ fn check_wallet(wallet: &StoredWallet) -> Result<()> {
     if wallet.version != 1 {
         return Err(WalletError::Corrupt);
     }
-    if wallet.mnemonic.is_empty() || wallet.mnemonic.len() > 4096 || wallet.passphrase.len() > 4096
+    if wallet.mnemonic.is_empty()
+        || wallet.mnemonic.len() > MAX_SECRET_BYTES
+        || wallet.passphrase.len() > MAX_SECRET_BYTES
     {
         return Err(WalletError::Input);
     }
@@ -615,7 +619,7 @@ pub fn derive(
 }
 
 pub fn check_passphrase(passphrase: &str, confirmation: &str, empty: bool) -> Result<()> {
-    if passphrase.len() > 4096 || confirmation.len() > 4096 {
+    if passphrase.len() > MAX_SECRET_BYTES || confirmation.len() > MAX_SECRET_BYTES {
         return Err(WalletError::Input);
     }
     if if empty {

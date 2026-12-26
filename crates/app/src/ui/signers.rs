@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod creation_tests;
+use super::secret_input::{INCOMPLETE_INPUT, SecretInput, secret_input_field};
 use super::setup::{NAME_INPUT_LIMIT, PATH_INPUT_LIMIT};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     signer::{Create, parse_key},
     theme::{self, Action, RowValue},
 };
-use eframe::egui;
+use eframe::egui::{self, TextBuffer};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub(super) struct SignerView {
     pub(super) curve: Curve,
     pub(super) source_wallet: String,
     pub(super) path: String,
-    private_key: Zeroizing<String>,
+    private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
     pub(super) exportable: bool,
     pub(super) delete_target: Option<SignerSummary>,
@@ -76,7 +77,7 @@ impl Default for SignerView {
             source_wallet: String::new(),
             path: SOL_DERIVATION_PATH.into(),
             preview: None,
-            private_key: Zeroizing::new(String::with_capacity(4096)),
+            private_key: Zeroizing::default(),
             exportable: false,
             delete_target: None,
             delete_confirmed: false,
@@ -110,10 +111,13 @@ impl SignerView {
         validate: impl FnOnce(Curve, &str) -> crate::model::Result<(SignerKey, ImportPreview)>,
     ) -> &ImportPreview {
         self.preview.get_or_insert_with(|| {
-            if self.private_key.is_empty() {
+            let Ok(text) = self.private_key.complete() else {
+                return ImportPreview::Invalid;
+            };
+            if text.is_empty() {
                 return ImportPreview::Empty;
             }
-            match validate(self.curve, &self.private_key) {
+            match validate(self.curve, text) {
                 Ok((_, preview)) => preview,
                 Err(_) => ImportPreview::Invalid,
             }
@@ -123,7 +127,10 @@ impl SignerView {
     fn take_import(&mut self) -> crate::model::Result<Option<SignerKey>> {
         // Never authorize a submission from the cached display.
         let imported = if self.mode == NewSignerMode::Import {
-            validated_import(self.curve, &self.private_key).map(|(key, _)| Some(key))
+            self.private_key
+                .complete()
+                .and_then(|text| validated_import(self.curve, text))
+                .map(|(key, _)| Some(key))
         } else {
             Ok(None)
         };
@@ -493,8 +500,7 @@ impl WalletApp {
             theme::hint(ui, "Focus this window to enter a private key.");
             return;
         }
-        let field =
-            super::phrase::secret_field(ui, "Private Key", "signer-import", &mut *view.private_key);
+        let field = secret_input_field(ui, "Private Key", "signer-import", &mut *view.private_key);
         if field.changed() {
             view.import_changed();
             self.message.clear();
@@ -507,7 +513,7 @@ impl WalletApp {
             view.clear_import();
             match self.clipboard.paste_text() {
                 Ok(text) => {
-                    view.private_key.push_str(&text);
+                    view.private_key.insert_text(&text, 0);
                     self.message.clear();
                 }
                 Err(_) => self.message = "Unable to paste a private key.".into(),
@@ -523,7 +529,11 @@ impl WalletApp {
             ImportPreview::Invalid => {
                 theme::footnote_tinted(
                     ui,
-                    "Check the private key and selected curve.",
+                    if view.private_key.complete().is_err() {
+                        INCOMPLETE_INPUT
+                    } else {
+                        "Check the private key and selected curve."
+                    },
                     theme::palette(ui).amber,
                 );
             }
@@ -770,7 +780,7 @@ mod tests {
         let mut view = SignerView::default();
         let mut calls = 0;
         for (text, valid) in [("11".repeat(32), true), ("invalid".into(), false)] {
-            *view.private_key = text;
+            view.private_key.replace_with(&text);
             view.import_changed();
             for _ in 0..3 {
                 let preview = view.import_preview(|curve, text| {
@@ -795,19 +805,28 @@ mod tests {
     fn signer_submission_revalidates_and_clears_even_with_a_stale_preview() {
         let mut view = SignerView {
             mode: NewSignerMode::Import,
-            private_key: Zeroizing::new("11".repeat(32)),
             ..SignerView::default()
         };
+        view.private_key.replace_with(&"11".repeat(32));
         assert!(matches!(
             view.import_preview(validated_import),
             ImportPreview::Valid { .. }
         ));
-        view.private_key.push('x');
+        view.private_key.insert_text("x", 0);
         assert!(matches!(view.take_import(), Err(WalletError::Input)));
         assert!(view.private_key.is_empty());
         assert!(view.preview.is_none());
 
-        *view.private_key = "22".repeat(32);
+        view.private_key.replace_with(&"11".repeat(32));
+        assert!(matches!(
+            view.import_preview(validated_import),
+            ImportPreview::Valid { .. }
+        ));
+        view.private_key.insert_text(&"x".repeat(5000), 64);
+        view.private_key.delete_char_range(64..5064);
+        assert!(matches!(view.take_import(), Err(WalletError::Input)));
+
+        view.private_key.replace_with(&"22".repeat(32));
         assert!(view.take_import().unwrap().is_some());
         assert!(view.private_key.is_empty());
         assert!(view.preview.is_none());

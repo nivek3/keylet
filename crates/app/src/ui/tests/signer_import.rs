@@ -27,7 +27,8 @@ fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
     eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
     assert_eq!(raw.events, []);
     let fixture = "11".repeat(32);
-    app.clipboard.copy(&fixture).unwrap();
+    // A valid key padded to the byte limit must not hide a typed suffix.
+    app.clipboard.copy(&format!("{fixture:<4096}")).unwrap();
     let empty = "Keep the original key backed up. Paste leaves your clipboard unchanged.";
     for (preview, next) in [
         ("Verify Solana Address", "secp256k1 (EVM / BTC)"),
@@ -40,11 +41,23 @@ fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
         assert!(!labels(&output).any(|label| label.contains(&fixture)));
         ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
         let mut edit = screen();
-        edit.events.push(Event::Text("x".into()));
+        test_ui::press(&mut edit, egui::Key::End);
+        edit.events.push(Event::Text("xy".into()));
+        test_ui::press(&mut edit, egui::Key::Backspace);
         test_ui::text_rect(
             &draw(&mut app, edit, true),
             "Check the private key and selected curve.",
         );
+
+        let mut correct = screen();
+        test_ui::press(&mut correct, egui::Key::Backspace);
+        test_ui::text_rect(&draw(&mut app, correct, true), preview);
+        let mut large = screen();
+        large.events.push(Event::Text("界".repeat(10000)));
+        test_ui::press(&mut large, egui::Key::Backspace);
+        let invalid = draw(&mut app, large, true);
+        assert!(!labels(&invalid).any(|label| label == preview));
+        assert!(labels(&invalid).any(|label| label.contains("Clear or replace")));
         click(&mut app, "Paste");
         test_ui::text_rect(&draw(&mut app, screen(), true), preview);
         draw(&mut app, screen(), false);

@@ -1,4 +1,6 @@
-use super::import_phrase::{WORDS, import_app, queue_paste};
+use super::import_phrase::{
+    WORDS, click_label, import_app, passphrase_errors, queue_paste, type_passphrases,
+};
 use super::*;
 
 fn screen() -> egui::RawInput {
@@ -30,8 +32,7 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
     let full = format!("{WORDS} {WORDS}");
     app.import.paste_phrase(0, Some(&full)).unwrap();
     app.import.paste_phrase(0, Some("bad paste")).unwrap_err();
-    *app.passphrase = "fixture".into();
-    *app.repeated_passphrase = "fixture".into();
+    type_passphrases(&mut app, &ctx, ["fixture"; 2]);
     for blur in [false, true] {
         for label in ["24 words", "12 words"] {
             let out = draw(&mut app, &ctx, screen());
@@ -74,8 +75,7 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
         draw(&mut app, &ctx, cancel);
         draw(&mut app, &ctx, screen());
         assert_eq!(app.import.mnemonic.phrase().unwrap().as_str(), full);
-        assert_eq!(app.passphrase.as_str(), "fixture");
-        assert_eq!(app.repeated_passphrase.as_str(), "fixture");
+        assert_eq!(app.import.passphrase.values(), ["fixture"; 2]);
         assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
     }
 }
@@ -97,10 +97,9 @@ fn changed_board_never_displays_or_submits_an_unrequested_value() {
     test_ui::press(&mut raw, egui::Key::Tab);
     queue_paste(&mut app, "second");
     draw(&mut app, &ctx, raw);
-    draw(&mut app, &ctx, screen());
-    assert!(app.passphrase.is_empty());
-    assert_eq!(app.repeated_passphrase.as_str(), "second");
-    assert_eq!(app.import.failed_passphrases(), [true, false]);
+    let out = draw(&mut app, &ctx, screen());
+    assert_eq!(app.import.passphrase.values(), ["", "second"]);
+    assert_eq!(passphrase_errors(&out), [true, false]);
     assert!(app.prepare_wallet().is_err());
 }
 
@@ -116,8 +115,7 @@ fn focus_and_selection_are_independent_of_frame_boundaries() {
             };
             let (mut app, ctx) = form(start);
             if backward {
-                *app.passphrase = "old".into();
-                *app.repeated_passphrase = "old".into();
+                type_passphrases(&mut app, &ctx, ["old"; 2]);
             }
             let mut raw = screen();
             for step in 0..2 {
@@ -145,12 +143,12 @@ fn focus_and_selection_are_independent_of_frame_boundaries() {
             assert!(!labels(&out).any(|s| s == "coffee"));
             draw(&mut app, &ctx, screen());
             assert_eq!(
-                app.passphrase.as_str(),
+                app.import.passphrase.values()[0],
                 "coffee",
                 "backward={backward} split={split}"
             );
             assert_eq!(
-                app.repeated_passphrase.as_str(),
+                app.import.passphrase.values()[1],
                 if backward { "old" } else { "" }
             );
             assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
@@ -161,7 +159,7 @@ fn focus_and_selection_are_independent_of_frame_boundaries() {
 #[test]
 fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
-    app.no_passphrase = true;
+    click_label(&mut app, &ctx, "No passphrase");
     app.import
         .paste_phrase(0, Some(&"abstract ".repeat(24)))
         .unwrap();
@@ -221,7 +219,7 @@ fn click_then_tab_chain_starts_from_clicked_cell_without_prior_focus() {
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
-    assert_eq!(app.passphrase.as_str(), "coffee");
+    assert_eq!(app.import.passphrase.values()[0], "coffee");
 }
 
 #[test]
@@ -234,7 +232,7 @@ fn text_on_either_side_of_a_click_stays_in_its_own_field() {
     raw.events.push(Event::Text("a".into()));
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
-    assert_eq!(app.passphrase.as_str(), "coffee");
+    assert_eq!(app.import.passphrase.values()[0], "coffee");
     assert_eq!(app.import.mnemonic.words[0].as_str(), "atest");
 }
 
@@ -249,11 +247,11 @@ fn unmatched_native_key_cannot_shift_paste_across_tab() {
     assert!(!app.clipboard_gate.simulate_key("", 0, false));
     draw(&mut app, &ctx, raw);
     assert_eq!(app.import.mnemonic.words[11].as_str(), "junk");
-    assert!(app.passphrase.is_empty());
+    assert_eq!(app.import.passphrase.values()[0], "");
     assert!(app.import_blocked());
     queue_paste(&mut app, "coffee");
     draw(&mut app, &ctx, screen());
-    assert_eq!(app.passphrase.as_str(), "coffee");
+    assert_eq!(app.import.passphrase.values()[0], "coffee");
     assert!(!app.import_blocked());
 }
 
@@ -261,8 +259,8 @@ fn unmatched_native_key_cannot_shift_paste_across_tab() {
 fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     let (mut app, ctx) = form(Id::new("passphrase"));
     app.import.paste_phrase(0, None).unwrap_err();
-    app.import
-        .record_passphrase_paste(0, Err(WalletError::Input));
+    queue_paste(&mut app, "invalid\n");
+    draw(&mut app, &ctx, screen());
     queue_paste(&mut app, "queued");
     let mut raw = screen();
     eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
@@ -275,9 +273,11 @@ fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     assert!(!app.import.has_pending_input());
     assert!(app.clipboard_gate.take_pastes(0).next().is_none());
     assert!(app.import.mnemonic.visible_until.is_none());
+    let out = draw(&mut app, &ctx, screen());
+    assert_eq!(app.import.passphrase.values()[0], "");
+    assert_eq!(passphrase_errors(&out), [true, false]);
+    ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
+    queue_paste(&mut app, "retry");
     draw(&mut app, &ctx, screen());
-    assert!(app.passphrase.is_empty());
-    assert_eq!(app.import.failed_passphrases(), [true, false]);
-    app.import.record_passphrase_paste(0, Ok(()));
     assert_eq!(app.import.ready().err(), Some(WalletError::Mnemonic));
 }

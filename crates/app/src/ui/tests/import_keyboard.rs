@@ -14,7 +14,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     );
     queue_paste(&mut app, "coffee");
     let out = import_frame(&mut app, &ctx, click);
-    assert_eq!(app.passphrase.as_str(), "coffee");
+    assert_eq!(app.import.passphrase.values()[0], "coffee");
     assert!(app.import.mnemonic.words[0].is_empty());
     assert!(!labels(&out).any(|s| s.contains("coffee")));
     let mut click = screen();
@@ -29,7 +29,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     import_frame(&mut app, &ctx, space);
     assert_eq!(app.import.mnemonic.words[0].as_str(), "test");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
-    assert_eq!(app.passphrase.as_str(), "coffee");
+    assert_eq!(app.import.passphrase.values()[0], "coffee");
 }
 
 #[test]
@@ -51,15 +51,15 @@ fn tab_before_paste_selects_the_next_field_even_across_frames() {
             import_frame(&mut app, &ctx, input);
             assert_eq!(ctx.memory(egui::Memory::focused), Some(Id::new(target)));
         }
-        assert_eq!(app.passphrase.as_str(), "first");
-        assert_eq!(app.repeated_passphrase.as_str(), "second");
+        assert_eq!(app.import.passphrase.values()[0], "first");
+        assert_eq!(app.import.passphrase.values()[1], "second");
     }
 }
 
 #[test]
 fn import_select_all_paste_then_tab_preserves_order() {
     let (mut app, ctx) = import_app();
-    *app.passphrase = "old".into();
+    type_passphrases(&mut app, &ctx, ["old", ""]);
     import_frame(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(Id::new("passphrase")));
     let mut input = select_all_input();
@@ -68,8 +68,8 @@ fn import_select_all_paste_then_tab_preserves_order() {
     test_ui::press(&mut input, egui::Key::Tab);
     import_frame(&mut app, &ctx, input);
     import_frame(&mut app, &ctx, screen());
-    assert_eq!(app.passphrase.as_str(), "replacement");
-    assert!(app.repeated_passphrase.is_empty());
+    assert_eq!(app.import.passphrase.values()[0], "replacement");
+    assert_eq!(app.import.passphrase.values()[1], "");
     assert_eq!(
         ctx.memory(egui::Memory::focused),
         Some(Id::new("repeat-passphrase"))
@@ -91,9 +91,9 @@ fn tab_separates_pastes_in_the_same_frame() {
         let mut tab = screen();
         test_ui::press(&mut tab, egui::Key::Tab);
         import_frame(&mut app, &ctx, tab);
-        assert_eq!(app.passphrase.as_str(), "fixture");
+        assert_eq!(app.import.passphrase.values()[0], "fixture");
         assert_eq!(
-            app.repeated_passphrase.as_str(),
+            app.import.passphrase.values()[1],
             if paste_again { "fixture" } else { "" }
         );
         assert_eq!(
@@ -127,10 +127,10 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     let passphrase = "  测试 passphrase  ";
     app.clipboard.copy(passphrase).unwrap();
     paste(&mut app, Id::new("passphrase"), true);
-    assert_eq!(app.passphrase.as_str(), passphrase);
-    assert!(app.repeated_passphrase.is_empty());
+    assert_eq!(app.import.passphrase.values()[0], passphrase);
+    assert_eq!(app.import.passphrase.values()[1], "");
     paste(&mut app, Id::new("repeat-passphrase"), true);
-    assert_eq!(app.repeated_passphrase.as_str(), passphrase);
+    assert_eq!(app.import.passphrase.values()[1], passphrase);
     let id = Id::new("repeat-passphrase");
     let mut state = TextEdit::load_state(&ctx, id).unwrap();
     state
@@ -142,22 +142,23 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     state.store(&ctx, id);
     app.clipboard.copy("new").unwrap();
     paste(&mut app, Id::new("repeat-passphrase"), true);
-    assert_eq!(app.repeated_passphrase.as_str(), "  new passphrase  ");
+    assert_eq!(app.import.passphrase.values()[1], "  new passphrase  ");
     for (key, code) in [("c", 8), ("x", 7)] {
         assert!(app.clipboard_gate.simulate_command_key(key, code));
         assert!(app.clipboard_gate.take_pastes(0).next().is_none());
     }
     app.clipboard.copy("invalid\npassphrase").unwrap();
     paste(&mut app, Id::new("passphrase"), true);
-    assert_eq!(app.passphrase.as_str(), passphrase);
-    assert_eq!(app.import.failed_passphrases(), [true, false]);
+    assert_eq!(app.import.passphrase.values()[0], passphrase);
+    let out = import_frame(&mut app, &ctx, screen());
+    assert_eq!(passphrase_errors(&out), [true, false]);
     app.clipboard.copy(&"a".repeat(4096)).unwrap();
     paste(&mut app, ImportPhrase::id(0), true);
     assert_eq!(app.import.mnemonic.words[0].as_str(), "fixture");
     app.setup = WalletSetup::Create;
     app.clipboard.copy("blocked").unwrap();
     paste(&mut app, Id::new("passphrase"), true);
-    assert_eq!(app.passphrase.as_str(), passphrase);
+    assert_eq!(app.import.passphrase.values()[0], passphrase);
 }
 
 #[test]

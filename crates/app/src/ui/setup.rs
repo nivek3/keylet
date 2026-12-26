@@ -1,6 +1,6 @@
 use super::phrase::{
-    MIN_RECOVERY_CARD_HEIGHT, PASSPHRASE_IDS, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE,
-    backup_fields, phrase_card, secret_field,
+    MIN_RECOVERY_CARD_HEIGHT, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE, backup_fields,
+    phrase_card,
 };
 use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
@@ -8,13 +8,12 @@ use crate::{
     macos,
     model::{
         Curve, ETH_DERIVATION_PATH, PendingWallet, Result, StoredWallet, WalletError, WalletSetup,
-        WalletSummary, account_path, check_passphrase, derive,
+        WalletSummary, account_path, derive,
     },
     theme::{self, Action},
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use std::time::Instant;
-use zeroize::Zeroize;
 
 const IDENTIFIER_INPUT_LIMIT: usize = 128;
 const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
@@ -132,11 +131,7 @@ impl WalletApp {
         let request = self.request();
         request.validate()?;
         // Preserve passphrase error priority over mnemonic errors.
-        check_passphrase(
-            &self.passphrase,
-            &self.repeated_passphrase,
-            self.no_passphrase,
-        )?;
+        let passphrase = self.import.passphrase.validated()?;
         let mut words = if self.setup == WalletSetup::Create {
             macos::generate_mnemonic()?
         } else {
@@ -146,7 +141,7 @@ impl WalletApp {
             version: 1,
             mnemonic: std::mem::take(&mut *words),
             // Keep the form value available for retry after derivation or save errors.
-            passphrase: self.passphrase.to_string(),
+            passphrase: passphrase.to_owned(),
         };
         let pair = derive(&wallet, &request, self.expected_identifier())?;
         self.public_key = pair.public_key;
@@ -158,8 +153,7 @@ impl WalletApp {
         let wallet = self.prepare_wallet()?;
         self.pending = Some(PendingWallet::new(wallet, self.setup));
         if self.setup == WalletSetup::Create {
-            self.passphrase.zeroize();
-            self.repeated_passphrase.zeroize();
+            self.import.passphrase = self.import.passphrase.choice_only();
             self.message.clear();
             self.stage = Stage::Reveal;
             Ok(())
@@ -229,7 +223,6 @@ impl WalletApp {
     pub(super) fn start_wallet_setup(&mut self, setup: WalletSetup) {
         self.wipe_draft();
         self.setup = setup;
-        self.no_passphrase = false;
         self.advanced_details = false;
         self.name.clear();
         self.expected.clear();
@@ -322,43 +315,11 @@ impl WalletApp {
             theme::stepper(ui, self.setup_steps(), 1);
         }
         if focused {
-            let importing = self.setup == WalletSetup::Import;
-            if importing {
+            if self.setup == WalletSetup::Import {
                 self.apply_import_commands(ctx);
                 self.import.show_phrase(ui);
             }
-            for (index, (label, value)) in [
-                ("Passphrase (optional)", &mut self.passphrase),
-                ("Confirm passphrase", &mut self.repeated_passphrase),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if importing {
-                    self.import.passphrase_field(ui, index, label, value);
-                } else {
-                    secret_field(ui, label, PASSPHRASE_IDS[index], &mut **value);
-                }
-            }
-            if ui
-                .checkbox(&mut self.no_passphrase, "No passphrase")
-                .changed()
-                && self.no_passphrase
-                && importing
-            {
-                self.import
-                    .choose_no_passphrase(&self.passphrase, &self.repeated_passphrase);
-            }
-            let p = theme::palette(ui);
-            if !self.no_passphrase && !self.passphrase.is_empty() {
-                theme::footnote_tinted(
-                    ui,
-                    "A BIP-39 passphrase derives a completely different wallet. Spaces count. It is not your Mac login password.",
-                    p.amber,
-                );
-            } else {
-                theme::hint(ui, "A BIP-39 passphrase changes the wallet. Spaces count.");
-            }
+            self.import.passphrase.show(ui, self.setup);
         } else {
             self.import.lose_focus();
             ui.label("Focus this window to enter wallet secrets.");

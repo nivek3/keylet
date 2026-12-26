@@ -37,6 +37,32 @@ pub(super) fn import_frame(
     })
 }
 
+pub(super) fn type_passphrases(app: &mut WalletApp, ctx: &egui::Context, values: [&str; 2]) {
+    import_frame(app, ctx, screen());
+    for (id, value) in passphrase::PASSPHRASE_IDS.into_iter().zip(values) {
+        if !value.is_empty() {
+            ctx.memory_mut(|m| m.request_focus(Id::new(id)));
+            let mut input = screen();
+            input.events.push(Event::Text(value.into()));
+            import_frame(app, ctx, input);
+        }
+    }
+    assert_eq!(app.import.passphrase.values(), values);
+}
+
+pub(super) fn passphrase_errors(out: &egui::FullOutput) -> [bool; 2] {
+    let mut errors = [false; 2];
+    let mut index = 0;
+    for label in labels(out) {
+        if label == "Confirm passphrase" {
+            index = 1;
+        } else if label.starts_with("Paste failed. Paste again") {
+            errors[index] = true;
+        }
+    }
+    errors
+}
+
 pub(super) fn select_all_input() -> egui::RawInput {
     key_input(egui::Key::A, egui::Modifiers::COMMAND)
 }
@@ -73,7 +99,7 @@ fn resize(app: &mut WalletApp, ctx: &egui::Context, count: usize) {
 #[test]
 fn shortening_waits_for_confirmation_before_import() {
     let (mut app, ctx) = import_app();
-    app.no_passphrase = true;
+    click_label(&mut app, &ctx, "No passphrase");
     let full = format!("{WORDS}{}", " abstract".repeat(12));
     app.import.paste_phrase(0, Some(&full)).unwrap();
 
@@ -134,9 +160,8 @@ fn only_seed_words_can_be_revealed_and_focus_loss_masks_them() {
         );
     };
     check(import_frame(&mut app, &ctx, screen()), false);
-    assert!(app.passphrase.is_empty() && app.repeated_passphrase.is_empty());
-    *app.passphrase = "secret fixture".into();
-    *app.repeated_passphrase = "secret fixture".into();
+    assert_eq!(app.import.passphrase.values(), ["", ""]);
+    type_passphrases(&mut app, &ctx, ["secret fixture"; 2]);
     let toggle = |app: &mut WalletApp, label| check(click_label(app, &ctx, label), label == "Show");
     toggle(&mut app, "Show");
     toggle(&mut app, "Hide");

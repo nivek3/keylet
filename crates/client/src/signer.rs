@@ -5,7 +5,7 @@
 //! process. Every response is verified against the reported public key.
 
 use super::{
-    BridgeResult, ClientError,
+    BridgeResult,
     ClientError::InvalidHelperResponse,
     helper::{self, HelperProcess, Reply, TIMEOUT},
     protocol, validation,
@@ -194,9 +194,7 @@ impl SessionPool {
         cancelled: &impl Fn() -> bool,
     ) -> BridgeResult<SessionLease<'a>> {
         loop {
-            if cancelled() {
-                return Err(ClientError::Wallet(WalletError::Cancelled));
-            }
+            helper::check_cancelled(cancelled)?;
             let mut slots = self.slots.lock().map_err(|_| WalletError::Keychain)?;
             if let Some(retire) = idle_session_to_close(&mut slots, key) {
                 self.close(slots, &retire);
@@ -234,7 +232,7 @@ impl SessionPool {
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::InvalidSignerRequest`] for invalid input, or a client error for discovery,
+/// Returns [`crate::ClientError::InvalidSignerRequest`] for invalid input, or a client error for discovery,
 /// transport, app, or verification failures.
 pub fn sign(input: &Value, cancelled: impl Fn() -> bool) -> BridgeResult<Signature> {
     sign_with(input, super::discovery::app_executable, cancelled)
@@ -260,7 +258,7 @@ pub fn sign_for_test(
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::InvalidSignerRequest`] for invalid input, or a client error for discovery,
+/// Returns [`crate::ClientError::InvalidSignerRequest`] for invalid input, or a client error for discovery,
 /// transport, or app failures.
 pub fn public_key(input: &Value, cancelled: impl Fn() -> bool) -> BridgeResult<SignerPublicKey> {
     public_key_with(input, super::discovery::app_executable, cancelled)
@@ -287,7 +285,7 @@ fn sign_with(
 ) -> BridgeResult<Signature> {
     let validation::SignRequest { name, payload, ttl } = validation::sign(input)?;
     let key = SessionKey {
-        helper: discover()?,
+        helper: helper::discover(discover, &cancelled)?,
         name,
         ttl,
     };
@@ -301,10 +299,10 @@ fn sign_with(
         if let Some(ttl) = key.ttl {
             command.arg("--ttl").arg(ttl.to_string());
         }
-        HelperProcess::spawn(&mut command)?
+        HelperProcess::spawn(&mut command, &cancelled)?
     };
-    process.write_line(&json!({ "payload": encode_hex(&payload) }))?;
-    let (line, err) = process.read_line(Reply::Signer, TIMEOUT, cancelled)?;
+    process.write_line(&json!({ "payload": encode_hex(&payload) }), &cancelled)?;
+    let (line, err) = process.read_line(Reply::SignerSession, TIMEOUT, cancelled)?;
     let signature = parse_signature(&key.name, &payload, &line, &err)?;
     if pool.can_retain(ttl) {
         lease.session = Some(Session {
@@ -321,13 +319,14 @@ fn public_key_with(
     cancelled: impl Fn() -> bool,
 ) -> BridgeResult<SignerPublicKey> {
     let name = validation::public_key(input)?;
-    let helper = discover()?;
+    let helper = helper::discover(discover, &cancelled)?;
     let mut process = HelperProcess::spawn(
         helper::command(&helper)
             .args(["signer", "public-key", &name])
             .stdin(Stdio::null()),
+        &cancelled,
     )?;
-    let (line, err) = process.read_line(Reply::Signer, TIMEOUT, cancelled)?;
+    let (line, err) = process.read_line(Reply::PublicKey, TIMEOUT, cancelled)?;
     let response: SignerReply = protocol::reply(&line, &err)?;
     if response.signature.is_some() || response.recovery_id.is_some() {
         return Err(InvalidHelperResponse);
@@ -458,6 +457,7 @@ fn parse_signature(name: &str, payload: &[u8], line: &[u8], err: &[u8]) -> Bridg
 mod tests {
     use super::*;
     use crate::{
+        ClientError,
         ClientError::InvalidSignerRequest,
         tests::{assert_discovery, fixture},
     };
@@ -541,6 +541,35 @@ mod tests {
             assert_discovery(InvalidSignerRequest, |discover| {
                 sign_with(&input, discover, || false)
             });
+        }
+    }
+
+    #[test]
+    fn cancelled_requests_skip_discovery() {
+        let cancelled = ClientError::Wallet(WalletError::Cancelled);
+        assert_discovery(cancelled, |discover| {
+            public_key_with(&json!({"name": "sol"}), discover, || true)
+        });
+        let input = json!({"name": "sol", "payload": "0x00"});
+        assert_discovery(cancelled, |discover| sign_with(&input, discover, || true));
+    }
+
+    #[test]
+    fn cancelling_during_discovery_prevents_launch() {
+        for discovery in [
+            Ok(PathBuf::from("/dev/null/not-an-executable")),
+            Err(ClientError::AppNotFound),
+        ] {
+            let cancelled = std::cell::Cell::new(false);
+            let result = public_key_with(
+                &json!({"name": "sol"}),
+                || {
+                    cancelled.set(true);
+                    discovery
+                },
+                || cancelled.get(),
+            );
+            assert_eq!(result.err(), Some(WalletError::Cancelled.into()));
         }
     }
 
@@ -827,14 +856,52 @@ done"#
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn public_key_reply() -> Value {
+        let public = "0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        json!({
+            "name": "sol",
+            "curve": "ed25519",
+            "publicKey": public,
+            "address": bs58::encode(decode_hex(public).unwrap()).into_string(),
+        })
+    }
+
+    #[test]
+    fn public_key_checks_exit_status_after_the_response() {
+        for (trailer, expected) in [
+            (
+                "exec 1>&- 2>&-\n/bin/sleep 0.05\nexit 1",
+                ClientError::HelperFailed,
+            ),
+            (
+                "/bin/sleep 0.05\necho INVALID_INPUT >&2\nexit 1",
+                WalletError::Input.into(),
+            ),
+        ] {
+            let (root, helper) = fixture(&format!("echo '{}'\n{trailer}\n", public_key_reply()));
+            let result = public_key_with(&json!({"name": "sol"}), || Ok(helper), || false);
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(result.err(), Some(expected), "{trailer}");
+        }
+    }
+
+    #[test]
+    fn public_key_rejects_a_second_line_from_an_inherited_pipe() {
+        // Even an empty line would be accepted as whitespace by a JSON decoder.
+        let (root, helper) = fixture(&format!(
+            "echo '{}'\n(/bin/sleep 0.05; echo) &\nexit 0\n",
+            public_key_reply()
+        ));
+        let result = public_key_with(&json!({"name": "sol"}), || Ok(helper), || false);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.err(), Some(InvalidHelperResponse));
+    }
+
     #[test]
     fn public_key_reads_one_response_and_reports_app_errors() {
-        let response = ed_response("sol", b"x");
-        let mut public = response.as_object().unwrap().clone();
-        public.remove("signature");
+        let public = public_key_reply();
         let (root, helper) = fixture(&format!(
-            "[ \"$*\" = 'signer public-key sol' ] || {{ echo INVALID_INPUT >&2; exit 1; }}\necho '{}'\n",
-            Value::Object(public.clone())
+            "[ \"$*\" = 'signer public-key sol' ] || {{ echo INVALID_INPUT >&2; exit 1; }}\necho '{public}'\n"
         ));
         let read = |input: &Value| public_key_with(input, || Ok(helper.clone()), || false);
         let key = read(&json!({"name": "sol"})).unwrap();
@@ -853,6 +920,14 @@ done"#
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn shell(script: &str) -> HelperProcess {
+        HelperProcess::spawn(
+            helper::command(Path::new("/bin/sh")).args(["-c", script]),
+            &|| false,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn signer_rejects_extra_lines_and_oversized_output() {
         for script in [
@@ -860,34 +935,40 @@ done"#
             r"printf '%4096d\n' 0",
             "printf '%1025d' 0 >&2",
         ] {
-            let mut process =
-                HelperProcess::spawn(helper::command(Path::new("/bin/sh")).args(["-c", script]))
-                    .unwrap();
             assert_eq!(
-                process.read_line(Reply::Signer, Duration::from_secs(2), || false),
+                shell(script).read_line(Reply::SignerSession, Duration::from_secs(2), || false),
                 Err(InvalidHelperResponse)
             );
         }
     }
 
     #[test]
-    fn stalled_signer_times_out_and_cancellation_stops_waiting() {
-        let (root, helper) = fixture("/bin/sleep 2\n");
+    fn public_key_timeout_still_applies_after_exit_with_inherited_pipes() {
+        let mut process = shell("echo '{}'; /bin/sleep 2 & exit 0");
         let start = Instant::now();
-        let mut process = HelperProcess::spawn(helper::command(&helper).arg("signer")).unwrap();
+        assert_eq!(
+            process.read_line(Reply::PublicKey, Duration::from_millis(100), || false),
+            Err(ClientError::AuthenticationTimeout)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stalled_signer_times_out_and_cancellation_stops_waiting() {
+        let start = Instant::now();
+        let mut process = shell("/bin/sleep 2");
         assert_eq!(
             process
-                .read_line(Reply::Signer, Duration::from_millis(40), || false)
+                .read_line(Reply::SignerSession, Duration::from_millis(40), || false)
                 .err(),
             Some(ClientError::AuthenticationTimeout)
         );
         assert_eq!(
             process
-                .read_line(Reply::Signer, Duration::from_secs(5), || true)
+                .read_line(Reply::SignerSession, Duration::from_secs(5), || true)
                 .err(),
             Some(ClientError::Wallet(WalletError::Cancelled))
         );
         assert!(start.elapsed() < Duration::from_secs(1));
-        fs::remove_dir_all(root).unwrap();
     }
 }

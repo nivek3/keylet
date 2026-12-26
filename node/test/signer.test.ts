@@ -214,6 +214,21 @@ test('signWithSigner bounds the view and hex string before calling the bridge', 
   }
 });
 
+test('signWithSigner respects fixed and length-tracking views after shared buffer growth', macOnly, async (t) => {
+  mockSigner(t);
+  const name = 'sol-shared';
+  const { fixed, tracking } = runInNewContext(`
+    const buffer = new SharedArrayBuffer(2, { maxByteLength: 1234 });
+    const fixed = new Uint8Array(buffer, 1, 1);
+    const tracking = new Uint8Array(buffer, 1);
+    fixed[0] = 0xab;
+    buffer.grow(1234);
+    ({ fixed, tracking });
+  `);
+  assert.deepEqual(await signWithSigner({ name, payload: fixed }), await sign({ name, payload: '0xab' }));
+  await assert.rejects(signWithSigner({ name, payload: tracking }), { message: 'Invalid signer request' });
+});
+
 test('signWithSigner rejects invalid request shapes without forwarding a payload', macOnly, async (t) => {
   const forward = mockSigner(t);
   const name = 'sol-shape';
@@ -241,6 +256,7 @@ test('signWithSigner uses the actual view even when its metadata is shadowed', m
   const expected = await sign({ name, payload: '0x0304' });
   const view = Uint8Array.of(2, 3, 4).subarray(1);
   Object.defineProperty(view, 'byteOffset', { value: 0 });
+  Object.defineProperty(view.buffer, 'byteLength', { value: 0 });
   assert.deepEqual(await signWithSigner({ name, payload: view }), expected);
 
   const bytes = Buffer.of(3, 4);

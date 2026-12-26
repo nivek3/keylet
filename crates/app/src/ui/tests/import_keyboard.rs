@@ -6,7 +6,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     let ctx = test_ui::context();
     let mut app = test_app();
     app.stage = Stage::Secrets;
-    app.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
+    app.import.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
     let screen = || test_ui::screen(460.0, 670.0);
     let out = import_frame(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
@@ -19,7 +19,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     assert!(app.clipboard_gate.simulate_command_key("v", 9));
     let out = import_frame(&mut app, &ctx, click);
     assert_eq!(app.passphrase.as_str(), "coffee");
-    assert!(app.mnemonic.words[0].is_empty());
+    assert!(app.import.mnemonic.words[0].is_empty());
     assert!(
         !out.shapes.iter().any(
             |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("coffee"))
@@ -36,7 +36,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     let mut space = screen();
     space.events.push(Event::Text(" ".into()));
     import_frame(&mut app, &ctx, space);
-    assert_eq!(app.mnemonic.words[0].as_str(), "test");
+    assert_eq!(app.import.mnemonic.words[0].as_str(), "test");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
     assert_eq!(app.passphrase.as_str(), "coffee");
 }
@@ -184,9 +184,9 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     app.clipboard.copy("fixture").unwrap();
     paste(&mut app, Id::new("wallet-search"), true);
     paste(&mut app, ImportPhrase::id(0), false);
-    assert!(app.mnemonic.words[0].is_empty());
+    assert!(app.import.mnemonic.words[0].is_empty());
     paste(&mut app, ImportPhrase::id(0), true);
-    assert_eq!(app.mnemonic.words[0].as_str(), "fixture");
+    assert_eq!(app.import.mnemonic.words[0].as_str(), "fixture");
     let passphrase = "  测试 passphrase  ";
     app.clipboard.copy(passphrase).unwrap();
     paste(&mut app, Id::new("passphrase"), true);
@@ -213,10 +213,10 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     app.clipboard.copy("invalid\npassphrase").unwrap();
     paste(&mut app, Id::new("passphrase"), true);
     assert_eq!(app.passphrase.as_str(), passphrase);
-    assert_eq!(app.import_guard.failed_passphrases, [true, false]);
+    assert_eq!(app.import.failed_passphrases(), [true, false]);
     app.clipboard.copy(&"a".repeat(4096)).unwrap();
     paste(&mut app, ImportPhrase::id(0), true);
-    assert_eq!(app.mnemonic.words[0].as_str(), "fixture");
+    assert_eq!(app.import.mnemonic.words[0].as_str(), "fixture");
     app.setup = WalletSetup::Create;
     app.clipboard.copy("blocked").unwrap();
     paste(&mut app, Id::new("passphrase"), true);
@@ -241,7 +241,7 @@ fn import_command_v_fills_masked_phrase_without_changing_clipboard() {
     draw(&mut app, screen());
     let output = draw(&mut app, screen());
     assert_eq!(
-        app.import_phrase().unwrap().as_str(),
+        app.import.phrase().unwrap().as_str(),
         words.replace('\n', " ")
     );
     assert_eq!(app.clipboard.paste_text().unwrap().as_str(), words);

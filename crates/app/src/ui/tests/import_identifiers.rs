@@ -72,7 +72,7 @@ fn import_checks_supplied_identifiers_before_saving() {
         app.path = crate::model::account_path(curve, 0);
         app.name = "demo".into();
         app.no_passphrase = true;
-        app.paste_phrase(0, Some(WORDS)).unwrap();
+        app.import.paste_phrase(0, Some(WORDS)).unwrap();
         app.prepare_wallet().unwrap();
         assert_eq!(app.identifier, expected);
         app.expected = expected.into();

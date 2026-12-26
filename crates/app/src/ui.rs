@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use eframe::egui::{self, Event, ViewportCommand};
+use import_input::ImportDraft;
 use phrase::{BackupConfirmation, ImportPhrase, PhraseReveal};
 #[cfg(test)]
 use phrase::{MIN_RECOVERY_CARD_HEIGHT, phrase_card};
@@ -124,9 +125,7 @@ struct WalletApp {
     path: String,
     curve: Curve,
     expected: String,
-    mnemonic: ImportPhrase,
-    import_guard: setup::ImportDraftGuard,
-    import_input: import_input::ImportInputQueue,
+    import: ImportDraft,
     passphrase: Zeroizing<String>,
     repeated_passphrase: Zeroizing<String>,
     backup_confirmation: BackupConfirmation,
@@ -195,9 +194,7 @@ impl WalletApp {
             path: ETH_DERIVATION_PATH.into(),
             curve: Curve::Secp256k1,
             expected: String::new(),
-            mnemonic: ImportPhrase::default(),
-            import_guard: setup::ImportDraftGuard::default(),
-            import_input: import_input::ImportInputQueue::default(),
+            import: ImportDraft::default(),
             passphrase: Zeroizing::new(String::new()),
             repeated_passphrase: Zeroizing::new(String::new()),
             backup_confirmation: BackupConfirmation::default(),
@@ -297,9 +294,7 @@ impl WalletApp {
         self.account_view = accounts::AccountView::default();
         self.revealed.clear();
         self.clipboard.clear();
-        self.mnemonic = ImportPhrase::default();
-        self.import_guard = setup::ImportDraftGuard::default();
-        self.import_input = import_input::ImportInputQueue::default();
+        self.import = ImportDraft::default();
         self.passphrase.zeroize();
         self.repeated_passphrase.zeroize();
         self.backup_confirmation.clear();
@@ -628,16 +623,7 @@ impl eframe::App for WalletApp {
             raw.focused = false;
             ctx.request_repaint();
         }
-        if self.stage == Stage::Secrets
-            && self.setup == WalletSetup::Import
-            && raw.focused
-            && self.pending_navigation.is_none()
-        {
-            self.order_import_events(ctx, raw);
-        } else {
-            self.import_input.clear_events();
-            self.clipboard_gate.clear_pastes();
-        }
+        self.order_import_events(ctx, raw);
     }
 
     fn persist_egui_memory(&self) -> bool {

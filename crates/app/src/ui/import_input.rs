@@ -1,11 +1,147 @@
 use super::{
-    ImportPhrase, WalletApp,
-    phrase::{PASSPHRASE_IDS, set_cursor},
+    ImportPhrase, Stage, WalletApp,
+    phrase::{PASSPHRASE_IDS, secret_field, set_cursor, track_secret_edit},
 };
-use crate::model::{Result, WalletError};
+use crate::{
+    model::{Result, WalletError, WalletSetup},
+    theme,
+};
 use eframe::egui::{self, Event, Id, Key, TextBuffer, TextEdit};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
+
+struct WordRemoval {
+    keep: usize,
+    filled: usize,
+}
+
+/// Uncommitted import edits. The two passphrase buffers are shared with wallet
+/// creation, but their paste failures apply only to this import.
+#[derive(Default)]
+pub(super) struct ImportDraft {
+    pub(super) mnemonic: ImportPhrase,
+    input: ImportInputQueue,
+    removal: Option<WordRemoval>,
+    phrase_failed: bool,
+    failed_passphrases: [bool; 2],
+}
+
+impl ImportDraft {
+    #[cfg(test)]
+    pub(super) fn failed_passphrases(&self) -> [bool; 2] {
+        self.failed_passphrases
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_input(&self) -> bool {
+        self.input.has_pending()
+    }
+
+    // The button and the submission path must agree even between egui passes.
+    // Word validation and derivation happen only when submitting.
+    pub(super) fn ready(&self) -> Result<()> {
+        if self.input.has_pending()
+            || self.removal.is_some()
+            || self.failed_passphrases.contains(&true)
+        {
+            return Err(WalletError::Input);
+        }
+        if self.phrase_failed {
+            return Err(WalletError::Mnemonic);
+        }
+        Ok(())
+    }
+
+    pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
+        self.ready()?;
+        self.mnemonic.phrase()
+    }
+
+    pub(super) fn paste_phrase(&mut self, index: usize, text: Option<&str>) -> Result<()> {
+        let result = text
+            .ok_or(WalletError::Input)
+            .and_then(|text| self.mnemonic.paste(index, text, self.phrase_failed));
+        self.phrase_failed = result.is_err();
+        result
+    }
+
+    pub(super) fn show_phrase(&mut self, ui: &mut egui::Ui) {
+        let keep = self.mnemonic.header(ui);
+        if keep != self.mnemonic.words.len() {
+            // Only a manual change can discard part of a phrase. A complete
+            // paste validates its replacement before changing any cells.
+            let filled = self
+                .mnemonic
+                .words
+                .iter()
+                .skip(keep)
+                .filter(|w| !w.is_empty())
+                .count();
+            if filled == 0 {
+                self.mnemonic.words.resize_with(keep, Zeroizing::default);
+            } else {
+                self.input.clear_events();
+                self.mnemonic.visible_until = None;
+                self.removal = Some(WordRemoval { keep, filled });
+            }
+        }
+        if self.removal.is_some() {
+            ui.disable();
+        }
+        self.mnemonic.show_words(ui, &mut self.phrase_failed);
+    }
+
+    pub(super) fn removal_count(&self) -> Option<usize> {
+        self.removal.as_ref().map(|removal| removal.filled)
+    }
+
+    pub(super) fn finish_removal(&mut self, confirmed: bool) {
+        if let Some(removal) = self.removal.take()
+            && confirmed
+        {
+            self.mnemonic.words.truncate(removal.keep);
+        }
+    }
+
+    pub(super) fn lose_focus(&mut self) {
+        self.removal = None;
+        self.mnemonic.visible_until = None;
+        self.input.clear_events();
+    }
+
+    pub(super) fn record_passphrase_paste(&mut self, index: usize, result: Result<()>) {
+        self.failed_passphrases[index] = result.is_err();
+    }
+
+    pub(super) fn passphrase_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        label: &str,
+        value: &mut Zeroizing<String>,
+    ) {
+        let failed = &mut self.failed_passphrases[index];
+        let (_, before) = track_secret_edit(value, *failed, |buffer| {
+            secret_field(ui, label, PASSPHRASE_IDS[index], buffer)
+        });
+        if before.is_some_and(|old| old != *value) {
+            *failed = false;
+        }
+        if *failed {
+            theme::footnote_tinted(
+                ui,
+                "Paste failed. Paste again or edit this field to continue.",
+                theme::palette(ui).danger_ink,
+            );
+        }
+    }
+
+    pub(super) fn choose_no_passphrase(&mut self, first: &str, second: &str) {
+        if first.is_empty() && second.is_empty() {
+            self.failed_passphrases = [false; 2];
+        }
+    }
+}
 
 fn paste_passphrase(
     ctx: &egui::Context,
@@ -50,7 +186,7 @@ enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct ImportInputQueue {
+struct ImportInputQueue {
     pending: VecDeque<Input>,
     before: Vec<Command>,
     after: Vec<Command>,
@@ -69,13 +205,13 @@ fn is_press(event: &Event) -> bool {
 }
 
 impl ImportInputQueue {
-    pub(super) fn clear_events(&mut self) {
+    fn clear_events(&mut self) {
         self.pending.clear();
         self.before.clear();
         self.after.clear();
     }
 
-    pub(super) fn has_pending(&self) -> bool {
+    fn has_pending(&self) -> bool {
         !self.pending.is_empty() || !self.before.is_empty() || !self.after.is_empty()
     }
 
@@ -200,15 +336,35 @@ fn clamp_word_index(index: usize, count: usize) -> usize {
 impl WalletApp {
     fn focused_import_field(&self, ctx: &egui::Context) -> Option<Field> {
         let id = ctx.memory(egui::Memory::focused)?;
-        Field::all(self.mnemonic.words.len()).find(|field| field.id() == id)
+        Field::all(self.import.mnemonic.words.len()).find(|field| field.id() == id)
     }
 
     pub(super) fn order_import_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let confirming = self.import.removal.is_some();
+        if confirming {
+            // Keep modal keyboard navigation, but drop edits and app shortcuts.
+            raw.events.retain(|event| match event {
+                Event::Text(_) | Event::Ime(_) => false,
+                Event::Key { modifiers, .. } => !modifiers.command,
+                _ => true,
+            });
+        }
+        if self.stage != Stage::Secrets
+            || self.setup != WalletSetup::Import
+            || !raw.focused
+            || self.pending_navigation.is_some()
+            || confirming
+        {
+            self.import.input.clear_events();
+            self.clipboard_gate.clear_pastes();
+            return;
+        }
         let managed = self.focused_import_field(ctx).is_some();
         let presses = raw.events.iter().filter(|event| is_press(event)).count();
         let pastes = self.clipboard_gate.take_pastes(presses);
         if self
-            .import_input
+            .import
+            .input
             .order_frame(&mut raw.events, presses, pastes, managed)
         {
             ctx.request_repaint();
@@ -216,9 +372,12 @@ impl WalletApp {
     }
 
     pub(super) fn apply_import_commands(&mut self, ctx: &egui::Context) {
+        if self.import.removal.is_some() {
+            return;
+        }
         // Resolve focus only after egui's begin_pass. Clicks, selection, typing
         // and IME updates must commit before commands that follow them.
-        let (commands, needs_pass) = self.import_input.take_commands();
+        let (commands, needs_pass) = self.import.input.take_commands();
         if needs_pass {
             ctx.request_discard("commit import editor state before the next command");
             if !ctx.will_discard() {
@@ -232,7 +391,7 @@ impl WalletApp {
             match command {
                 Command::Paste(revision) => self.paste_import(ctx, field, revision),
                 Command::Tab { backwards } => {
-                    let count = self.mnemonic.words.len();
+                    let count = self.import.mnemonic.words.len();
                     if let Some(target) = tab_target(field, count, backwards) {
                         ctx.memory_mut(|m| m.request_focus(target.id()));
                     } else {
@@ -259,15 +418,16 @@ impl WalletApp {
         match field {
             Field::Word(index) => {
                 if self
+                    .import
                     .paste_phrase(index, text.as_ref().ok().map(|s| s.as_str()))
                     .is_err()
                 {
                     return;
                 }
                 // Replacing the entire phrase can remove the focused cell.
-                let index = clamp_word_index(index, self.mnemonic.words.len());
+                let index = clamp_word_index(index, self.import.mnemonic.words.len());
                 let id = ImportPhrase::id(index);
-                set_cursor(ctx, id, self.mnemonic.words[index].chars().count());
+                set_cursor(ctx, id, self.import.mnemonic.words[index].chars().count());
                 if id != field.id() {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
@@ -279,7 +439,7 @@ impl WalletApp {
                     &mut self.repeated_passphrase
                 };
                 let result = text.and_then(|text| paste_passphrase(ctx, field.id(), value, &text));
-                self.import_guard.record_passphrase_paste(index, result);
+                self.import.record_passphrase_paste(index, result);
             }
         }
     }
@@ -288,6 +448,7 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ui;
     use Command::{Paste, Tab};
     use Field::{Password, Word};
     use egui::Modifiers;
@@ -452,5 +613,41 @@ mod tests {
         queue.clear_events();
         assert!(!queue.has_pending());
         assert_eq!(queue.take_commands(), (vec![], false));
+    }
+
+    #[test]
+    fn only_a_net_edit_or_successful_paste_repairs_each_password() {
+        let mut draft = ImportDraft::default();
+        for i in 0..2 {
+            draft.record_passphrase_paste(i, Err(WalletError::Input));
+        }
+        let mut value = Zeroizing::new("old".into());
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(460., 200.);
+        let mut draw = |draft: &mut ImportDraft, input| {
+            test_ui::panel(&ctx, input, |ui| {
+                draft.passphrase_field(ui, 0, "Password", &mut value);
+            });
+        };
+        draw(&mut draft, screen());
+        ctx.memory_mut(|m| m.request_focus(Id::new(PASSPHRASE_IDS[0])));
+        let mut replace = screen();
+        replace.events.push(egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        replace.events.push(egui::Event::Text("old".into()));
+        draw(&mut draft, replace);
+        assert_eq!(draft.failed_passphrases, [true, true]);
+        let mut edit = screen();
+        edit.events.push(egui::Event::Text("x".into()));
+        draw(&mut draft, edit);
+        assert_eq!(draft.failed_passphrases, [false, true]);
+        assert_eq!(draft.ready().err(), Some(WalletError::Input));
+        draft.record_passphrase_paste(1, Ok(()));
+        assert!(draft.ready().is_ok());
     }
 }

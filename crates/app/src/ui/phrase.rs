@@ -223,7 +223,7 @@ impl ImportPhrase {
         (next > index && next < self.words.len()).then_some(next)
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, paste_failed: &mut bool) {
+    pub(super) fn header(&mut self, ui: &mut egui::Ui) -> usize {
         let now = Instant::now();
         if self.visible_until.is_some_and(|deadline| now >= deadline) {
             self.visible_until = None;
@@ -257,9 +257,12 @@ impl ImportPhrase {
                 }
             });
         });
-        self.words.resize_with(count, Zeroizing::default);
+        count
+    }
+
+    pub(super) fn show_words(&mut self, ui: &mut egui::Ui, paste_failed: &mut bool) {
         let mut next = None;
-        word_grid(ui, count, 0.0, |ui, i, label, rect| {
+        word_grid(ui, self.words.len(), 0.0, |ui, i, label, rect| {
             let word = &mut self.words[i];
             // One TextEdit owns the whole cell. The number sits in its left
             // margin, so clicks there also set focus before keyboard input.
@@ -302,7 +305,10 @@ impl ImportPhrase {
             );
         }
         if let Some(deadline) = self.visible_until {
-            let secs = (deadline - now).as_secs_f32().ceil();
+            let secs = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil();
             theme::hint(
                 ui,
                 &format!("Words hide in {secs}s or when this window loses focus."),
@@ -744,24 +750,24 @@ mod tests {
             let mut failed = true;
             let id = ImportPhrase::id(11);
             let screen = || test_ui::screen(460., 670.);
-            test_ui::panel(&ctx, screen(), |ui| phrase.show(ui, &mut failed));
+            test_ui::panel(&ctx, screen(), |ui| phrase.show_words(ui, &mut failed));
             ctx.memory_mut(|m| m.request_focus(id));
             set_cursor(&ctx, id, original.len());
             let mut space = screen();
             space.events.push(egui::Event::Text(" ".into()));
-            test_ui::panel(&ctx, space, |ui| phrase.show(ui, &mut failed));
+            test_ui::panel(&ctx, space, |ui| phrase.show_words(ui, &mut failed));
             assert_eq!(phrase.words[11].as_str(), original);
             assert!(failed);
 
             let mut undo = screen();
             undo.events.push(egui::Event::Text("x".into()));
             test_ui::press(&mut undo, egui::Key::Backspace);
-            test_ui::panel(&ctx, undo, |ui| phrase.show(ui, &mut failed));
+            test_ui::panel(&ctx, undo, |ui| phrase.show_words(ui, &mut failed));
             assert_eq!(phrase.words[11].as_str(), original);
             assert!(failed);
             let mut edit = screen();
             edit.events.push(egui::Event::Text("x".into()));
-            test_ui::panel(&ctx, edit, |ui| phrase.show(ui, &mut failed));
+            test_ui::panel(&ctx, edit, |ui| phrase.show_words(ui, &mut failed));
             assert!(!failed);
         }
     }

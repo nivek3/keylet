@@ -30,6 +30,12 @@ The Python jobs build a macOS 14 wheel on both Apple Silicon and Intel, install 
 
 ## Interactive checks
 
+For **Import wallet**, use a disposable 24-word draft and try the following before saving.
+
+- Choose 12 words with only one of the last 12 cells filled. The prompt must count that one cell without showing its contents. Try typing, pasting and pressing ⌘N while it is open. Cancel with **Keep editing**, Esc or a window switch. All words, passphrases and paste errors must survive.
+- Confirm **Remove words** and verify the first 12 cells are unchanged. Reducing the count with an empty tail should skip the prompt. A complete 12-word paste should also replace a populated 24-word grid immediately.
+- Select **No passphrase**, go back to wallet details and continue. The words and both passphrase fields should be empty. Only a new import should reset the selection.
+
 Use an unfunded test wallet and complete authentication locally. Check creation, backup confirmation, import, key reads, cancellation, Touch ID or password fallback, and profile renewal. Do not send recovery phrases or private keys to chat. Automated tests do not delete real wallets or execute blockchain transactions.
 
 Node SDK discovery: install and open a signed app with Bundle ID `com.nivek3.keylet`, then call the SDK. Rename or move the app, open it again so macOS registers the new location, and repeat. With multiple registered copies, confirm the SDK uses the system's preferred copy. Verify missing or invalid selected apps fail without filename-based fallback. Existing development apps with another ID are outside the SDK's lookup target; keep their signing/Keychain identity instead of changing it just to run this check.

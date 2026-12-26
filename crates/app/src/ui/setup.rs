@@ -1,6 +1,6 @@
 use super::phrase::{
     MIN_RECOVERY_CARD_HEIGHT, PASSPHRASE_IDS, PREVIEW_BACKUP_NOTICE, SEED_CLIPBOARD_NOTICE,
-    backup_fields, phrase_card, secret_field, track_secret_edit,
+    backup_fields, phrase_card, secret_field,
 };
 use super::{Session, Stage, WalletApp, WalletOutcome};
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use eframe::egui::{self, Id, ViewportCommand};
 use std::time::Instant;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 const IDENTIFIER_INPUT_LIMIT: usize = 128;
 const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
@@ -58,7 +58,26 @@ pub(super) fn saved_message(indexed: bool, output: Result<()>) -> String {
 }
 
 pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> Option<bool> {
-    let response = egui::Modal::new(Id::new("discard-wallet-setup"))
+    confirm_discard(
+        ctx,
+        setup,
+        match setup {
+            WalletSetup::Create => "Discard wallet setup?",
+            WalletSetup::Import => "Discard import?",
+        },
+        "The details you entered for this wallet won\u{2019}t be kept.",
+        "Discard",
+    )
+}
+
+fn confirm_discard(
+    ctx: &egui::Context,
+    setup: WalletSetup,
+    title: &str,
+    body: &str,
+    confirm: &str,
+) -> Option<bool> {
+    let response = egui::Modal::new(Id::new(title))
         .frame(
             egui::Frame::popup(&ctx.style())
                 .inner_margin(egui::Margin::same(22))
@@ -66,7 +85,7 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
         )
         .backdrop_color(egui::Color32::from_black_alpha(76))
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width((ctx.content_rect().width() - 64.0).min(380.0));
             theme::alert(
                 ui,
                 |ui| {
@@ -77,80 +96,25 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
                     };
                     theme::alert_icon(ui, theme::choice_tile(setup), glyph, None);
                 },
-                match setup {
-                    WalletSetup::Create => "Discard wallet setup?",
-                    WalletSetup::Import => "Discard import?",
-                },
-                "The details you entered for this wallet won\u{2019}t be kept.",
+                title,
+                body,
                 |ui| {
-                    let clicks = theme::destructive_buttons(ui, "Keep editing", "Discard", true);
+                    let clicks = theme::destructive_buttons(ui, "Keep editing", confirm, true);
                     (clicks.default || clicks.secondary).then_some(clicks.default)
                 },
             )
         });
-    response
-        .inner
-        .or_else(|| response.should_close().then_some(false))
-}
-
-#[derive(Default)]
-pub(super) struct ImportDraftGuard {
-    pub(super) phrase_failed: bool,
-    pub(super) failed_passphrases: [bool; 2],
-}
-
-impl ImportDraftGuard {
-    pub(super) fn record_passphrase_paste(&mut self, index: usize, result: Result<()>) {
-        self.failed_passphrases[index] = result.is_err();
-    }
-
-    fn input_blocked(&self, pending: bool) -> bool {
-        pending || self.failed_passphrases.contains(&true)
-    }
-
-    fn submit_blocked(&self, pending: bool) -> bool {
-        self.phrase_failed || self.input_blocked(pending)
-    }
-
-    fn passphrase_field(
-        &mut self,
-        ui: &mut egui::Ui,
-        index: usize,
-        label: &str,
-        value: &mut Zeroizing<String>,
-    ) {
-        let failed = &mut self.failed_passphrases[index];
-        let (_, before) = track_secret_edit(value, *failed, |buffer| {
-            secret_field(ui, label, PASSPHRASE_IDS[index], buffer)
-        });
-        if before.is_some_and(|old| old != *value) {
-            *failed = false;
-        }
+    // Escape takes precedence even if a button release arrives in this pass.
+    if response.should_close() {
+        Some(false)
+    } else {
+        response.inner
     }
 }
 
 impl WalletApp {
-    pub(super) fn paste_phrase(&mut self, index: usize, text: Option<&str>) -> Result<()> {
-        let result = text.ok_or(WalletError::Input).and_then(|text| {
-            self.mnemonic
-                .paste(index, text, self.import_guard.phrase_failed)
-        });
-        self.import_guard.phrase_failed = result.is_err();
-        result
-    }
-
-    pub(super) fn import_phrase(&self) -> Result<Zeroizing<String>> {
-        if self.import_guard.phrase_failed {
-            return Err(WalletError::Mnemonic);
-        }
-        self.mnemonic.phrase()
-    }
-
-    pub(super) fn import_paste_blocked(&self) -> bool {
-        self.setup == WalletSetup::Import
-            && self
-                .import_guard
-                .submit_blocked(self.import_input.has_pending())
+    pub(super) fn import_blocked(&self) -> bool {
+        self.setup == WalletSetup::Import && self.import.ready().is_err()
     }
 
     fn expected_identifier(&self) -> Option<&str> {
@@ -167,14 +131,7 @@ impl WalletApp {
     pub(super) fn prepare_wallet(&mut self) -> Result<StoredWallet> {
         let request = self.request();
         request.validate()?;
-        // Report passphrase and pending-input errors before mnemonic errors.
-        if self.setup == WalletSetup::Import
-            && self
-                .import_guard
-                .input_blocked(self.import_input.has_pending())
-        {
-            return Err(WalletError::Input);
-        }
+        // Preserve passphrase error priority over mnemonic errors.
         check_passphrase(
             &self.passphrase,
             &self.repeated_passphrase,
@@ -183,7 +140,7 @@ impl WalletApp {
         let mut words = if self.setup == WalletSetup::Create {
             macos::generate_mnemonic()?
         } else {
-            self.import_phrase()?
+            self.import.phrase()?
         };
         let wallet = StoredWallet {
             version: 1,
@@ -368,7 +325,7 @@ impl WalletApp {
             let importing = self.setup == WalletSetup::Import;
             if importing {
                 self.apply_import_commands(ctx);
-                self.mnemonic.show(ui, &mut self.import_guard.phrase_failed);
+                self.import.show_phrase(ui);
             }
             for (index, (label, value)) in [
                 ("Passphrase (optional)", &mut self.passphrase),
@@ -377,23 +334,20 @@ impl WalletApp {
             .into_iter()
             .enumerate()
             {
-                self.import_guard.passphrase_field(ui, index, label, value);
-                if importing && self.import_guard.failed_passphrases[index] {
-                    theme::footnote_tinted(
-                        ui,
-                        "Paste failed. Paste again or edit this field to continue.",
-                        theme::palette(ui).danger_ink,
-                    );
+                if importing {
+                    self.import.passphrase_field(ui, index, label, value);
+                } else {
+                    secret_field(ui, label, PASSPHRASE_IDS[index], &mut **value);
                 }
             }
             if ui
                 .checkbox(&mut self.no_passphrase, "No passphrase")
                 .changed()
                 && self.no_passphrase
-                && self.passphrase.is_empty()
-                && self.repeated_passphrase.is_empty()
+                && importing
             {
-                self.import_guard.failed_passphrases = [false; 2];
+                self.import
+                    .choose_no_passphrase(&self.passphrase, &self.repeated_passphrase);
             }
             let p = theme::palette(ui);
             if !self.no_passphrase && !self.passphrase.is_empty() {
@@ -406,7 +360,7 @@ impl WalletApp {
                 theme::hint(ui, "A BIP-39 passphrase changes the wallet. Spaces count.");
             }
         } else {
-            self.mnemonic.visible_until = None;
+            self.import.lose_focus();
             ui.label("Focus this window to enter wallet secrets.");
         }
         ui.add_space(20.0);
@@ -414,14 +368,29 @@ impl WalletApp {
             WalletSetup::Create => "Continue",
             WalletSetup::Import => "Import",
         };
-        let can_submit = !self.import_paste_blocked();
+        let can_submit = focused && !self.import_blocked();
         let clicks = theme::button_bar(
             ui,
             None,
             Some("Cancel"),
             Action::primary(primary).enabled(can_submit),
         );
-        if clicks.secondary {
+        if let Some(n) = self.import.removal_count() {
+            let body = if n == 1 {
+                "This will clear 1 filled field.".to_owned()
+            } else {
+                format!("This will clear {n} filled fields.")
+            };
+            if let Some(confirmed) = confirm_discard(
+                ctx,
+                self.setup,
+                "Shorten seed phrase?",
+                &body,
+                "Remove words",
+            ) {
+                self.import.finish_removal(confirmed);
+            }
+        } else if clicks.secondary {
             if self.session == Session::Import {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -599,48 +568,5 @@ impl WalletApp {
                 self.show_wallets();
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_ui;
-
-    #[test]
-    fn only_a_net_edit_or_successful_paste_repairs_each_password() {
-        let mut guard = ImportDraftGuard::default();
-        for i in 0..2 {
-            guard.record_passphrase_paste(i, Err(WalletError::Input));
-        }
-        let mut value = Zeroizing::new("old".into());
-        let ctx = test_ui::context();
-        let screen = || test_ui::screen(460., 200.);
-        let mut draw = |guard: &mut ImportDraftGuard, input| {
-            test_ui::panel(&ctx, input, |ui| {
-                guard.passphrase_field(ui, 0, "Password", &mut value);
-            });
-        };
-        draw(&mut guard, screen());
-        ctx.memory_mut(|m| m.request_focus(Id::new(PASSPHRASE_IDS[0])));
-        let mut replace = screen();
-        replace.events.push(egui::Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        });
-        replace.events.push(egui::Event::Text("old".into()));
-        draw(&mut guard, replace);
-        assert_eq!(guard.failed_passphrases, [true, true]);
-        let mut edit = screen();
-        edit.events.push(egui::Event::Text("x".into()));
-        draw(&mut guard, edit);
-        assert_eq!(guard.failed_passphrases, [false, true]);
-        assert!(guard.submit_blocked(false));
-        guard.record_passphrase_paste(1, Ok(()));
-        assert!(!guard.submit_blocked(false));
-        assert!(guard.submit_blocked(true));
     }
 }

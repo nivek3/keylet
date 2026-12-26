@@ -30,8 +30,8 @@ class BundleTests(unittest.TestCase):
                                 capture_output=True, check=False)
         return result, root, app
 
-    def test_uses_app_identifier_prefix_and_only_private_group(self):
-        result, root, app = self.prepare()
+    def test_bundle_uses_profile_prefix_private_group_and_package_version(self):
+        result, root, app = self.prepare(version="1.2.3")
         self.assertEqual(result.returncode, 0, result.stderr)
         with (root / "entitlements.plist").open("rb") as source:
             entitlements = plistlib.load(source)
@@ -43,6 +43,8 @@ class BundleTests(unittest.TestCase):
         with (app / "Contents/Info.plist").open("rb") as source:
             info = plistlib.load(source)
         self.assertEqual(info["WalletAccessGroup"], "PREFIX.com.example.Wallet")
+        self.assertEqual(info["CFBundleVersion"], "1.2.3")
+        self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")
         self.assertEqual(info["CFBundleName"], "Keylet")
         self.assertEqual(info["CFBundleDisplayName"], "Keylet")
         self.assertEqual(info["CFBundleExecutable"], "keylet")
@@ -52,14 +54,6 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(int.from_bytes(icon[4:8], "big"), len(icon))
         self.assertEqual(icon, (SCRIPT.parent.parent / "crates/app/assets/AppIcon.icns").read_bytes())
         self.assertFalse(info["LSUIElement"])
-
-    def test_bundle_version_follows_package_version(self):
-        result, _, app = self.prepare(version="1.2.3")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        with (app / "Contents/Info.plist").open("rb") as source:
-            info = plistlib.load(source)
-        self.assertEqual(info["CFBundleVersion"], "1.2.3")
-        self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")
 
     def test_rejects_invalid_bundle_version(self):
         for version in ["", "v1.2.3", "1.2.3-beta.1", "1.2", "01.2.3"]:

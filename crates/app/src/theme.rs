@@ -160,8 +160,6 @@ pub const TOOLBAR_HEIGHT: f32 = 38.0;
 pub const WALLET_ROW_HEIGHT: f32 = 44.0;
 /// Line weight shared by the toolbar glyphs so they read as one set.
 const TOOLBAR_STROKE: f32 = 1.5;
-#[cfg(test)]
-pub const INK: Color32 = LIGHT.ink;
 pub const ACCENT_INK: Color32 = LIGHT.accent_ink;
 #[cfg(test)]
 pub const DANGER: Color32 = LIGHT.danger;

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { macOnly } from './fixture.js';
 import { getKeyPair, getSignerPublicKey, signWithSigner } from 'keylet';
 
-test('release addon has no test path override', { skip: process.platform !== 'darwin' }, () => {
+test('release addon has no test path override', macOnly, () => {
   const bridge = createRequire(import.meta.url)('../dist/keylet.node');
   assert.equal('getKeyPairForTest' in bridge, false);
   assert.equal('signWithSignerForTest' in bridge, false);
@@ -11,7 +12,7 @@ test('release addon has no test path override', { skip: process.platform !== 'da
 });
 
 // Bundle discovery has Rust unit tests; Node checks the public boundary.
-test('Rust bridge rejects invalid public selection before helper discovery', { skip: process.platform !== 'darwin' }, async () => {
+test('Rust bridge rejects invalid public selection before helper discovery', macOnly, async () => {
   const base = { name: 'test', curve: 'secp256k1' };
   for (const change of [
     ...[-1, Number.MAX_SAFE_INTEGER + 1, 0.5, NaN, Infinity, '300', null].map((authTTL) => ({ authTTL })),
@@ -46,7 +47,7 @@ test('Rust bridge rejects invalid public selection before helper discovery', { s
   }
 });
 
-test('Rust bridge rejects invalid signer requests before helper discovery', { skip: process.platform !== 'darwin' }, async () => {
+test('Rust bridge rejects invalid signer requests before helper discovery', macOnly, async () => {
   for (const request of [
     { name: 'test', payload: new Uint8Array(0) },
     { name: 'test', payload: new Uint8Array(1233) },

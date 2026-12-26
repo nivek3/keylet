@@ -215,6 +215,7 @@ impl WalletApp {
         ctx: &egui::Context,
         save: impl FnOnce(&str, Appearance) -> Result<()>,
     ) {
+        let header = ui.next_widget_position();
         let retry = if self.appearance_unsaved {
             theme::section_with_trailing(ui, "Appearance", |ui| {
                 let retry = theme::secondary_compact(ui, "Retry");
@@ -246,7 +247,18 @@ impl WalletApp {
         }
         if changed || retry {
             self.appearance_unsaved = save(&self.vault.group, next_appearance).is_err();
+            if self.appearance_unsaved {
+                ui.scroll_to_rect(
+                    egui::Rect::from_two_pos(header, ui.next_widget_position()),
+                    None,
+                );
+            }
         }
+    }
+
+    fn authentication_saved(&mut self) {
+        self.show_wallet_catalogs();
+        self.show_toast("Authentication reuse saved");
     }
 
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -255,14 +267,7 @@ impl WalletApp {
         });
 
         match self.authentication.show(ui, &self.vault) {
-            Some(Ok(())) => {
-                self.show_wallet_catalogs();
-                self.show_toast(if self.appearance_unsaved {
-                    "Authentication reuse saved"
-                } else {
-                    "Settings saved"
-                });
-            }
+            Some(Ok(())) => self.authentication_saved(),
             Some(Err(message)) => self.message = message,
             None => {}
         }

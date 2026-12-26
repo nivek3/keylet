@@ -38,6 +38,10 @@ impl Default for BackupConfirmation {
 }
 
 impl BackupConfirmation {
+    pub(super) fn field_name(index: usize) -> String {
+        format!("backup-word-{index}")
+    }
+
     pub(super) fn clear(&mut self) {
         for word in &mut self.words {
             word.zeroize();
@@ -79,7 +83,7 @@ pub(super) fn backup_fields(
             for (position, index) in confirmation.order.into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.set_width(width);
-                    let id = format!("backup-word-{index}");
+                    let id = BackupConfirmation::field_name(index);
                     edits.show(ui, Id::new(&id), |ui| {
                         secret_field(
                             ui,
@@ -298,7 +302,8 @@ impl ImportPhrase {
             });
             if field.changed() {
                 if self.words[i].contains(' ') {
-                    next = self.split_typed_words(i);
+                    // A late commit may finish a word after the user has moved on.
+                    next = self.split_typed_words(i).filter(|_| field.has_focus());
                 }
                 if before.is_some_and(|old| old != self.words[i]) {
                     *paste_failed = false;
@@ -782,7 +787,7 @@ mod tests {
             let id = ImportPhrase::id(11);
             let screen = || test_ui::screen(460., 670.);
             test_ui::panel(&ctx, screen(), |ui| {
-                phrase.show_words(ui, &mut failed, &edits)
+                phrase.show_words(ui, &mut failed, &edits);
             });
             ctx.memory_mut(|m| m.request_focus(id));
             set_cursor(&ctx, id, original.len());

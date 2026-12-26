@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod creation_tests;
 mod input;
+use super::editor_input::EditorInput;
 use super::secret_input::{SecretInput, secret_input_field};
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
@@ -63,7 +64,7 @@ pub(super) struct SignerView {
     pub(super) source_wallet: String,
     pub(super) path: PublicInput,
     name_id: Option<egui::Id>,
-    pub(super) edits: super::editor_input::EditorInput,
+    pub(super) edits: EditorInput,
     private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
     pub(super) exportable: bool,
@@ -81,7 +82,7 @@ impl Default for SignerView {
             path: SOL_DERIVATION_PATH.into(),
             preview: None,
             name_id: None,
-            edits: Default::default(),
+            edits: EditorInput::default(),
             private_key: Zeroizing::default(),
             exportable: false,
             delete_target: None,

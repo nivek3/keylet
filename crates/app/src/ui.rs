@@ -19,6 +19,7 @@ use crate::{
         WalletError, WalletSetup, WalletSummary,
     },
 };
+use editor_input::EditorInput;
 use eframe::egui::{self, Event, ViewportCommand};
 use import_input::ImportDraft;
 use phrase::{BackupConfirmation, ImportPhrase, PhraseReveal};
@@ -143,7 +144,7 @@ struct WalletApp {
     curve: Curve,
     expected: PublicInput,
     import: ImportDraft,
-    wallet_edits: editor_input::EditorInput,
+    wallet_edits: EditorInput,
     backup_confirmation: BackupConfirmation,
     backup_visible_until: Option<Instant>,
     pending: Option<PendingWallet>,
@@ -209,7 +210,7 @@ impl WalletApp {
             curve: Curve::Secp256k1,
             expected: PublicInput::default(),
             import: ImportDraft::default(),
-            wallet_edits: Default::default(),
+            wallet_edits: EditorInput::default(),
             backup_confirmation: BackupConfirmation::default(),
             backup_visible_until: None,
             pending: None,
@@ -645,7 +646,7 @@ impl eframe::App for WalletApp {
         self.signer_view
             .edits
             .discard_stale_ime(raw, self.stage == Stage::NewSigner);
-        self.order_import_events(ctx, raw);
+        self.order_wallet_events(ctx, raw);
     }
 
     fn persist_egui_memory(&self) -> bool {

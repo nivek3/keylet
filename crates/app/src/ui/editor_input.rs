@@ -1,6 +1,11 @@
 use super::wallets::{SEARCH_BACKGROUND, SEARCH_ID};
 use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
 
+pub(super) fn find_shortcut(event: &Event) -> bool {
+    matches!(event, Event::Key { key: Key::F, pressed: true, modifiers, .. }
+        if modifiers.matches_logically(egui::Modifiers::COMMAND))
+}
+
 struct Edit {
     index: usize,
     owner: Id,
@@ -104,6 +109,12 @@ impl EditorInput {
                 rects.push((search, background.interact_rect));
             }
         }
+        // The search frame focuses its editor on release. The press can
+        // belong to an earlier pass, before any of this pass's text.
+        let background_clicked = ctx.input(|i| i.pointer.primary_released())
+            && ctx
+                .read_response(Id::new(SEARCH_BACKGROUND))
+                .is_some_and(|bg| bg.clicked());
         self.route = false;
         let mut click = None;
         ctx.input(|input| {
@@ -126,12 +137,18 @@ impl EditorInput {
                         self.composing
                             .recipient(ime, target, input.raw.events.get(index + 1))
                     }
-                    Event::Key {
-                        key: Key::F,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.matches_logically(egui::Modifiers::COMMAND) => {
+                    event
+                        if find_shortcut(event)
+                            || (background_clicked
+                                && matches!(
+                                    event,
+                                    Event::PointerButton {
+                                        pressed: false,
+                                        button: egui::PointerButton::Primary,
+                                        ..
+                                    }
+                                )) =>
+                    {
                         self.route = true;
                         target = Some(search);
                         click = None;

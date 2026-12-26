@@ -14,7 +14,7 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     import_frame(&mut app, &ctx, screen());
     assert_eq!(app.import.ready().err(), Some(WalletError::Input));
     queue_paste(&mut app, "pending");
-    app.order_import_events(&ctx, &mut screen());
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut screen());
     assert!(app.import.has_pending_input());
     app.navigate_back();
     assert_eq!(app.stage, Stage::Details);
@@ -222,14 +222,14 @@ fn pending_input_blocks_prepare_at_every_stage_only_for_import() {
     test_ui::click(&mut pending, egui::Pos2::ZERO);
 
     for mut input in [before, after, pending] {
-        app.order_import_events(&ctx, &mut input);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
         assert!(app.import_blocked());
         assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
         let mut blurred = egui::RawInput {
             focused: false,
             ..Default::default()
         };
-        app.order_import_events(&ctx, &mut blurred);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut blurred);
         assert!(!app.import_blocked());
     }
     app.prepare_wallet().unwrap();
@@ -242,7 +242,7 @@ fn pending_input_blocks_prepare_at_every_stage_only_for_import() {
     fail_both_pastes(&mut app, &ctx);
     let mut input = select_all_input();
     test_ui::press(&mut input, egui::Key::Tab);
-    app.order_import_events(&ctx, &mut input);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
     assert!(app.import.has_pending_input());
     app.setup = WalletSetup::Create;
     assert!(!app.import_blocked());

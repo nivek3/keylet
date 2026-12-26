@@ -1,6 +1,6 @@
 use super::{
     ImportPhrase, Stage, WalletApp,
-    editor_input::EditorInput,
+    editor_input::{EditorInput, find_shortcut},
     passphrase::{PASSPHRASE_IDS, PassphraseDraft},
     phrase::set_cursor,
 };
@@ -18,7 +18,7 @@ struct WordRemoval {
 #[derive(Default)]
 pub(super) struct ImportDraft {
     pub(super) mnemonic: ImportPhrase,
-    input: ImportInputQueue,
+    input: WalletInputQueue,
     removal: Option<WordRemoval>,
     phrase_failed: bool,
     pub(super) passphrase: PassphraseDraft,
@@ -113,7 +113,7 @@ enum Input {
 }
 
 #[derive(Default)]
-struct ImportInputQueue {
+struct WalletInputQueue {
     pending: VecDeque<Input>,
     before: Vec<Command>,
     after: Vec<Command>,
@@ -134,11 +134,12 @@ fn is_press(event: &Event) -> bool {
     matches!(event, Event::Key { pressed: true, .. }) || primary_press(event)
 }
 
-// Without native pastes the editor can route one click and all surrounding
-// text in place. A second click needs a separate egui pointer snapshot.
-fn needs_ordering(events: &[Event]) -> bool {
+// A single click can usually share a pass with edits in other fields.
+// Give egui a separate pass if the click repositions an existing selection
+// or another focus change would obscure its caret.
+fn needs_ordering(ctx: &egui::Context, events: &[Event]) -> bool {
     let mut clicked = false;
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         if matches!(
             event,
             Event::Key {
@@ -146,11 +147,20 @@ fn needs_ordering(events: &[Event]) -> bool {
                 pressed: true,
                 ..
             }
-        ) {
+        ) || clicked && find_shortcut(event)
+        {
             return true;
         }
-        if primary_press(event) {
-            if clicked {
+        if let Event::PointerButton { pos, .. } = event
+            && primary_press(event)
+        {
+            if clicked
+                || (events[..index].iter().any(is_edit)
+                    && ctx
+                        .memory(egui::Memory::focused)
+                        .and_then(|id| ctx.read_response(id))
+                        .is_some_and(|field| field.interact_rect.contains(*pos)))
+            {
                 return true;
             }
             clicked = true;
@@ -159,7 +169,17 @@ fn needs_ordering(events: &[Event]) -> bool {
     false
 }
 
-impl ImportInputQueue {
+fn is_edit(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Ime(_)
+            | Event::PointerButton { .. }
+    )
+}
+
+impl WalletInputQueue {
     fn clear_events(&mut self) {
         self.pending.clear();
         self.before.clear();
@@ -218,17 +238,10 @@ impl ImportInputQueue {
                     backwards: modifiers.shift,
                 },
                 Input::Widget(event) => {
-                    let edits = matches!(
-                        event,
-                        Event::Key { pressed: true, .. }
-                            | Event::Text(_)
-                            | Event::Ime(_)
-                            | Event::PointerButton { .. }
-                    );
-                    // A second click starts a new focus target. Let egui finish
-                    // delivering the earlier input before it sees that click.
+                    let edits = is_edit(&event);
                     let click = primary_press(&event);
-                    if (edits && !self.after.is_empty()) || (editing && click) {
+                    let leave_click = find_shortcut(&event) && events.iter().any(primary_press);
+                    if (edits && !self.after.is_empty()) || (editing && click) || leave_click {
                         self.pending.push_front(Input::Widget(event));
                         // egui hit-tests against the last pointer position in a
                         // pass. Keep the approach to a deferred click with it.
@@ -274,7 +287,7 @@ impl Field {
         match self {
             Self::Word(i) => ImportPhrase::id(i),
             Self::Password(i) => Id::new(PASSPHRASE_IDS[i]),
-            Self::Backup(i) => Id::new(format!("backup-word-{i}")),
+            Self::Backup(i) => Id::new(super::BackupConfirmation::field_name(i)),
         }
     }
 }
@@ -297,7 +310,7 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn order_import_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    pub(super) fn order_wallet_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let confirming = self.import.removal.is_some();
         let editing = matches!(self.stage, Stage::Secrets | Stage::Confirm)
             && raw.focused
@@ -320,7 +333,7 @@ impl WalletApp {
         let importing = self.stage == Stage::Secrets && self.setup == WalletSetup::Import;
         if !importing {
             self.clipboard_gate.clear_pastes();
-            if !self.import.input.has_pending() && !needs_ordering(&raw.events) {
+            if !self.import.input.has_pending() && !needs_ordering(ctx, &raw.events) {
                 return;
             }
         }
@@ -346,14 +359,14 @@ impl WalletApp {
             return;
         }
         if self.pending_navigation.is_none() && ctx.input(|i| i.focused) {
-            self.apply_import_commands(ctx);
+            self.apply_wallet_commands(ctx);
         }
         let fields = self.wallet_fields();
         self.wallet_edits
             .prepare(ctx, fields.iter().map(|field| field.id()));
     }
 
-    fn apply_import_commands(&mut self, ctx: &egui::Context) {
+    fn apply_wallet_commands(&mut self, ctx: &egui::Context) {
         if self.import.removal.is_some() {
             return;
         }
@@ -370,13 +383,20 @@ impl WalletApp {
             // A preceding paste may have resized the grid.
             let fields = self.wallet_fields();
             let focus = ctx.memory(egui::Memory::focused);
-            let Some(&field) = fields.iter().find(|field| Some(field.id()) == focus) else {
-                break;
-            };
+            let field = fields
+                .iter()
+                .find(|field| Some(field.id()) == focus)
+                .copied();
             match command {
-                Command::Paste(revision) => self.paste_import(ctx, field, revision),
+                Command::Paste(revision) => {
+                    if let Some(field) = field {
+                        self.paste_import(ctx, field, revision);
+                    }
+                }
                 Command::Tab { backwards } => {
-                    if let Some(target) = tab_target(field, &fields, backwards) {
+                    if let Some(target) =
+                        field.and_then(|field| tab_target(field, &fields, backwards))
+                    {
                         ctx.memory_mut(|m| m.request_focus(target.id()));
                     } else {
                         // Hand off to the adjacent non-secret widget.
@@ -448,7 +468,7 @@ mod tests {
 
     #[test]
     fn native_pastes_follow_text_ime_and_releases_between_presses() {
-        let mut queue = ImportInputQueue::default();
+        let mut queue = WalletInputQueue::default();
         let mut events = vec![
             key(Key::A, Modifiers::COMMAND, true),
             Event::Text("x".into()),
@@ -479,7 +499,7 @@ mod tests {
 
     #[test]
     fn edits_across_clicks_and_deferred_commands_need_separate_frames() {
-        let mut queue = ImportInputQueue::default();
+        let mut queue = WalletInputQueue::default();
         let selection = key(Key::A, Modifiers::COMMAND, true);
         let ime = Event::Ime(egui::ImeEvent::Preedit("x".into()));
         let mut events = vec![
@@ -508,7 +528,7 @@ mod tests {
 
     #[test]
     fn repeated_tabs_cross_fields_and_stop_at_each_boundary() {
-        let mut queue = ImportInputQueue::default();
+        let mut queue = WalletInputQueue::default();
         let mut events = [
             Modifiers::NONE,
             Modifiers::NONE,
@@ -540,7 +560,7 @@ mod tests {
 
     #[test]
     fn clearing_input_drops_commands_on_both_sides_and_pending_clicks() {
-        let mut queue = ImportInputQueue::default();
+        let mut queue = WalletInputQueue::default();
         let mut events = vec![click(), click()];
         assert!(queue.order_frame(&mut events, 2, [(1, None), (2, Some(1))].into_iter(), false));
         assert!(queue.has_pending());

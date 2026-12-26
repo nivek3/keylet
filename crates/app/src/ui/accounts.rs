@@ -19,6 +19,12 @@ pub(super) enum AccountsViewMode {
 
 const MAX_INDEX_DIGITS: usize = 10;
 
+struct AccountSelection {
+    request: KeyRequest,
+    // Only indexed Ethereum selections can use the SDK shorthand.
+    sdk_index: Option<u32>,
+}
+
 pub(super) struct AccountView {
     curve: Curve,
     mode: AccountsViewMode,
@@ -67,32 +73,39 @@ impl AccountView {
         self.cached.cached_account(request.curve, &request.path)
     }
 
-    fn request(&self) -> Result<KeyRequest> {
-        self.request_with_index().map(|(request, _)| request)
-    }
-
-    fn request_with_index(&self) -> Result<(KeyRequest, Option<u32>)> {
-        let (path, index) = if self.full_path {
-            (self.path.clone(), None)
-        } else {
-            if self.index.len() > MAX_INDEX_DIGITS
-                || !self.index.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return Err(WalletError::Input);
+    fn selection(&self) -> Result<AccountSelection> {
+        let index = match self.mode {
+            AccountsViewMode::Compact | AccountsViewMode::AllCached => {
+                Some(self.selected_cached_index)
             }
-            let index = self.index.parse::<u32>().map_err(|_| WalletError::Input)?;
-            if index >= 0x8000_0000 {
-                return Err(WalletError::Input);
+            AccountsViewMode::Custom if self.full_path => None,
+            AccountsViewMode::Custom => {
+                if self.index.len() > MAX_INDEX_DIGITS
+                    || !self.index.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(WalletError::Input);
+                }
+                let index = self.index.parse::<u32>().map_err(|_| WalletError::Input)?;
+                if index >= 0x8000_0000 {
+                    return Err(WalletError::Input);
+                }
+                Some(index)
             }
-            (account_path(self.curve, index), Some(index))
         };
         let request = KeyRequest {
             name: self.cached.name.clone(),
             curve: self.curve,
-            path,
+            path: index.map_or_else(|| self.path.clone(), |i| account_path(self.curve, i)),
         };
         request.validate()?;
-        Ok((request, index))
+        Ok(AccountSelection {
+            request,
+            sdk_index: index.filter(|_| self.curve == Curve::Secp256k1),
+        })
+    }
+
+    fn request(&self) -> Result<KeyRequest> {
+        self.selection().map(|selection| selection.request)
     }
 
     /// Resolve the request after editing so the preview and copy action agree.
@@ -220,15 +233,12 @@ impl AccountView {
             let is_copied = copied && self.copied.as_deref() == Some(address.as_str());
             let row_label = format!("Account {index}");
             if theme::address_row(ui, &row_label, address, is_copied).clicked() {
-                let path = account_path(self.curve, index);
                 self.selected_cached_index = index;
                 self.index = index.to_string();
-                self.path.clone_from(&path);
-                clicked = Some(KeyRequest {
-                    name: self.cached.name.clone(),
-                    curve: self.curve,
-                    path,
-                });
+                clicked = self.request().ok();
+                if let Some(request) = &clicked {
+                    self.path.clone_from(&request.path);
+                }
             }
         }
         theme::group_separator(ui);
@@ -287,40 +297,62 @@ impl AccountView {
                     .corner_radius(6),
                 );
                 if chip.clicked() {
-                    self.full_path = true;
-                    self.path.clone_from(&item.path);
-                    clicked = Some(KeyRequest {
-                        name: self.cached.name.clone(),
-                        curve: item.curve,
-                        path: item.path.clone(),
-                    });
+                    clicked = Some(&item.path);
                 }
             }
         });
-        clicked
+        let path = clicked?;
+        self.full_path = true;
+        self.path.clone_from(path);
+        self.request().ok()
+    }
+
+    fn show_section(&mut self, ui: &mut egui::Ui, copied: bool) -> Option<KeyRequest> {
+        theme::section_with_trailing(ui, "Derived Accounts", |ui| {
+            if self.mode == AccountsViewMode::Custom {
+                if theme::secondary_compact(ui, "Back to 0–9").clicked() {
+                    self.mode = AccountsViewMode::AllCached;
+                }
+            } else {
+                let prev = self.curve;
+                theme::segmented(
+                    ui,
+                    &[(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")],
+                    &mut self.curve,
+                    72.0,
+                );
+                if self.curve != prev {
+                    self.path = account_path(self.curve, 0);
+                    self.message.clear();
+                }
+            }
+        });
+        match self.mode {
+            AccountsViewMode::Compact | AccountsViewMode::AllCached => {
+                theme::group(ui, |ui| self.show_cached_rows(ui, copied)).inner
+            }
+            AccountsViewMode::Custom => {
+                let form = theme::group(ui, |ui| self.show(ui, copied)).inner;
+                let saved = self.show_saved_chips(ui);
+                form.or(saved)
+            }
+        }
     }
 
     pub(super) fn can_snippet(&self) -> bool {
-        self.mode != AccountsViewMode::Custom || self.request().is_ok()
+        self.selection().is_ok()
     }
 
     pub(super) fn snippet(&self, sdk: Sdk) -> Option<String> {
-        let curve = self.curve;
-        let wallet = &self.cached.name;
-        let (index, path) = match self.mode {
-            AccountsViewMode::Compact | AccountsViewMode::AllCached => {
-                let index = self.selected_cached_index;
-                (Some(index), account_path(curve, index))
-            }
-            AccountsViewMode::Custom => {
-                let (request, index) = self.request_with_index().ok()?;
-                (index, request.path)
-            }
-        };
-        // Only Ethereum supports the SDK's index shorthand.
-        let (field, value) = match (curve, index) {
-            (Curve::Secp256k1, Some(index)) => ("index", index.to_string()),
-            _ => ("path", format!("\"{path}\"")),
+        let selection = self.selection().ok()?;
+        let KeyRequest {
+            name: wallet,
+            curve,
+            path,
+        } = selection.request;
+        let (field, value) = match selection.sdk_index {
+            Some(index) => ("index", index.to_string()),
+            None => ("path", format!("\"{path}\"")),
         };
         Some(match sdk {
             Sdk::Node => format!(
@@ -382,37 +414,8 @@ impl WalletApp {
     }
 
     pub(super) fn derived_account(&mut self, ui: &mut egui::Ui) {
-        theme::section_with_trailing(ui, "Derived Accounts", |ui| {
-            if self.account_view.mode == AccountsViewMode::Custom {
-                if theme::secondary_compact(ui, "Back to 0–9").clicked() {
-                    self.account_view.mode = AccountsViewMode::AllCached;
-                }
-            } else {
-                let prev = self.account_view.curve;
-                theme::segmented(
-                    ui,
-                    &[(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")],
-                    &mut self.account_view.curve,
-                    72.0,
-                );
-                if self.account_view.curve != prev {
-                    self.account_view.path = account_path(self.account_view.curve, 0);
-                    self.account_view.message.clear();
-                }
-            }
-        });
         let copied = self.copied == Some("Address") && self.clipboard.has_copy();
-        let action = match self.account_view.mode {
-            AccountsViewMode::Compact | AccountsViewMode::AllCached => {
-                theme::group(ui, |ui| self.account_view.show_cached_rows(ui, copied)).inner
-            }
-            AccountsViewMode::Custom => {
-                let form = theme::group(ui, |ui| self.account_view.show(ui, copied)).inner;
-                let saved = self.account_view.show_saved_chips(ui);
-                form.or(saved)
-            }
-        };
-        if let Some(request) = action {
+        if let Some(request) = self.account_view.show_section(ui, copied) {
             self.account_view.message = self.copy_wallet_address(&request, "Address");
         }
         if !self.account_view.message.is_empty() {
@@ -427,9 +430,10 @@ mod tests {
     use crate::model::{StoredWallet, derive};
     use crate::test_ui;
 
-    fn account_view() -> AccountView {
+    fn custom_view() -> AccountView {
         let mut view = AccountView::default();
         view.set_cached(WalletSummary::named("public-test".into()));
+        view.mode = AccountsViewMode::Custom;
         view
     }
 
@@ -480,8 +484,7 @@ mod tests {
             ("21474836470", false),
             ("000000000012345", false),
         ] {
-            let mut view = account_view();
-            view.mode = AccountsViewMode::Custom;
+            let mut view = custom_view();
             let select_all = egui::Event::Key {
                 key: egui::Key::A,
                 pressed: true,
@@ -506,18 +509,20 @@ mod tests {
 
     #[test]
     fn index_edit_updates_preview_address_and_copy_request_together() {
-        let mut view = account_view();
+        let mut view = custom_view();
         view.cached.ethereum_accounts = vec!["first".into(), "second".into()];
         let (edited, action) = edit_and_copy(&mut view, "0", "1");
         let path = "m/44'/60'/0'/0/1";
         test_ui::text_rect(&edited, path);
         test_ui::text_rect(&edited, "second");
         assert_eq!(action.expect("copy request").path, path);
+        assert!(view.snippet(Sdk::Node).unwrap().contains("index: 1,"));
+        assert!(view.snippet(Sdk::Python).unwrap().ends_with("index=1)"));
     }
 
     #[test]
     fn invalid_custom_path_hides_cached_address_and_blocks_copy() {
-        let mut view = account_view();
+        let mut view = custom_view();
         view.curve = Curve::Ed25519;
         view.full_path = true;
         view.path = crate::model::SOL_DERIVATION_PATH.into();
@@ -530,12 +535,15 @@ mod tests {
         )));
         assert!(action.is_none());
         assert!(view.message.contains("valid derivation path"));
+        assert!(!view.can_snippet());
+        assert!(view.snippet(Sdk::Node).is_none());
+        assert!(view.snippet(Sdk::Python).is_none());
     }
 
     #[test]
     fn editing_index_switching_network_or_toggling_path_clears_copy_error() {
         let ctx = test_ui::context();
-        let mut view = account_view();
+        let mut view = custom_view();
         view.index = "x".into();
         let screen = || test_ui::screen(560.0, 300.0);
         let draw = |view: &mut AccountView, input| {
@@ -567,6 +575,9 @@ mod tests {
                 test_ui::press(&mut edit, egui::Key::Backspace);
                 draw(&mut view, edit);
                 assert_eq!(view.index, "");
+                assert!(!view.can_snippet());
+                assert!(view.snippet(Sdk::Node).is_none());
+                assert!(view.snippet(Sdk::Python).is_none());
             }
             assert_eq!(view.message, "");
         }
@@ -577,7 +588,7 @@ mod tests {
     #[test]
     fn editing_account_index_keeps_the_address_row_in_place() {
         let ctx = test_ui::context();
-        let mut view = account_view();
+        let mut view = custom_view();
         let mut positions = Vec::new();
         for index in ["0", "", "2147483648", "2147483647", "2"] {
             view.index = index.into();
@@ -596,7 +607,7 @@ mod tests {
     fn form_captions_share_one_column_at_every_width() {
         for width in [400.0, 560.0] {
             let ctx = test_ui::context();
-            let mut view = account_view();
+            let mut view = custom_view();
             let mut bounds = egui::Rect::NOTHING;
             let output = test_ui::panel(&ctx, test_ui::screen(width, 400.0), |ui| {
                 bounds = ui.max_rect();
@@ -619,7 +630,7 @@ mod tests {
     #[test]
     fn address_row_keeps_its_height_once_derived() {
         let ctx = test_ui::context();
-        let mut view = account_view();
+        let mut view = custom_view();
         let mut heights = Vec::new();
         for (address, copied) in [
             (None, false),
@@ -649,7 +660,7 @@ mod tests {
             passphrase: String::new(),
         };
         let summary = WalletSummary::from_wallet("public-test", &wallet, &[]).unwrap();
-        let mut view = account_view();
+        let mut view = custom_view();
         view.set_cached(summary.clone());
         assert_eq!((view.curve, view.index.as_str()), (Curve::Secp256k1, "0"));
         for (curve, index, expected) in [
@@ -702,7 +713,7 @@ mod tests {
 
     #[test]
     fn account_indices_and_custom_paths_use_the_selected_curve() {
-        let mut view = account_view();
+        let mut view = custom_view();
         for (curve, path) in [
             (Curve::Secp256k1, "m/44'/60'/0'/0/2"),
             (Curve::Ed25519, "m/44'/501'/2'/0'"),
@@ -736,7 +747,7 @@ mod tests {
         let new = stored(
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         );
-        let mut view = account_view();
+        let mut view = custom_view();
         view.index = "12".into();
         let request = view.request().unwrap();
         let old_address = derive(&old, &request, None).unwrap().address;
@@ -768,41 +779,84 @@ mod tests {
     }
 
     #[test]
-    fn snippets_keep_the_selected_account_and_full_path() {
-        let mut view = account_view();
-        view.selected_cached_index = 2;
-        assert!(view.snippet(Sdk::Python).unwrap().ends_with("index=2)"));
-        view.curve = Curve::Ed25519;
-        assert!(
-            view.snippet(Sdk::Node)
-                .unwrap()
-                .contains("path: \"m/44'/501'/2'/0'\"")
+    fn copy_and_snippets_follow_cached_rows_network_and_remembered_paths() {
+        let mut view = AccountView::default();
+        let mut summary = WalletSummary::named("public-test".into());
+        summary.ethereum_accounts = vec!["eth0".into(), "eth1".into(), "eth2".into()];
+        summary.solana_accounts = vec!["sol0".into(), "sol1".into(), "sol2".into()];
+        // Even a standard Ethereum path stays explicit when selected from Remembered.
+        let remembered = "m/44'/60'/0'/0/12";
+        summary.remember(Curve::Secp256k1, remembered, "eth12");
+        let change = "m/44'/60'/0'/1/7";
+        summary.remember(Curve::Secp256k1, change, "change7");
+        view.set_cached(summary);
+
+        let ctx = test_ui::context();
+        let click = |view: &mut AccountView, label: &str| {
+            let screen = || test_ui::screen(560.0, 600.0);
+            let output = test_ui::panel(&ctx, screen(), |ui| {
+                assert!(view.show_section(ui, false).is_none());
+            });
+            let mut input = screen();
+            test_ui::click(&mut input, test_ui::text_rect(&output, label).center());
+            let mut action = None;
+            test_ui::panel(&ctx, input, |ui| action = view.show_section(ui, false));
+            action
+        };
+        let snippets = |view: &AccountView, curve: &str, field: &str, value: &str| {
+            assert!(view.can_snippet());
+            let wallet = &view.cached.name;
+            assert!(view.snippet(Sdk::Node).unwrap().contains(&format!(
+                "name: '{wallet}',\n  curve: '{curve}',\n  {field}: {value},"
+            )));
+            assert!(view.snippet(Sdk::Python).unwrap().ends_with(&format!(
+                "name=\"{wallet}\", curve=\"{curve}\", {field}={value})"
+            )));
+        };
+        let copy = |view: &mut AccountView, label: &str, curve, path: &str| {
+            let request = click(view, label).expect("copy request");
+            assert_eq!(request.name, "public-test");
+            assert_eq!(request.curve, curve);
+            assert_eq!(request.path, path);
+        };
+        copy(&mut view, "Account 2", Curve::Secp256k1, "m/44'/60'/0'/0/2");
+        snippets(&view, "secp256k1", "index", "2");
+
+        assert!(click(&mut view, "Solana").is_none());
+        snippets(&view, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
+        assert!(click(&mut view, "Show Accounts 0–9 or Custom Path…").is_none());
+        assert!(click(&mut view, "Custom Derivation Path…").is_none());
+        copy(&mut view, "sol2", Curve::Ed25519, "m/44'/501'/2'/0'");
+        snippets(&view, "ed25519", "path", "\"m/44'/501'/2'/0'\"");
+
+        assert!(click(&mut view, "Ethereum").is_none());
+        snippets(&view, "secp256k1", "index", "2");
+        copy(
+            &mut view,
+            &format!("{remembered} · eth12"),
+            Curve::Secp256k1,
+            remembered,
         );
-        view.mode = AccountsViewMode::Custom;
-        view.full_path = true;
-        view.curve = Curve::Secp256k1;
-        view.path = "m/44'/60'/0'/1/7".into();
-        assert!(
-            view.snippet(Sdk::Python)
-                .unwrap()
-                .ends_with("path=\"m/44'/60'/0'/1/7\")")
+        snippets(&view, "secp256k1", "path", "\"m/44'/60'/0'/0/12\"");
+        copy(&mut view, "eth12", Curve::Secp256k1, remembered);
+        copy(
+            &mut view,
+            &format!("{change} · change7"),
+            Curve::Secp256k1,
+            change,
         );
+        snippets(&view, "secp256k1", "path", "\"m/44'/60'/0'/1/7\"");
+        assert!(click(&mut view, "Back to 0–9").is_none());
+        snippets(&view, "secp256k1", "index", "2");
+
+        view.set_cached(WalletSummary::named("other".into()));
+        snippets(&view, "secp256k1", "index", "0");
     }
 
     #[test]
-    fn invalid_custom_index_disables_sdk_snippet_and_legacy_cache_exposes_custom_path() {
-        let mut view = account_view();
-        view.mode = AccountsViewMode::Custom;
-        view.index = String::new();
-        assert!(view.snippet(Sdk::Node).is_none());
-        assert!(view.snippet(Sdk::Python).is_none());
-        view.index = "2".into();
-        let node = view.snippet(Sdk::Node).unwrap();
-        assert!(node.contains("index: 2"));
-
-        // Legacy wallet cache without 0..9 arrays must still expose Custom Derivation Path.
-        let mut legacy = account_view();
-        legacy.mode = AccountsViewMode::Compact;
+    fn legacy_cache_exposes_custom_path() {
+        let mut legacy = AccountView::default();
+        legacy.set_cached(WalletSummary::named("public-test".into()));
         legacy.cached.ethereum_address = Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".into());
         let ctx = test_ui::context();
         let output = test_ui::panel(&ctx, test_ui::screen(560.0, 240.0), |ui| {

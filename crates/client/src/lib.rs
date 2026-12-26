@@ -8,7 +8,7 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex},
     time::Duration,
 };
 use wallet_crypto::error::WalletError;
@@ -53,11 +53,66 @@ impl KeyPair {
 }
 
 // One private pipe session per client process; no key or failure cache.
-static SESSION: OnceLock<Mutex<Option<AppSession>>> = OnceLock::new();
+static SESSION: Mutex<SessionSlot> = Mutex::new(SessionSlot::Idle(None));
+static AVAILABLE: Condvar = Condvar::new();
+
+enum SessionSlot {
+    Idle(Option<AppSession>),
+    Busy,
+}
+
+struct SessionLease {
+    reusable: Option<AppSession>,
+}
+
+impl SessionLease {
+    fn acquire(cancelled: &impl Fn() -> bool) -> BridgeResult<Self> {
+        loop {
+            // Never run caller code under the lock. A cancellation predicate
+            // cannot signal the condition variable, so bound each wait.
+            helper::check_cancelled(cancelled)?;
+            let mut slot = SESSION.lock().map_err(|_| WalletError::Keychain)?;
+            if let SessionSlot::Idle(reusable) = std::mem::replace(&mut *slot, SessionSlot::Busy) {
+                return Ok(Self { reusable });
+            }
+            drop(
+                AVAILABLE
+                    .wait_timeout(slot, Duration::from_millis(10))
+                    .map_err(|_| WalletError::Keychain)?,
+            );
+        }
+    }
+
+    fn take_or_start(
+        &mut self,
+        helper: &Path,
+        ttl: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> BridgeResult<AppSession> {
+        if let Some(mut app) = self.reusable.take()
+            && app.path == helper
+            && app.ttl == ttl
+            && app.process.running()?
+        {
+            return Ok(app);
+        }
+        AppSession::start(helper, ttl, cancelled)
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        *SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            SessionSlot::Idle(self.reusable.take());
+        AVAILABLE.notify_one();
+    }
+}
 
 /// Validates the selection and requests its key pair from the registered app.
 ///
-/// The cancellation predicate can run while holding the session lock.
+/// Cancellation is checked while waiting for the session and during authentication.
 ///
 /// # Errors
 ///
@@ -95,34 +150,13 @@ fn unlock(
     selection: &WalletSelection,
     cancelled: impl Fn() -> bool,
 ) -> BridgeResult<KeyPair> {
-    let mut session = SESSION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| WalletError::Keychain)?;
-    helper::check_cancelled(&cancelled)?;
-    let reusable = match session.as_mut() {
-        Some(app) if app.path == helper && app.ttl == selection.authentication_ttl => {
-            app.process.running()?
-        }
-        _ => false,
-    };
-    if !reusable {
-        *session = None;
-        *session = Some(AppSession::start(
-            helper,
-            selection.authentication_ttl,
-            &cancelled,
-        )?);
-    }
-    let result = session.as_mut().ok_or(WalletError::Transport)?.read_key(
-        selection,
-        helper::TIMEOUT,
-        cancelled,
-    );
-    if result.is_err() {
-        *session = None;
-    }
-    result
+    let mut lease = SessionLease::acquire(&cancelled)?;
+    // Only a successful request returns a session. On error or unwind the
+    // local process is reaped before the lease wakes the next caller.
+    let mut session = lease.take_or_start(helper, selection.authentication_ttl, &cancelled)?;
+    let key = session.read_key(selection, helper::TIMEOUT, cancelled)?;
+    lease.reusable = Some(session);
+    Ok(key)
 }
 
 struct AppSession {

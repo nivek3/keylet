@@ -759,6 +759,37 @@ mod tests {
     }
 
     #[test]
+    fn curveless_origin_path_limit_counts_stored_bytes() {
+        use crate::model::SignerOrigin;
+        let catalog = signer_fixture();
+        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
+        let load = |path: &str| {
+            catalog
+                .store()
+                .write(&serde_json::json!([{
+                    "name": "example",
+                    "origin": {"kind": "derived", "wallet": "sample", "path": path}
+                }]))
+                .unwrap();
+            catalog.load()
+        };
+        let max = "é".repeat(64);
+        for path in [" ", max.as_str()] {
+            let entries = load(path).unwrap();
+            assert_eq!(
+                entries[0].origin,
+                Some(SignerOrigin::Derived {
+                    wallet: "sample".into(),
+                    path: path.into(),
+                })
+            );
+        }
+        assert_eq!(load(""), Err(WalletError::Catalog));
+        assert_eq!(load(&format!("{max}a")), Err(WalletError::Catalog));
+        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn export_lock_is_exclusive_and_releases_on_drop() {
         let path = fixture().path;
         let first = acquire_export_lock(&path).unwrap();

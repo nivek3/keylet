@@ -21,12 +21,7 @@ enum Composition {
 }
 
 impl Composition {
-    fn recipient(
-        &mut self,
-        ime: &ImeEvent,
-        target: Option<Id>,
-        next: Option<&Event>,
-    ) -> Option<Id> {
+    fn recipient(&mut self, ime: &ImeEvent, target: Option<Id>, following: &[Event]) -> Option<Id> {
         match ime {
             ImeEvent::Enabled => *self = Self::Idle,
             ImeEvent::Preedit(_) => {
@@ -37,7 +32,11 @@ impl Composition {
                 }
             }
             ImeEvent::Disabled => {
-                // macOS can clear marked text immediately before Commit.
+                // macOS can clear marked text before Commit. Shortcuts or
+                // pointer events in between don't start a new text edit.
+                let next = following.iter().find(|event| {
+                    matches!(event, Event::Ime(_) | Event::Text(_) | Event::Paste(_))
+                });
                 if !matches!(next, Some(Event::Ime(ImeEvent::Commit(_)))) {
                     *self = Self::Idle;
                 }
@@ -60,6 +59,7 @@ impl Composition {
 pub(super) struct EditorInput {
     composing: Composition,
     search_candidate: bool,
+    search_escape: bool,
     pass: Option<u64>,
     edits: Vec<Edit>,
     target: Option<Id>,
@@ -98,6 +98,12 @@ impl EditorInput {
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.clone().any(|field| field == *id));
+        // Escape can surrender focus at begin_pass. Edits delivered before
+        // that key still belong to the editor focused on the previous pass.
+        let escaped = target.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
+        if escaped {
+            target = ctx.memory(|m| fields.clone().find(|id| m.had_focus_last_frame(*id)));
+        }
         let background = ctx.read_response(Id::new(SEARCH_BACKGROUND));
         let mut rects = Vec::new();
         if ctx.input(|i| i.pointer.primary_pressed()) {
@@ -130,6 +136,7 @@ impl EditorInput {
             .data(|data| data.get_temp::<bool>(Id::new(FOCUS_SEARCH)))
             .unwrap_or(false);
         self.route = false;
+        self.search_escape = false;
         let mut click = None;
         ctx.input(|input| {
             for (index, event) in input.raw.events.iter().enumerate() {
@@ -149,12 +156,28 @@ impl EditorInput {
                     Event::Ime(ime) => {
                         self.route = true;
                         self.composing
-                            .recipient(ime, target, input.raw.events.get(index + 1))
+                            .recipient(ime, target, &input.raw.events[index + 1..])
                     }
                     event if search_release == Some(index) || (find && find_shortcut(event)) => {
                         self.route = true;
                         target = Some(search);
                         click = None;
+                        None
+                    }
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } => {
+                        if target == Some(search) {
+                            self.search_escape = true;
+                            self.edits.retain(|edit| edit.owner != search);
+                            if matches!(self.composing, Composition::Editing(id) if id == search) {
+                                self.composing = Composition::Idle;
+                                self.search_candidate = true;
+                            }
+                        }
+                        target = None;
                         None
                     }
                     Event::Key {
@@ -167,7 +190,11 @@ impl EditorInput {
                         self.tab = target;
                         None
                     }
-                    Event::Text(_) | Event::Key { pressed: true, .. } => target,
+                    Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Copy
+                    | Event::Cut
+                    | Event::Key { pressed: true, .. } => target,
                     _ => None,
                 };
                 if let Some(owner) = owner {
@@ -185,7 +212,7 @@ impl EditorInput {
 
 fn committed_text(event: &mut Event) -> Option<&mut String> {
     match event {
-        Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) => Some(text),
+        Event::Text(text) | Event::Paste(text) | Event::Ime(ImeEvent::Commit(text)) => Some(text),
         _ => None,
     }
 }
@@ -200,6 +227,50 @@ impl EditorInput {
             && !search.changed()
             && (previous || matches!(self.composing, Composition::Editing(id) if id == search.id));
         previous
+    }
+
+    pub(super) fn search_pending(&self) -> bool {
+        match self.composing {
+            Composition::Editing(id) => id == Id::new(SEARCH_ID),
+            Composition::Idle => self.search_candidate,
+            Composition::Discarded => false,
+        }
+    }
+
+    pub(super) fn clear_before_search(&mut self, ctx: &egui::Context, has_query: bool) -> bool {
+        if self.prepared(ctx) && self.search_escape {
+            return std::mem::take(&mut self.search_candidate) || has_query;
+        }
+        false
+    }
+
+    // Only search survives navigation. Finish its composition from raw events
+    // and leave other edits for the new page, even if focus moved passes ago.
+    pub(super) fn finish_search(&mut self, ctx: &egui::Context) {
+        if self.prepared(ctx) || !self.search_pending() {
+            return;
+        }
+        self.prepare(ctx, std::iter::empty());
+        if !self.route {
+            return;
+        }
+        ctx.input_mut(|input| {
+            // The browser consumes shortcuts, but IME events stay in order.
+            let mut ime = input
+                .raw
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| matches!(event, Event::Ime(_)));
+            input.events.retain(|event| {
+                !matches!(event, Event::Ime(_))
+                    || ime.next().is_none_or(|(index, _)| {
+                        self.edits
+                            .binary_search_by_key(&index, |edit| edit.index)
+                            .is_err()
+                    })
+            });
+        });
     }
 
     pub(super) fn end_search_composition(&mut self) -> bool {
@@ -235,11 +306,13 @@ impl EditorInput {
             self.discard_form();
         }
         let composing = &mut self.composing;
-        let mut events = raw.events.iter_mut().peekable();
-        while matches!(composing, Composition::Discarded) {
-            let Some(event) = events.next() else { break };
+        let mut events = raw.events.as_mut_slice();
+        while matches!(composing, Composition::Discarded)
+            && let Some((event, following)) = events.split_first_mut()
+        {
+            events = following;
             if let Event::Ime(ime) = event {
-                composing.recipient(ime, None, events.peek().map(|next| &**next));
+                composing.recipient(ime, None, events);
                 if !matches!(ime, ImeEvent::Enabled) {
                     *event = Event::Text(String::new());
                 }
@@ -285,10 +358,16 @@ impl EditorInput {
             let original = std::mem::take(&mut input.events);
             for edit in self.edits.iter().filter(|edit| edit.owner == id) {
                 let event = &mut input.raw.events[edit.index];
+                let paste = matches!(event, Event::Paste(_));
                 if let Some(text) = committed_text(event) {
                     slots.push(edit.index);
-                    input.events.push(Event::Text(std::mem::take(text)));
-                } else if matches!(event, Event::Key { .. }) {
+                    let text = std::mem::take(text);
+                    input.events.push(if paste {
+                        Event::Paste(text)
+                    } else {
+                        Event::Text(text)
+                    });
+                } else if matches!(event, Event::Key { .. } | Event::Copy | Event::Cut) {
                     input.events.push(event.clone());
                 }
             }

@@ -575,11 +575,21 @@ impl WalletApp {
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
         let blocked = self.blocks_clipboard();
-        let edits = if self.stage == Stage::NewSigner {
+        if self.stage != Stage::NewSigner {
+            self.signer_view.edits.finish_search(ui.ctx());
+        }
+        let edits = if self.stage == Stage::NewSigner || self.signer_view.edits.prepared(ui.ctx()) {
             &mut self.signer_view.edits
         } else {
             &mut self.wallet_edits
         };
+        // An Escape can be followed by a new search in the same pass.
+        let cleared = edits.clear_before_search(ui.ctx(), !self.search.is_empty());
+        if cleared {
+            clear_query(&mut self.search);
+            reset_search_editor(ui.ctx());
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         let search = edits.show(ui, id, |ui| {
             if blocked {
                 return wallet_search(ui, &mut self.search);
@@ -589,7 +599,8 @@ impl WalletApp {
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
         let had_candidate = edits.search_had_candidate(&search);
-        let escape = (had_candidate || !self.search.is_empty())
+        let escape = !edits.prepared(ui.ctx())
+            && (had_candidate || !self.search.is_empty())
             && (search.has_focus() || search.lost_focus())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape {
@@ -597,7 +608,7 @@ impl WalletApp {
         } else if search.changed() && self.search.is_empty() {
             edits.end_search_composition();
         }
-        if escape || search.changed() {
+        if cleared || escape || search.changed() {
             self.revealed.clear();
             self.clipboard.clear();
         }
@@ -649,7 +660,8 @@ impl WalletApp {
         }
     }
 
-    fn browser_shortcuts(&mut self, ctx: &egui::Context) -> Option<PendingNavigation> {
+    fn browser_shortcuts(&mut self, ui: &egui::Ui) -> Option<PendingNavigation> {
+        let ctx = ui.ctx();
         let draft = self.stage.has_draft();
         let mut find = false;
         let mut settings = false;
@@ -682,6 +694,9 @@ impl WalletApp {
         if self.stage == Stage::Fatal {
             return None;
         }
+        // A shortcut can remove the import field before search runs. Resolve
+        // this pass against the outgoing form while it still owns its edits.
+        self.prepare_signer_editor(ui, None);
         for (pressed, target) in [
             (settings, PendingNavigation::OpenSettings),
             (add_wallet, PendingNavigation::AddWallet),
@@ -697,7 +712,8 @@ impl WalletApp {
     }
 
     pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let after_sidebar = self.browser_shortcuts(ctx);
+        let signer_form = self.stage == Stage::NewSigner;
+        let after_sidebar = self.browser_shortcuts(ui);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {
@@ -733,6 +749,18 @@ impl WalletApp {
                     ui.disable();
                 }
                 self.content_toolbar(ui);
+                if signer_form
+                    && self.stage != Stage::NewSigner
+                    && self.signer_view.edits.prepared(ctx)
+                {
+                    // Search has received its edits. Newly mounted controls
+                    // must not replay the outgoing form's original text.
+                    ui.input_mut(|input| {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, Event::Text(_) | Event::Ime(_)));
+                    });
+                }
                 // The phrase page has its own inline countdown and clear action.
                 let toast_remaining = self
                     .clipboard

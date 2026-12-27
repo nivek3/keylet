@@ -353,3 +353,201 @@ fn leaving_signer_deletion_returns_to_signers() {
     click_back(&mut app, &ctx);
     assert_eq!(app.stage, Stage::Signers);
 }
+
+fn signer_frame(app: &mut WalletApp, ctx: &egui::Context, events: Vec<Event>) -> egui::FullOutput {
+    let mut input = test_ui::screen(960., 680.);
+    input.predicted_dt = 1.; // Independent clicks.
+    input.events = events;
+    let out = app_frame(app, ctx, input);
+    assert!(!labels(&out).any(|s| s.contains("fixture")));
+    assert!(!app.search.contains("fixture"));
+    out
+}
+
+fn focus_signer_field(app: &mut WalletApp, ctx: &egui::Context, id: Id) {
+    let mut click = egui::RawInput::default();
+    test_ui::click(&mut click, ctx.read_response(id).unwrap().rect.center());
+    signer_frame(app, ctx, click.events);
+    assert!(ctx.memory(|m| m.has_focus(id)));
+}
+
+fn signer_import_window(field: &str) -> (WalletApp, egui::Context) {
+    let mut app = test_app();
+    app.start_new_signer();
+    let ctx = test_ui::context();
+    let first = signer_frame(&mut app, &ctx, vec![]);
+    let mut open = egui::RawInput::default();
+    test_ui::click(&mut open, test_ui::text_rect(&first, "Import Key").center());
+    signer_frame(&mut app, &ctx, open.events);
+    focus_signer_field(&mut app, &ctx, Id::new(field));
+    (app, ctx)
+}
+
+#[test]
+fn leaving_signer_import_keeps_its_composition_out_of_search_and_history() {
+    use egui::{
+        ImeEvent::{Commit, Disabled, Enabled, Preedit},
+        Key, Modifiers,
+    };
+    let command = |key| test_ui::key_event(key, Modifiers::COMMAND);
+    let commit = || Event::Ime(Commit("fixture".into()));
+    let candidate = || Event::Ime(Preedit("fixture".into()));
+    let disabled = || Event::Ime(Disabled);
+    let finish = || vec![disabled(), commit(), disabled()];
+    for (key, destination) in [(Key::N, Stage::Welcome), (Key::Comma, Stage::Settings)] {
+        let nav = || command(key);
+        for frames in [
+            vec![finish(), vec![nav()]],
+            vec![vec![nav()], finish()],
+            vec![vec![disabled(), commit(), disabled(), nav()]],
+            vec![vec![nav(), disabled(), commit(), disabled()]],
+            vec![vec![nav(), candidate()], finish()],
+            vec![vec![disabled(), nav(), command(Key::F), commit()]],
+            vec![vec![nav(), disabled()]],
+        ] {
+            let (mut app, ctx) = signer_import_window("signer-import");
+            signer_frame(&mut app, &ctx, vec![Event::Ime(Enabled), candidate()]);
+            let search = Id::new("wallet-search");
+            focus_signer_field(&mut app, &ctx, search);
+            for events in frames {
+                signer_frame(&mut app, &ctx, events);
+            }
+            signer_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.stage, destination);
+            assert_eq!(app.search, "");
+            assert!(ctx.memory(|m| m.has_focus(search)));
+
+            let public = vec![
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("query".into())),
+                Event::Ime(Commit("query".into())),
+                Event::Ime(Disabled),
+                Event::Text("x".into()),
+            ];
+            test_ui::text_rect(&signer_frame(&mut app, &ctx, public), "queryx");
+            for (key, expected) in [(Key::Z, ""), (Key::Y, "queryx")] {
+                signer_frame(&mut app, &ctx, vec![command(key)]);
+                assert_eq!(app.search, expected);
+            }
+        }
+    }
+}
+
+fn compose_in_search_and_leave(app: &mut WalletApp, ctx: &egui::Context, key: egui::Key) {
+    use egui::ImeEvent::{Enabled, Preedit};
+    let compose = vec![
+        Event::Ime(Enabled),
+        Event::Ime(Preedit("candidate".into())),
+        test_ui::key_event(key, egui::Modifiers::COMMAND),
+    ];
+    signer_frame(app, ctx, compose);
+    assert!(ctx.memory(|m| m.has_focus(Id::new("wallet-search"))));
+}
+
+#[test]
+fn search_can_finish_or_cancel_its_own_composition_after_leaving_signer_import() {
+    use egui::{
+        ImeEvent::{Commit, Disabled},
+        Key, Modifiers,
+    };
+    for (key, destination) in [(Key::N, Stage::Welcome), (Key::Comma, Stage::Settings)] {
+        for (prefix, action, expected) in [
+            ("x", Event::Ime(Commit("query".into())), "xquery"),
+            ("", test_ui::key_event(Key::Escape, Modifiers::NONE), ""),
+            ("", Event::Paste("query".into()), "query"),
+        ] {
+            let (mut app, ctx) = signer_import_window("wallet-search");
+            if !prefix.is_empty() {
+                signer_frame(&mut app, &ctx, vec![Event::Text(prefix.into())]);
+            }
+            assert_eq!(app.search, prefix);
+            compose_in_search_and_leave(&mut app, &ctx, key);
+            signer_frame(&mut app, &ctx, vec![Event::Ime(Disabled), action]);
+            let out = signer_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.stage, destination);
+            assert_eq!(app.search, expected);
+            test_ui::text_rect(
+                &out,
+                if expected.is_empty() {
+                    "Search"
+                } else {
+                    expected
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn search_commit_is_not_replayed_in_settings_after_leaving_signer_import() {
+    use egui::ImeEvent::{Commit, Disabled};
+    for delay in [0, 1, 4] {
+        let (mut app, ctx) = signer_import_window("wallet-search");
+        compose_in_search_and_leave(&mut app, &ctx, egui::Key::Comma);
+        app.authentication.refresh_signer(Ok(5280));
+        let out = signer_frame(&mut app, &ctx, vec![]);
+        let mut input = egui::RawInput::default();
+        test_ui::click(&mut input, test_ui::text_rect(&out, "88").right_center());
+        for _ in 0..delay {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut input.events));
+        }
+        input.events.extend([
+            Event::Ime(Disabled),
+            Event::Ime(Commit("query".into())),
+            Event::Ime(Disabled),
+            Event::Text("5".into()),
+        ]);
+        signer_frame(&mut app, &ctx, input.events);
+        let out = signer_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.search, "query");
+        test_ui::text_rect(&out, "885");
+    }
+}
+
+#[test]
+fn escape_does_not_reassign_an_earlier_import_candidate_to_search() {
+    use egui::{
+        ImeEvent::{Commit, Disabled, Enabled, Preedit},
+        Key, Modifiers,
+    };
+    for (split, start) in [
+        (false, None),
+        (true, None),
+        (false, Some("")),
+        (false, Some("old")),
+    ] {
+        let (mut app, ctx) = signer_import_window("signer-import");
+        let mut events = vec![Event::Ime(Enabled), Event::Ime(Preedit("fixture".into()))];
+        if let Some(prefix) = start {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut events));
+            focus_signer_field(&mut app, &ctx, Id::new("wallet-search"));
+            if !prefix.is_empty() {
+                signer_frame(&mut app, &ctx, vec![Event::Text(prefix.into())]);
+            }
+            assert_eq!(app.search, prefix);
+        }
+        events.extend([
+            test_ui::key_event(Key::Escape, Modifiers::NONE),
+            test_ui::key_event(Key::N, Modifiers::COMMAND),
+            test_ui::key_event(Key::F, Modifiers::COMMAND),
+        ]);
+        if split {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut events));
+            assert_eq!(app.search, "");
+        }
+        events.extend([
+            Event::Ime(Disabled),
+            Event::Ime(Commit("fixture".into())),
+            Event::Ime(Disabled),
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("q".into())),
+            Event::Ime(Commit("query".into())),
+            Event::Ime(Disabled),
+        ]);
+        signer_frame(&mut app, &ctx, events);
+        signer_frame(&mut app, &ctx, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(Id::new("wallet-search"))));
+        assert_eq!(app.search, "query");
+        assert_eq!(app.stage, Stage::Welcome);
+    }
+}

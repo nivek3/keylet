@@ -653,9 +653,10 @@ impl eframe::App for WalletApp {
             raw.focused = false;
             ctx.request_repaint();
         }
-        self.signer_view
-            .edits
-            .discard_stale_ime(raw, self.stage == Stage::NewSigner);
+        let edits = &mut self.signer_view.edits;
+        let active =
+            self.stage == Stage::NewSigner || (self.sidebar_visible && edits.search_pending());
+        edits.discard_stale_ime(raw, active);
         self.order_wallet_events(ctx, raw);
         if self.session == Session::Browse
             && self.stage.has_draft()

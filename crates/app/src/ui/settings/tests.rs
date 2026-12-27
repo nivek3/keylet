@@ -766,3 +766,37 @@ fn minute_input_counts_padding_and_preserves_exact_seconds() {
         assert_eq!(minute_draft(Some(seconds)).complete().unwrap(), draft);
     }
 }
+
+#[test]
+fn saving_minutes_uses_the_last_edit_after_returning_to_the_field() {
+    use egui::{Event, Key, Modifiers};
+    for valid in [true, false] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        let last = if valid { "5".into() } else { "x".repeat(2048) };
+        for (label, value) in [("77", "15".into()), ("88", "33".into()), ("77", last)] {
+            test_ui::click(&mut raw, test_ui::text_rect(&out, label).right_center());
+            raw.events.extend([
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Paste(value),
+            ]);
+        }
+        if !valid {
+            test_ui::press(&mut raw, Key::Backspace);
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        let mut result = None;
+        test_ui::padded_panel(&ctx, raw, 16, |ui| result = auth.show(ui, &store));
+        assert_eq!(result.unwrap().is_ok(), valid);
+        if valid {
+            assert_eq!(store.writes.take(), [("node", 300), ("signer", 1980)]);
+        } else {
+            assert!(store.writes.borrow().is_empty());
+        }
+    }
+}

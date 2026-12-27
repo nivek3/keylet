@@ -545,4 +545,96 @@ fn signer_edit_search_background_only_takes_its_own_release() {
     test_ui::text_rect(&out, "beta");
     test_ui::text_rect(&out, "•••••");
     assert!(!labels(&out).any(|s| s.contains("alpha")));
+
+    let mut again = screen();
+    again.events.push(Event::Text("x".into()));
+    test_ui::click(&mut again, search);
+    again.events.push(Event::Text("y".into()));
+    test_ui::text_rect(&draw(again), "betaxy");
+    assert!(ctx.memory(|m| m.has_focus(Id::new("wallet-search"))));
+}
+
+#[test]
+fn signer_name_edits_follow_each_click_in_order() {
+    for visit_key in [true, false] {
+        let (mut app, ctx, name) = signer_edit_form();
+        let mut raw = egui::RawInput::default();
+        test_ui::click(&mut raw, name);
+        let out = draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+        let start = test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.);
+        raw.events.push(Event::Text("x".into()));
+        if visit_key {
+            let key = ctx
+                .read_response(Id::new("signer-import"))
+                .unwrap()
+                .rect
+                .center();
+            test_ui::click(&mut raw, key);
+            raw.events.push(Event::Text("fixture".into()));
+        }
+        test_ui::click(&mut raw, start);
+        raw.events.push(Event::Text("y".into()));
+        let out = draw_signer(&mut app, &ctx, raw.events);
+        assert_eq!(
+            app.signer_view.name.complete(),
+            Ok("ydemox"),
+            "visit_key={visit_key}"
+        );
+        test_ui::text_rect(&out, "ydemox");
+        assert!(!labels(&out).any(|s| s.contains("fixture")));
+        if visit_key {
+            test_ui::text_rect(&out, "•••••••");
+        }
+    }
+}
+
+#[test]
+fn signer_name_selection_keeps_distinct_clicks_separate() {
+    for double in [true, false] {
+        let (mut app, ctx, name) = signer_edit_form();
+        let mut raw = egui::RawInput::default();
+        let out = draw_signer(&mut app, &ctx, vec![]);
+        let start = test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.);
+        test_ui::click(&mut raw, name);
+        if double {
+            draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+        }
+        raw.events.push(Event::Text("x".into()));
+        if double {
+            test_ui::click(&mut raw, start);
+        }
+        test_ui::click(&mut raw, start);
+        raw.events.push(Event::Text("y".into()));
+        draw_signer(&mut app, &ctx, raw.events);
+        assert_eq!(
+            app.signer_view.name.complete(),
+            Ok(if double { "y" } else { "ydemox" })
+        );
+    }
+}
+
+#[test]
+fn signer_private_click_uses_last_position_before_input() {
+    let (mut app, ctx, name) = signer_edit_form();
+    draw_signer(&mut app, &ctx, vec![Event::Text("fixture".into())]);
+    let id = Id::new("signer-import");
+    let rect = ctx.read_response(id).unwrap().rect;
+    let mut raw = screen();
+    test_ui::click(&mut raw, rect.center());
+    test_ui::click(&mut raw, name);
+    test_ui::click(&mut raw, rect.left_center() + egui::vec2(1., 0.));
+    raw.events.push(Event::Text("x".into()));
+    test_ui::click(&mut raw, name);
+    let out = draw_signer(&mut app, &ctx, raw.events);
+    test_ui::text_rect(&out, "••••••••");
+    assert_eq!(
+        egui::TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+            .primary
+            .index,
+        1
+    );
 }

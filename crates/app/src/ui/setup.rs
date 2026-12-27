@@ -247,7 +247,11 @@ impl WalletApp {
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
         theme::stepper(ui, self.setup_steps(), 0);
-        if self.setup == WalletSetup::Create {
+        let actions = |ui: &mut egui::Ui| {
+            ui.add_space(12.0);
+            theme::button_bar(ui, None, None, Action::primary("Continue")).default
+        };
+        let proceed = if self.setup == WalletSetup::Create {
             theme::public_field(ui, "Wallet name", &mut self.name);
             theme::hint(
                 ui,
@@ -276,25 +280,28 @@ impl WalletApp {
                 ui.add_space(6.0);
                 theme::public_field(ui, path_label(self.curve), &mut self.path);
             }
+            actions(ui)
         } else {
             if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
                 self.expected = PublicInput::default();
             }
             ui.add_space(8.0);
-            theme::public_field(ui, "Wallet name", &mut self.name);
-            theme::public_field(ui, path_label(self.curve), &mut self.path);
-            theme::public_field(
+            let identifier = if self.curve == Curve::Secp256k1 {
+                "Ethereum address (optional)"
+            } else {
+                "Ed25519 public key (hex, optional)"
+            };
+            theme::public_form(
                 ui,
-                if self.curve == Curve::Secp256k1 {
-                    "Ethereum address (optional)"
-                } else {
-                    "Ed25519 public key (hex, optional)"
-                },
-                &mut self.expected,
-            );
-        }
-        ui.add_space(12.0);
-        if theme::button_bar(ui, None, None, Action::primary("Continue")).default {
+                [
+                    ("Wallet name", &mut self.name),
+                    (path_label(self.curve), &mut self.path),
+                    (identifier, &mut self.expected),
+                ],
+                actions,
+            )
+        };
+        if proceed {
             let request = match self.request() {
                 Ok(request) => request,
                 Err(error) => {

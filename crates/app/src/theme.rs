@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     TextStyle, Ui,
 };
-pub(crate) use public_input::{PublicInput, ordered_editor};
+pub(crate) use public_input::{PublicInput, public_form, search_editor};
 
 /// Visual theme mode for the Keylet window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1054,9 +1054,18 @@ pub(crate) fn with_ime_commits(
 }
 
 pub fn public_field(ui: &mut Ui, title: &str, text: &mut PublicInput) -> egui::Id {
+    labeled_field(ui, title, text, &[])
+}
+
+fn labeled_field(
+    ui: &mut Ui,
+    title: &str,
+    text: &mut PublicInput,
+    tabs: &[public_input::Tab],
+) -> egui::Id {
     let label = label(ui, title);
-    let field = text_field(ui, text, f32::INFINITY).labelled_by(label.id);
-    ui.add_space(4.0);
+    let field = field_with_tabs(ui, text, f32::INFINITY, tabs).labelled_by(label.id);
+    ui.add_space(4.);
     field.id
 }
 
@@ -1154,12 +1163,21 @@ pub fn destructive_buttons(
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
 pub fn text_field(ui: &mut Ui, value: &mut PublicInput, width: f32) -> egui::Response {
+    field_with_tabs(ui, value, width, &[])
+}
+
+fn field_with_tabs(
+    ui: &mut Ui,
+    value: &mut PublicInput,
+    width: f32,
+    tabs: &[public_input::Tab],
+) -> egui::Response {
     let frame = input_frame_ui(ui);
     let chrome = frame.total_margin().sum().x;
     let width = width.min(ui.available_width() - chrome).max(40.0);
     let field = frame.show(ui, |ui| {
         ui.set_width(width);
-        value.show(ui)
+        value.show(ui, tabs)
     });
     if value.complete().is_err() {
         let p = palette(ui);

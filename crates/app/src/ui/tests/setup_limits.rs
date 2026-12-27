@@ -165,24 +165,112 @@ fn tab_still_changes_fields_after_an_arrow_selection() {
 
 #[test]
 fn continue_validates_the_field_edited_after_tab_in_the_same_pass() {
-    for name in ["demo", "renamed"] {
+    for (backwards, edit_before_tab) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut app = import_details(Curve::Secp256k1);
         let ctx = test_ui::context();
-        paste(&mut app, &ctx, "Wallet name", "demo");
+        let (source, initial, replacement) = if backwards {
+            ("Path", "m/0'", "m/44'/60'/0'/0/5")
+        } else {
+            ("Wallet name", "demo", "renamed")
+        };
+        paste(&mut app, &ctx, source, initial);
         let out = draw(&mut app, &ctx, screen());
         let mut input = screen();
-        if name != "demo" {
+        if edit_before_tab {
             input.events.extend(select_all_input().events);
-            input.events.push(Event::Text(name.into()));
+            input.events.push(Event::Text(replacement.into()));
         }
-        test_ui::press(&mut input, egui::Key::Tab);
+        let modifiers = if backwards {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        input
+            .events
+            .push(test_ui::key_event(egui::Key::Tab, modifiers));
         input.events.extend(select_all_input().events);
         input.events.push(Event::Paste("x".repeat(2048)));
         test_ui::press(&mut input, egui::Key::Backspace);
         test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
         draw(&mut app, &ctx, input);
-        assert_eq!(app.name.complete(), Ok(name));
         assert_eq!(app.stage, Stage::Details);
-        assert!(app.path.complete().is_err());
+        let (from, to) = if backwards {
+            (&app.path, &app.name)
+        } else {
+            (&app.name, &app.path)
+        };
+        assert_eq!(
+            from.complete(),
+            Ok(if edit_before_tab {
+                replacement
+            } else {
+                initial
+            })
+        );
+        assert!(to.complete().is_err());
     }
+}
+
+#[test]
+fn continue_validates_the_last_identifier_after_reentry() {
+    for (curve, label, n) in [
+        (Curve::Secp256k1, "Ethereum address (optional)", 40),
+        (Curve::Ed25519, "Ed25519 public key (hex, optional)", 64),
+    ] {
+        let mut app = import_details(curve);
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let at = |label| test_ui::text_rect(&out, label).left_bottom() + egui::vec2(50., 20.);
+        let mut raw = screen();
+        for digits in [n, n + 1] {
+            if digits > n {
+                test_ui::click(&mut raw, at("Wallet name"));
+            }
+            test_ui::click(&mut raw, at(label));
+            raw.events.extend(select_all_input().events);
+            raw.events
+                .push(Event::Paste(format!("0x{}", "1".repeat(digits))));
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.stage, Stage::Details);
+        assert_eq!(app.expected.complete().unwrap().len(), n + 3);
+    }
+}
+
+#[test]
+fn tab_returns_to_the_clicked_caret_and_can_leave_the_editor_group() {
+    let mut app = import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let out = draw(&mut app, &ctx, screen());
+    let path = test_ui::text_rect(&out, "Path").left_bottom() + egui::vec2(50., 20.);
+    let mut raw = screen();
+    test_ui::click(
+        &mut raw,
+        test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
+    );
+    test_ui::click(&mut raw, path);
+    raw.events
+        .push(test_ui::key_event(egui::Key::Tab, egui::Modifiers::SHIFT));
+    raw.events.push(Event::Text("x".into()));
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.name.complete(), Ok("xdemo"));
+    let mut raw = screen();
+    raw.events.push(Event::Text("y".into()));
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.name.complete(), Ok("xydemo"));
+
+    let mut raw = screen();
+    test_ui::click(&mut raw, path);
+    test_ui::press(&mut raw, egui::Key::Tab);
+    test_ui::press(&mut raw, egui::Key::Tab);
+    draw(&mut app, &ctx, raw);
+
+    draw(
+        &mut app,
+        &ctx,
+        key_input(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(app.stage, Stage::Secrets);
 }

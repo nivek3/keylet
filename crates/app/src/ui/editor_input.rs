@@ -112,12 +112,10 @@ impl EditorInput {
                     rects.push((id, field.interact_rect));
                 }
             }
-            if let Some(background) = &background {
-                rects.push((search, background.interact_rect));
-            }
         }
         // A click response describes the whole pass. Match the release
         // over the search frame, never an earlier release in a private field.
+        let search_frame = background.as_ref().map(|bg| bg.interact_rect);
         let search_release = background.filter(egui::Response::clicked).and_then(|bg| {
             ctx.input(|input| {
                 input.raw.events.iter().rposition(|event| match event {
@@ -137,9 +135,9 @@ impl EditorInput {
             .unwrap_or(false);
         self.route = false;
         self.search_escape = false;
-        let mut click = None;
         ctx.input(|input| {
             for (index, event) in input.raw.events.iter().enumerate() {
+                let mut click = None;
                 let owner = match event {
                     Event::PointerButton {
                         pressed: true,
@@ -149,9 +147,15 @@ impl EditorInput {
                     } => {
                         self.route = true;
                         let hit = rects.iter().find(|(_, rect)| rect.contains(*pos));
-                        target = hit.map(|&(id, _)| id);
+                        // The search frame focuses the editor without moving its caret.
+                        let field = hit.map(|&(id, _)| id);
+                        target = field.or_else(|| {
+                            search_frame
+                                .filter(|rect| rect.contains(*pos))
+                                .map(|_| search)
+                        });
                         click = hit.map(|&(_, rect)| *pos - rect.min);
-                        None
+                        field
                     }
                     Event::Ime(ime) => {
                         self.route = true;
@@ -161,7 +165,6 @@ impl EditorInput {
                     event if search_release == Some(index) || (find && find_shortcut(event)) => {
                         self.route = true;
                         target = Some(search);
-                        click = None;
                         None
                     }
                     Event::Key {
@@ -185,7 +188,7 @@ impl EditorInput {
                         pressed: true,
                         modifiers,
                         ..
-                    } if !modifiers.shift && !self.edits.is_empty() => {
+                    } if !modifiers.shift && self.edits.iter().any(|edit| edit.click.is_none()) => {
                         self.route = true;
                         self.tab = target;
                         None
@@ -201,7 +204,7 @@ impl EditorInput {
                     self.edits.push(Edit {
                         index,
                         owner,
-                        click: click.filter(|_| target == Some(owner)),
+                        click,
                     });
                 }
             }
@@ -332,7 +335,11 @@ impl EditorInput {
         if self.target == Some(id) {
             return None;
         }
-        self.edits.iter().find(|edit| edit.owner == id)?.click
+        self.edits
+            .iter()
+            .filter(|edit| edit.owner == id)
+            .map_while(|edit| edit.click)
+            .last()
     }
 
     pub(super) fn show<T>(&self, ui: &mut Ui, id: Id, draw: impl FnOnce(&mut Ui) -> T) -> T {
@@ -367,7 +374,10 @@ impl EditorInput {
                     } else {
                         Event::Text(text)
                     });
-                } else if matches!(event, Event::Key { .. } | Event::Copy | Event::Cut) {
+                } else if matches!(
+                    event,
+                    Event::Key { .. } | Event::PointerButton { .. } | Event::Copy | Event::Cut
+                ) {
                     input.events.push(event.clone());
                 }
             }

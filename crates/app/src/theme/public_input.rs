@@ -22,6 +22,29 @@ struct Presentation {
     origin: egui::Pos2,
     rect: egui::Rect,
     action: Option<egui::Id>,
+    tabbed_out: bool,
+}
+
+// egui resolves forward Tab as later widgets render. Capture only the
+// resulting widget id, before another focus request can replace it.
+#[derive(Default)]
+struct TabTarget {
+    pending: bool,
+    focused: Option<egui::Id>,
+}
+
+impl egui::Plugin for TabTarget {
+    fn debug_name(&self) -> &'static str {
+        "Public input Tab target"
+    }
+
+    fn on_end_pass(&mut self, ctx: &egui::Context) {
+        self.focused = if std::mem::take(&mut self.pending) {
+            ctx.memory(egui::Memory::focused)
+        } else {
+            None
+        };
+    }
 }
 
 impl From<String> for PublicInput {
@@ -61,20 +84,51 @@ impl PublicInput {
         // A preset or mode change can replace the draft before this row
         // renders. Only finish earlier edits on the draft that received them.
         let id = ui.next_auto_id();
-        if self
+        let Some(last) = self
             .last_shown
-            .as_ref()
-            .is_some_and(|last| last.pass + 1 == ui.ctx().cumulative_pass_nr() && last.id == id)
-        {
-            ordered_editor(ui, id, egui::Rect::NOTHING, tabs, |ui, click| {
-                if let (Some(click), Some(last)) = (click, &self.last_shown) {
-                    click.apply(&mut self.editor, &last.galley, last.origin);
-                }
-                super::with_ime_commits(ui, |ui| self.edit(ui, id))
-            })
-        } else {
-            super::with_ime_commits(ui, |ui| self.edit(ui, id))
+            .as_mut()
+            .filter(|last| last.pass + 1 == ui.ctx().cumulative_pass_nr() && last.id == id)
+        else {
+            return super::with_ime_commits(ui, |ui| self.edit(ui, id));
+        };
+        if !tabs.is_empty() {
+            return self.ordered(ui, id, tabs);
         }
+        // Only a continuous visit to the control after this field can
+        // Shift+Tab back. A new draft, a click or another focus invalidates it.
+        if last.tabbed_out {
+            last.action = ui
+                .ctx()
+                .with_plugin(|target: &mut TabTarget| target.focused)
+                .flatten();
+        }
+        last.action = last.action.filter(|&other| {
+            other != id && ui.memory(|m| m.had_focus_last_frame(other) && m.has_focus(other))
+        });
+        let action = last.action;
+        let local = TabOrder::resolve(ui, [self]);
+        let response = local.draw(
+            ui,
+            |ui, steps| self.ordered(ui, id, steps),
+            |_, response| response,
+        );
+        if let Some(last) = self.last_shown.as_mut() {
+            last.action = action;
+            last.tabbed_out = local.destination == Some((id, FocusDirection::Next));
+            if last.tabbed_out {
+                ui.ctx().plugin_or_default::<TabTarget>().lock().pending = true;
+            }
+        }
+        response
+    }
+
+    fn ordered(&mut self, ui: &mut Ui, id: egui::Id, tabs: &[Tab]) -> egui::Response {
+        ordered_editor(ui, id, egui::Rect::NOTHING, tabs, |ui, click| {
+            if let (Some(click), Some(last)) = (click, &self.last_shown) {
+                click.apply(&mut self.editor, &last.galley, last.origin);
+            }
+            super::with_ime_commits(ui, |ui| self.edit(ui, id))
+        })
     }
 
     fn edit(&mut self, ui: &mut Ui, id: egui::Id) -> egui::Response {
@@ -95,6 +149,7 @@ impl PublicInput {
             origin: output.galley_pos,
             rect: output.response.interact_rect,
             action: None,
+            tabbed_out: false,
         });
         // egui only locks arrows after a full frame of focus. A selection
         // just after a click must not also move focus to another field.
@@ -166,19 +221,19 @@ struct TabOrder {
 impl TabOrder {
     // egui defers Shift+Tab to the next pass and resolves a single
     // change. Consecutive fields can resolve each change up front.
-    fn resolve<const N: usize>(ui: &Ui, fields: &[(&str, &mut PublicInput); N]) -> Self {
+    fn resolve<const N: usize>(ui: &Ui, fields: [&PublicInput; N]) -> Self {
         let mut order = Self::default();
         if !ui.is_enabled() || !ui.input(|i| i.key_pressed(Key::Tab)) {
             return order;
         }
         let pass = ui.ctx().cumulative_pass_nr();
-        let shown = fields.each_ref().map(|(_, value)| {
+        let shown = fields.map(|value| {
             value
                 .last_shown
                 .as_ref()
                 .filter(|last| last.pass + 1 == pass)
         });
-        // The default action follows the last field in keyboard order.
+        // Include the control immediately after the last field.
         let field_id = |index: usize| {
             if index == N {
                 shown.last().copied().flatten()?.action
@@ -217,53 +272,69 @@ impl TabOrder {
         });
         order
     }
+
+    // Hand Tab back to egui at each edge. Keep the pointer snapshot out
+    // of the following control if a later Tab won focus.
+    fn draw<T, R>(
+        &self,
+        ui: &mut Ui,
+        fields: impl FnOnce(&mut Ui, &[Tab]) -> T,
+        after: impl FnOnce(&mut Ui, T) -> R,
+    ) -> R {
+        if !self.steps.is_empty() {
+            ui.memory_mut(|m| {
+                m.move_focus(FocusDirection::None);
+                if let Some((id, direction)) = self.destination {
+                    m.request_focus(id);
+                    if direction == FocusDirection::Previous {
+                        m.move_focus(direction);
+                        m.interested_in_focus(id, ui.layer_id());
+                    }
+                    if direction != FocusDirection::None {
+                        m.surrender_focus(id);
+                    }
+                }
+            });
+        }
+        let pointer = self
+            .destination
+            .map(|_| ui.input_mut(|input| std::mem::take(&mut input.pointer)));
+        let result = fields(ui, &self.steps);
+        if let Some((id, FocusDirection::Next)) = self.destination {
+            ui.memory_mut(|m| {
+                m.request_focus(id);
+                m.move_focus(FocusDirection::Next);
+                m.interested_in_focus(id, ui.layer_id());
+            });
+        }
+        let response = after(ui, result);
+        if let Some(pointer) = pointer {
+            ui.input_mut(|input| input.pointer = pointer);
+        }
+        response
+    }
 }
 
-// Hand Tab back to egui at each edge of the editor group. Keep the
-// pointer snapshot out of the following control if a later Tab won focus.
 pub(crate) fn public_form<const N: usize>(
     ui: &mut Ui,
     mut fields: [(&str, &mut PublicInput); N],
     actions: impl FnOnce(&mut Ui) -> super::ButtonClicks,
 ) -> super::ButtonClicks {
-    let order = TabOrder::resolve(ui, &fields);
-    if !order.steps.is_empty() {
-        ui.memory_mut(|m| {
-            m.move_focus(FocusDirection::None);
-            if let Some((id, direction)) = order.destination {
-                m.request_focus(id);
-                if direction == FocusDirection::Previous {
-                    m.move_focus(direction);
-                    m.interested_in_focus(id, ui.layer_id());
-                }
-                if direction != FocusDirection::None {
-                    m.surrender_focus(id);
-                }
+    let order = TabOrder::resolve(ui, fields.each_ref().map(|(_, text)| &**text));
+    let response = order.draw(
+        ui,
+        |ui, steps| {
+            for (title, text) in &mut fields {
+                super::labeled_field(ui, title, text, steps);
             }
-        });
-    }
-    let pointer = order
-        .destination
-        .map(|_| ui.input_mut(|input| std::mem::take(&mut input.pointer)));
-    for (title, text) in &mut fields {
-        super::labeled_field(ui, title, text, &order.steps);
-    }
-    if let Some((id, FocusDirection::Next)) = order.destination {
-        ui.memory_mut(|m| {
-            m.request_focus(id);
-            m.move_focus(FocusDirection::Next);
-            m.interested_in_focus(id, ui.layer_id());
-        });
-    }
-    let response = actions(ui);
+        },
+        |ui, ()| actions(ui),
+    );
     // The action is also a possible origin for a later Shift+Tab.
     if let Some((_, field)) = fields.last_mut()
         && let Some(last) = &mut field.last_shown
     {
         last.action = Some(response.default_id);
-    }
-    if let Some(pointer) = pointer {
-        ui.input_mut(|input| input.pointer = pointer);
     }
     response
 }
@@ -636,5 +707,48 @@ mod tests {
         assert_eq!(field.complete(), Ok(""));
         assert_eq!(field.insert_text("新", 0), 1);
         assert_eq!(field.complete(), Ok("新"));
+    }
+
+    #[test]
+    fn shift_tab_returns_only_from_the_control_that_received_focus() {
+        use crate::test_ui;
+        for (switched, replaced, expected) in [
+            (false, false, "basex"),
+            (true, false, "base"),
+            (false, true, "new"),
+        ] {
+            let ctx = test_ui::context();
+            let mut draft = PublicInput::from("base");
+            let screen = || test_ui::screen(480., 320.);
+            let draw = |raw, draft: &mut PublicInput| {
+                let mut ids = None;
+                test_ui::panel(&ctx, raw, |ui| {
+                    ids = Some((
+                        crate::theme::public_field(ui, "Name", draft),
+                        ui.button("Next").id,
+                        ui.button("Other").id,
+                    ));
+                });
+                ids.unwrap()
+            };
+            let (source, next, other) = draw(screen(), &mut draft);
+            ctx.memory_mut(|m| m.request_focus(source));
+            let mut raw = screen();
+            test_ui::press(&mut raw, Key::Tab);
+            draw(raw, &mut draft);
+            assert_eq!(ctx.memory(egui::Memory::focused), Some(next));
+            if switched {
+                ctx.memory_mut(|m| m.request_focus(other));
+            }
+            if replaced {
+                draft = "new".into();
+            }
+            let mut raw = screen();
+            raw.events
+                .push(test_ui::key_event(Key::Tab, egui::Modifiers::SHIFT));
+            raw.events.push(Event::Text("x".into()));
+            draw(raw, &mut draft);
+            assert_eq!(draft.complete(), Ok(expected));
+        }
     }
 }

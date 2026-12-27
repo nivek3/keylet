@@ -169,7 +169,14 @@ impl EditorInput {
                         pressed: true,
                         ..
                     } => {
-                        self.search_escape = target == Some(search);
+                        if target == Some(search) {
+                            self.search_escape = true;
+                            self.edits.retain(|edit| edit.owner != search);
+                            if matches!(self.composing, Composition::Editing(id) if id == search) {
+                                self.composing = Composition::Idle;
+                                self.search_candidate = true;
+                            }
+                        }
                         target = None;
                         None
                     }
@@ -183,7 +190,11 @@ impl EditorInput {
                         self.tab = target;
                         None
                     }
-                    Event::Text(_) | Event::Key { pressed: true, .. } => target,
+                    Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Copy
+                    | Event::Cut
+                    | Event::Key { pressed: true, .. } => target,
                     _ => None,
                 };
                 if let Some(owner) = owner {
@@ -201,7 +212,7 @@ impl EditorInput {
 
 fn committed_text(event: &mut Event) -> Option<&mut String> {
     match event {
-        Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) => Some(text),
+        Event::Text(text) | Event::Paste(text) | Event::Ime(ImeEvent::Commit(text)) => Some(text),
         _ => None,
     }
 }
@@ -226,46 +237,40 @@ impl EditorInput {
         }
     }
 
-    pub(super) fn accepts_search_escape(&self, ctx: &egui::Context) -> bool {
-        !self.prepared(ctx) || self.search_escape
+    pub(super) fn clear_before_search(&mut self, ctx: &egui::Context, has_query: bool) -> bool {
+        if self.prepared(ctx) && self.search_escape {
+            return std::mem::take(&mut self.search_candidate) || has_query;
+        }
+        false
     }
 
-    // Only search survives navigation. Hand its outstanding commit to the
-    // public editors before a focus change, leaving later edits in place.
-    pub(super) fn finish_search(&mut self, raw: &mut egui::RawInput) {
-        let mut departure = None;
-        for index in 0..raw.events.len() {
-            if !self.composing() {
-                break;
-            }
-            match &raw.events[index] {
-                Event::PointerButton {
-                    pressed: true,
-                    button: egui::PointerButton::Primary,
-                    ..
-                }
-                | Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    ..
-                } => {
-                    departure.get_or_insert(index);
-                }
-                Event::Ime(ime) => {
-                    self.composing
-                        .recipient(ime, None, &raw.events[index + 1..]);
-                    if matches!(ime, ImeEvent::Preedit(_)) {
-                        raw.events[index] = Event::Text(String::new());
-                    } else if let Event::Ime(ImeEvent::Commit(text)) = &mut raw.events[index] {
-                        raw.events[index] = Event::Text(std::mem::take(text));
-                        if let Some(start) = departure {
-                            raw.events[start..=index].rotate_right(1);
-                        }
-                    }
-                }
-                _ => {}
-            }
+    // Only search survives navigation. Finish its composition from raw events
+    // and leave other edits for the new page, even if focus moved passes ago.
+    pub(super) fn finish_search(&mut self, ctx: &egui::Context) {
+        if self.prepared(ctx) || !self.search_pending() {
+            return;
         }
+        self.prepare(ctx, std::iter::empty());
+        if !self.route {
+            return;
+        }
+        ctx.input_mut(|input| {
+            // The browser consumes shortcuts, but IME events stay in order.
+            let mut ime = input
+                .raw
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| matches!(event, Event::Ime(_)));
+            input.events.retain(|event| {
+                !matches!(event, Event::Ime(_))
+                    || ime.next().is_none_or(|(index, _)| {
+                        self.edits
+                            .binary_search_by_key(&index, |edit| edit.index)
+                            .is_err()
+                    })
+            });
+        });
     }
 
     pub(super) fn end_search_composition(&mut self) -> bool {
@@ -353,10 +358,16 @@ impl EditorInput {
             let original = std::mem::take(&mut input.events);
             for edit in self.edits.iter().filter(|edit| edit.owner == id) {
                 let event = &mut input.raw.events[edit.index];
+                let paste = matches!(event, Event::Paste(_));
                 if let Some(text) = committed_text(event) {
                     slots.push(edit.index);
-                    input.events.push(Event::Text(std::mem::take(text)));
-                } else if matches!(event, Event::Key { .. }) {
+                    let text = std::mem::take(text);
+                    input.events.push(if paste {
+                        Event::Paste(text)
+                    } else {
+                        Event::Text(text)
+                    });
+                } else if matches!(event, Event::Key { .. } | Event::Copy | Event::Cut) {
                     input.events.push(event.clone());
                 }
             }

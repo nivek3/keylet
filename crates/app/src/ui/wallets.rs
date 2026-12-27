@@ -575,14 +575,21 @@ impl WalletApp {
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
         let blocked = self.blocks_clipboard();
-        let edits = if self.stage == Stage::NewSigner
-            || self.signer_view.edits.prepared(ui.ctx())
-            || self.signer_view.edits.search_pending()
-        {
+        if self.stage != Stage::NewSigner {
+            self.signer_view.edits.finish_search(ui.ctx());
+        }
+        let edits = if self.stage == Stage::NewSigner || self.signer_view.edits.prepared(ui.ctx()) {
             &mut self.signer_view.edits
         } else {
             &mut self.wallet_edits
         };
+        // An Escape can be followed by a new search in the same pass.
+        let cleared = edits.clear_before_search(ui.ctx(), !self.search.is_empty());
+        if cleared {
+            clear_query(&mut self.search);
+            reset_search_editor(ui.ctx());
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         let search = edits.show(ui, id, |ui| {
             if blocked {
                 return wallet_search(ui, &mut self.search);
@@ -592,7 +599,7 @@ impl WalletApp {
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
         let had_candidate = edits.search_had_candidate(&search);
-        let escape = edits.accepts_search_escape(ui.ctx())
+        let escape = !edits.prepared(ui.ctx())
             && (had_candidate || !self.search.is_empty())
             && (search.has_focus() || search.lost_focus())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -601,7 +608,7 @@ impl WalletApp {
         } else if search.changed() && self.search.is_empty() {
             edits.end_search_composition();
         }
-        if escape || search.changed() {
+        if cleared || escape || search.changed() {
             self.revealed.clear();
             self.clipboard.clear();
         }

@@ -481,22 +481,27 @@ fn search_can_finish_or_cancel_its_own_composition_after_leaving_signer_import()
 #[test]
 fn search_commit_is_not_replayed_in_settings_after_leaving_signer_import() {
     use egui::ImeEvent::{Commit, Disabled};
-    let (mut app, ctx) = signer_import_window("wallet-search");
-    compose_in_search_and_leave(&mut app, &ctx, egui::Key::Comma);
-    app.authentication.refresh_signer(Ok(5280));
-    let out = signer_frame(&mut app, &ctx, vec![]);
-    let mut input = egui::RawInput::default();
-    test_ui::click(&mut input, test_ui::text_rect(&out, "88").right_center());
-    input.events.extend([
-        Event::Ime(Disabled),
-        Event::Ime(Commit("query".into())),
-        Event::Ime(Disabled),
-        Event::Text("5".into()),
-    ]);
-    signer_frame(&mut app, &ctx, input.events);
-    let out = signer_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.search, "query");
-    test_ui::text_rect(&out, "885");
+    for delay in [0, 1, 4] {
+        let (mut app, ctx) = signer_import_window("wallet-search");
+        compose_in_search_and_leave(&mut app, &ctx, egui::Key::Comma);
+        app.authentication.refresh_signer(Ok(5280));
+        let out = signer_frame(&mut app, &ctx, vec![]);
+        let mut input = egui::RawInput::default();
+        test_ui::click(&mut input, test_ui::text_rect(&out, "88").right_center());
+        for _ in 0..delay {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut input.events));
+        }
+        input.events.extend([
+            Event::Ime(Disabled),
+            Event::Ime(Commit("query".into())),
+            Event::Ime(Disabled),
+            Event::Text("5".into()),
+        ]);
+        signer_frame(&mut app, &ctx, input.events);
+        let out = signer_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.search, "query");
+        test_ui::text_rect(&out, "885");
+    }
 }
 
 #[test]
@@ -505,15 +510,27 @@ fn escape_does_not_reassign_an_earlier_import_candidate_to_search() {
         ImeEvent::{Commit, Disabled, Enabled, Preedit},
         Key, Modifiers,
     };
-    for split in [false, true] {
+    for (split, start) in [
+        (false, None),
+        (true, None),
+        (false, Some("")),
+        (false, Some("old")),
+    ] {
         let (mut app, ctx) = signer_import_window("signer-import");
-        let mut events = vec![
-            Event::Ime(Enabled),
-            Event::Ime(Preedit("fixture".into())),
+        let mut events = vec![Event::Ime(Enabled), Event::Ime(Preedit("fixture".into()))];
+        if let Some(prefix) = start {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut events));
+            focus_signer_field(&mut app, &ctx, Id::new("wallet-search"));
+            if !prefix.is_empty() {
+                signer_frame(&mut app, &ctx, vec![Event::Text(prefix.into())]);
+            }
+            assert_eq!(app.search, prefix);
+        }
+        events.extend([
             test_ui::key_event(Key::Escape, Modifiers::NONE),
             test_ui::key_event(Key::N, Modifiers::COMMAND),
             test_ui::key_event(Key::F, Modifiers::COMMAND),
-        ];
+        ]);
         if split {
             signer_frame(&mut app, &ctx, std::mem::take(&mut events));
             assert_eq!(app.search, "");

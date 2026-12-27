@@ -11,6 +11,7 @@ use std::time::Instant;
 
 pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
+const MAX_SEARCH_CHARS: usize = 128;
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
 
@@ -97,7 +98,7 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
                 let editor = egui::TextEdit::singleline(search)
                     .id(search_id)
                     .hint_text("Search")
-                    .char_limit(128)
+                    .char_limit(MAX_SEARCH_CHARS)
                     .frame(false)
                     .margin(Margin::ZERO)
                     .desired_width(f32::INFINITY);
@@ -1129,6 +1130,35 @@ mod tests {
                     Some(Id::new(SEARCH_ID))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn search_limits_typed_and_pasted_text_by_character() {
+        let prefix = "文".repeat(127);
+        let expected = format!("{prefix}甲");
+        for events in [
+            vec![egui::Event::Text(prefix), egui::Event::Paste("甲乙".into())],
+            vec![egui::Event::Paste(format!("{expected}乙"))],
+        ] {
+            let ctx = test_ui::context();
+            let mut search = String::new();
+            ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
+            let draw = |events, search: &mut String| {
+                let mut input = test_ui::screen(240.0, 120.0);
+                input.events = events;
+                test_ui::panel(&ctx, input, |ui| {
+                    wallet_search(ui, search);
+                });
+                assert!(ctx.memory(|memory| memory.has_focus(Id::new(SEARCH_ID))));
+            };
+            draw(vec![], &mut search);
+            for event in events {
+                draw(vec![event], &mut search);
+            }
+            assert_eq!(search, expected);
+            draw(vec![egui::Event::Text("丙".into())], &mut search);
+            assert_eq!(search, expected);
         }
     }
 

@@ -12,11 +12,12 @@ use std::{
 };
 
 const MAX_STORE_BYTES: usize = 1_048_576;
+const MAX_GROUP_COMPONENT_BYTES: usize = 255;
 const MAX_ENTRIES: usize = 10_000;
 
 fn group_file(group: &str, filename: &str) -> Result<PathBuf> {
     if group.is_empty()
-        || group.len() > 255
+        || group.len() > MAX_GROUP_COMPONENT_BYTES
         || !group
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -756,6 +757,38 @@ mod tests {
         SignerCatalog {
             path: fixture_dir().join("signers.json"),
         }
+    }
+
+    #[test]
+    fn group_component_limit_preserves_each_catalog_path() {
+        let group = "a".repeat(255);
+        for (path, filename) in [
+            (Catalog::for_group(&group).unwrap().path, "wallets.json"),
+            (
+                SignerCatalog::for_group(&group).unwrap().path,
+                "signers.json",
+            ),
+            (
+                PreferencesStore::for_group(&group).unwrap().path,
+                "preferences.json",
+            ),
+        ] {
+            assert!(path.ends_with(Path::new(&group).join(filename)));
+        }
+
+        let too_long = "a".repeat(256);
+        assert!(matches!(
+            Catalog::for_group(&too_long),
+            Err(WalletError::Catalog)
+        ));
+        assert!(matches!(
+            SignerCatalog::for_group(&too_long),
+            Err(WalletError::Catalog)
+        ));
+        assert!(matches!(
+            PreferencesStore::for_group(&too_long),
+            Err(WalletError::Catalog)
+        ));
     }
 
     #[test]

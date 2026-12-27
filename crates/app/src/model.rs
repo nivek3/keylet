@@ -8,6 +8,9 @@ pub use crate::error::{Result, WalletError};
 
 pub(crate) const MAX_SECRET_BYTES: usize = 4096;
 
+// Stored origins without a curve retain their own byte limit, independent of input defaults.
+const MAX_CURVELESS_ORIGIN_PATH_BYTES: usize = 128;
+
 pub const ETH_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
 pub const SOL_DERIVATION_PATH: &str = "m/44'/501'/0'/0'";
 /// Account indices whose public addresses are cached for display without a key read.
@@ -562,7 +565,7 @@ impl SignerSummary {
                 if !curve.valid_signer_path(path) {
                     return Err(WalletError::Catalog);
                 }
-            } else if path.is_empty() || path.len() > 128 {
+            } else if path.is_empty() || path.len() > MAX_CURVELESS_ORIGIN_PATH_BYTES {
                 return Err(WalletError::Catalog);
             }
         }

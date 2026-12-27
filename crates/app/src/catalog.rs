@@ -15,6 +15,14 @@ const MAX_STORE_BYTES: usize = 1_048_576;
 const MAX_GROUP_COMPONENT_BYTES: usize = 255;
 const MAX_ENTRIES: usize = 10_000;
 
+// Count raw rows before deduplication or selecting a single signer.
+fn check_entry_count(count: usize) -> Result<()> {
+    if count > MAX_ENTRIES {
+        return Err(WalletError::Catalog);
+    }
+    Ok(())
+}
+
 fn group_file(group: &str, filename: &str) -> Result<PathBuf> {
     if group.is_empty()
         || group.len() > MAX_GROUP_COMPONENT_BYTES
@@ -195,9 +203,7 @@ impl Catalog {
     }
 
     fn validate(mut names: Vec<WalletSummary>) -> Result<Vec<WalletSummary>> {
-        if names.len() > MAX_ENTRIES {
-            return Err(WalletError::Catalog);
-        }
+        check_entry_count(names.len())?;
         for entry in &mut names {
             entry.validate_and_deduplicate()?;
         }
@@ -326,9 +332,7 @@ impl SignerCatalog {
     }
 
     fn validate(mut entries: Vec<SignerSummary>) -> Result<Vec<SignerSummary>> {
-        if entries.len() > MAX_ENTRIES {
-            return Err(WalletError::Catalog);
-        }
+        check_entry_count(entries.len())?;
         for entry in &entries {
             if entry.state != crate::model::record::State::Unavailable {
                 entry.validate()?;
@@ -355,9 +359,7 @@ impl SignerCatalog {
             Invalid { name: String },
         }
         let rows: Vec<Row> = self.store().read()?;
-        if rows.len() > MAX_ENTRIES {
-            return Err(WalletError::Catalog);
-        }
+        check_entry_count(rows.len())?;
         let mut selected = None;
         for row in rows {
             match row {
@@ -757,6 +759,42 @@ mod tests {
         SignerCatalog {
             path: fixture_dir().join("signers.json"),
         }
+    }
+
+    #[test]
+    fn raw_entry_limit_precedes_wallet_deduplication_and_signer_selection() {
+        let wallets = fixture();
+        let dir = wallets.path.parent().unwrap();
+        fs::create_dir(dir).unwrap();
+        let signers = SignerCatalog {
+            path: dir.join("signers.json"),
+        };
+        let wallet = WalletSummary::named("repeat".into());
+        let rows = vec![wallet.clone(); 10_001];
+        let entries: Vec<_> = (0..10_001)
+            .map(|i| SignerSummary {
+                name: format!("entry{i}"),
+                ..SignerSummary::default()
+            })
+            .collect();
+
+        let allowed_wallets = &rows[..10_000];
+        wallets.store().write(&allowed_wallets).unwrap();
+        assert_eq!(wallets.load().unwrap(), [wallet]);
+        let allowed_signers = &entries[..10_000];
+        signers.store().write(&allowed_signers).unwrap();
+        assert_eq!(signers.load().unwrap().len(), 10_000);
+        assert_eq!(
+            signers.selection("entry0").unwrap().as_ref(),
+            Some(&entries[0])
+        );
+
+        wallets.store().write(&rows).unwrap();
+        signers.store().write(&entries).unwrap();
+        assert_eq!(wallets.load(), Err(WalletError::Catalog));
+        assert_eq!(signers.load(), Err(WalletError::Catalog));
+        assert_eq!(signers.selection("entry0"), Err(WalletError::Catalog));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

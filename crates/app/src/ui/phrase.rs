@@ -157,22 +157,29 @@ impl Default for ImportPhrase {
     }
 }
 
+const MAX_WORD_BYTES: usize = 8;
+const WORD_SEPARATOR: char = ' ';
+
 fn is_valid_word_shape(word: &str) -> bool {
-    !word.is_empty() && word.len() <= 8 && word.bytes().all(|b| b.is_ascii_alphabetic())
+    !word.is_empty()
+        && word.len() <= MAX_WORD_BYTES
+        && word.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn assemble_phrase<'a>(
     words: impl ExactSizeIterator<Item = &'a str>,
     error: WalletError,
 ) -> Result<Zeroizing<String>> {
-    // Eight letters per word plus a separator. Avoid reallocating a partial phrase.
-    let mut phrase = Zeroizing::new(String::with_capacity(words.len() * 9));
+    // Reserve a separator per word to avoid reallocating a partial phrase.
+    let mut phrase = Zeroizing::new(String::with_capacity(
+        words.len() * (MAX_WORD_BYTES + WORD_SEPARATOR.len_utf8()),
+    ));
     for word in words {
         if !is_valid_word_shape(word) {
             return Err(error);
         }
         if !phrase.is_empty() {
-            phrase.push(' ');
+            phrase.push(WORD_SEPARATOR);
         }
         phrase.push_str(word);
     }
@@ -740,6 +747,14 @@ impl WalletApp {
 mod tests {
     use super::*;
     use crate::test_ui;
+
+    #[test]
+    fn assembly_separates_full_width_placeholders_without_trailing_space() {
+        let words = ["xxxxxxxx"; 24];
+        let phrase = assemble_phrase(words.into_iter(), WalletError::Input).unwrap();
+        assert_eq!(phrase.len(), 215);
+        assert_eq!(phrase.as_str(), words.join(" "));
+    }
 
     #[test]
     fn paste_and_assembly_share_word_shape_limits() {

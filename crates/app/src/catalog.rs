@@ -90,20 +90,30 @@ struct JsonStore<'a> {
     stem: &'a str,
 }
 
+enum StoreRead {
+    Missing,
+    Complete(Vec<u8>),
+    Oversized,
+}
+
 impl<'a> JsonStore<'a> {
+    fn oversized(bytes: &[u8]) -> bool {
+        bytes.len() > MAX_STORE_BYTES
+    }
+
     const fn new(path: &'a Path, stem: &'a str) -> Self {
         Self { path, stem }
     }
 
     // Read one extra byte to distinguish an oversized file from an I/O error.
-    fn read_prefix(&self) -> Result<Option<Vec<u8>>> {
+    fn read_bounded(&self) -> Result<StoreRead> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.path)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreRead::Missing),
             Err(_) => return Err(WalletError::Catalog),
         };
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -113,18 +123,19 @@ impl<'a> JsonStore<'a> {
         file.take((MAX_STORE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| WalletError::Catalog)?;
-        Ok(Some(bytes))
+        Ok(if Self::oversized(&bytes) {
+            StoreRead::Oversized
+        } else {
+            StoreRead::Complete(bytes)
+        })
     }
 
     fn read_bytes(&self) -> Result<Option<Vec<u8>>> {
-        let bytes = self.read_prefix()?;
-        if bytes
-            .as_ref()
-            .is_some_and(|raw| raw.len() > MAX_STORE_BYTES)
-        {
-            return Err(WalletError::Catalog);
+        match self.read_bounded()? {
+            StoreRead::Missing => Ok(None),
+            StoreRead::Complete(bytes) => Ok(Some(bytes)),
+            StoreRead::Oversized => Err(WalletError::Catalog),
         }
-        Ok(bytes)
     }
 
     /// Only a missing file is empty. A corrupt file must never be overwritten as empty.
@@ -144,7 +155,7 @@ impl<'a> JsonStore<'a> {
 
     fn write(&self, value: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| WalletError::Catalog)?;
-        if bytes.len() > MAX_STORE_BYTES {
+        if Self::oversized(&bytes) {
             return Err(WalletError::Catalog);
         }
         let nonce = SystemTime::now()
@@ -289,15 +300,17 @@ impl Catalog {
         let store = self.store();
         let (revision, bytes) = {
             let _lock = store.lock()?;
-            (store.revision()?, store.read_prefix()?)
+            (store.revision()?, store.read_bounded()?)
         };
         // Explicit sync can repair missing, oversized or malformed data, but an
         // I/O failure above must never be mistaken for an empty catalog.
-        let mut hints = bytes
-            .filter(|raw| raw.len() <= MAX_STORE_BYTES)
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .and_then(|rows| Self::validate(rows).ok())
-            .unwrap_or_default();
+        let mut hints = match bytes {
+            StoreRead::Complete(raw) => serde_json::from_slice(&raw)
+                .ok()
+                .and_then(|rows| Self::validate(rows).ok())
+                .unwrap_or_default(),
+            StoreRead::Missing | StoreRead::Oversized => Vec::new(),
+        };
         Self::add_window_hints(&mut hints, window);
         let entries = authenticated_entries(&hints)?;
         let _lock = store.lock()?;
@@ -645,6 +658,47 @@ mod tests {
         );
         assert_eq!(catalog.load().unwrap(), restored);
         fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn byte_limit_includes_json_quotes_and_preserves_the_last_good_file() {
+        let catalog = fixture();
+        let dir = catalog.path.parent().unwrap();
+        fs::create_dir(dir).unwrap();
+        let store = catalog.store();
+        let mut value = "é".repeat(524_287);
+        store.write(&value).unwrap();
+        let original = fs::read(&catalog.path).unwrap();
+        assert_eq!(original.len(), 1_048_576);
+        assert_eq!(store.read::<String>().unwrap(), value);
+
+        value.push('x');
+        assert_eq!(store.write(&value), Err(WalletError::Catalog));
+        assert_eq!(fs::read(&catalog.path).unwrap(), original);
+        let oversized = serde_json::to_vec(&value).unwrap();
+        assert_eq!(oversized.len(), 1_048_577);
+        fs::write(&catalog.path, oversized).unwrap();
+        assert_eq!(store.read::<String>(), Err(WalletError::Catalog));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn byte_limit_controls_which_wallet_hints_reach_sync() {
+        let catalog = fixture();
+        let dir = catalog.path.parent().unwrap();
+        fs::create_dir(dir).unwrap();
+        let mut raw = br#"[{"name":"hint"}]"#.to_vec();
+        for (size, expected) in [(1_048_576, 1), (1_048_577, 0)] {
+            raw.resize(size, b' ');
+            fs::write(&catalog.path, &raw).unwrap();
+            catalog
+                .sync(&[], |hints| {
+                    assert_eq!(hints.len(), expected);
+                    Ok(Vec::new())
+                })
+                .unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

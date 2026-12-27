@@ -59,6 +59,7 @@ impl Composition {
 pub(super) struct EditorInput {
     composing: Composition,
     search_candidate: bool,
+    search_escape: bool,
     pass: Option<u64>,
     edits: Vec<Edit>,
     target: Option<Id>,
@@ -135,6 +136,7 @@ impl EditorInput {
             .data(|data| data.get_temp::<bool>(Id::new(FOCUS_SEARCH)))
             .unwrap_or(false);
         self.route = false;
+        self.search_escape = false;
         let mut click = None;
         ctx.input(|input| {
             for (index, event) in input.raw.events.iter().enumerate() {
@@ -166,7 +168,8 @@ impl EditorInput {
                         key: Key::Escape,
                         pressed: true,
                         ..
-                    } if escaped => {
+                    } => {
+                        self.search_escape = target == Some(search);
                         target = None;
                         None
                     }
@@ -216,8 +219,53 @@ impl EditorInput {
     }
 
     pub(super) fn search_pending(&self) -> bool {
-        self.search_candidate
-            || matches!(self.composing, Composition::Editing(id) if id == Id::new(SEARCH_ID))
+        match self.composing {
+            Composition::Editing(id) => id == Id::new(SEARCH_ID),
+            Composition::Idle => self.search_candidate,
+            Composition::Discarded => false,
+        }
+    }
+
+    pub(super) fn accepts_search_escape(&self, ctx: &egui::Context) -> bool {
+        !self.prepared(ctx) || self.search_escape
+    }
+
+    // Only search survives navigation. Hand its outstanding commit to the
+    // public editors before a focus change, leaving later edits in place.
+    pub(super) fn finish_search(&mut self, raw: &mut egui::RawInput) {
+        let mut departure = None;
+        for index in 0..raw.events.len() {
+            if !self.composing() {
+                break;
+            }
+            match &raw.events[index] {
+                Event::PointerButton {
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    ..
+                }
+                | Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    ..
+                } => {
+                    departure.get_or_insert(index);
+                }
+                Event::Ime(ime) => {
+                    self.composing
+                        .recipient(ime, None, &raw.events[index + 1..]);
+                    if matches!(ime, ImeEvent::Preedit(_)) {
+                        raw.events[index] = Event::Text(String::new());
+                    } else if let Event::Ime(ImeEvent::Commit(text)) = &mut raw.events[index] {
+                        raw.events[index] = Event::Text(std::mem::take(text));
+                        if let Some(start) = departure {
+                            raw.events[start..=index].rotate_right(1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn end_search_composition(&mut self) -> bool {

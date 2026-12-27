@@ -657,6 +657,9 @@ impl eframe::App for WalletApp {
         let search_active = self.sidebar_visible
             && edits.search_pending()
             && ctx.memory(|m| m.has_focus(egui::Id::new(wallets::SEARCH_ID)));
+        if self.stage != Stage::NewSigner && search_active {
+            edits.finish_search(raw);
+        }
         edits.discard_stale_ime(raw, self.stage == Stage::NewSigner || search_active);
         self.order_wallet_events(ctx, raw);
         if self.session == Session::Browse

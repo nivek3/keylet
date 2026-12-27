@@ -574,13 +574,11 @@ impl WalletApp {
         }
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
-        // Search can outlive the form. Finish only its pending composition
-        // with the same owner that suppressed its preedit.
-        if self.stage != Stage::NewSigner && self.signer_view.edits.search_pending() {
-            self.signer_view.edits.prepare(ui.ctx(), std::iter::empty());
-        }
         let blocked = self.blocks_clipboard();
-        let edits = if self.stage == Stage::NewSigner || self.signer_view.edits.prepared(ui.ctx()) {
+        let edits = if self.stage == Stage::NewSigner
+            || self.signer_view.edits.prepared(ui.ctx())
+            || self.signer_view.edits.search_pending()
+        {
             &mut self.signer_view.edits
         } else {
             &mut self.wallet_edits
@@ -594,7 +592,8 @@ impl WalletApp {
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
         let had_candidate = edits.search_had_candidate(&search);
-        let escape = (had_candidate || !self.search.is_empty())
+        let escape = edits.accepts_search_escape(ui.ctx())
+            && (had_candidate || !self.search.is_empty())
             && (search.has_focus() || search.lost_focus())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape {

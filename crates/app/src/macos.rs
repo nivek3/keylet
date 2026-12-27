@@ -284,6 +284,9 @@ pub struct Vault {
     pub group: String,
 }
 
+const MAX_WALLET_RECORD_BYTES: usize = 16 * 1024;
+const WALLET_RECORD_VERSION: u32 = 1;
+
 impl Vault {
     pub fn new() -> Result<Self> {
         let bundle = NSBundle::mainBundle();
@@ -438,13 +441,18 @@ impl Vault {
         }
     }
 
+    fn encode_wallet(wallet: &StoredWallet) -> Result<Zeroizing<Vec<u8>>> {
+        let data = Zeroizing::new(serde_json::to_vec(wallet).map_err(|_| WalletError::Corrupt)?);
+        if wallet.version != WALLET_RECORD_VERSION || data.len() > MAX_WALLET_RECORD_BYTES {
+            return Err(WalletError::Corrupt);
+        }
+        Ok(data)
+    }
+
     pub fn insert(&self, summary: &WalletSummary, wallet: &StoredWallet) -> Result<()> {
         let name = &summary.name;
         crate::model::validate_name(name)?;
-        let data = Zeroizing::new(serde_json::to_vec(wallet).map_err(|_| WalletError::Corrupt)?);
-        if wallet.version != 1 || data.len() > 16384 {
-            return Err(WalletError::Corrupt);
-        }
+        let data = Self::encode_wallet(wallet)?;
         self.insert_protected(
             WALLET_SERVICE,
             name,
@@ -553,13 +561,14 @@ impl Vault {
 
     fn decode_wallet(data: &CFType) -> Result<StoredWallet> {
         let data = data.downcast::<CFData>().ok_or(WalletError::Corrupt)?;
-        if data.len() > 16384 {
+        if usize::try_from(data.len()).map_err(|_| WalletError::Corrupt)? > MAX_WALLET_RECORD_BYTES
+        {
             return Err(WalletError::Corrupt);
         }
         let owned = Zeroizing::new(data.bytes().to_vec());
         let wallet: StoredWallet =
             serde_json::from_slice(&owned).map_err(|_| WalletError::Corrupt)?;
-        if wallet.version != 1 {
+        if wallet.version != WALLET_RECORD_VERSION {
             return Err(WalletError::Corrupt);
         }
         Ok(wallet)
@@ -1141,6 +1150,40 @@ impl Drop for ClipboardGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallet_record_limits_apply_to_serialized_bytes() {
+        let mut wallet = StoredWallet {
+            version: 1,
+            mnemonic: String::new(),
+            passphrase: String::new(),
+        };
+        let bytes = |w: &StoredWallet| Zeroizing::new(serde_json::to_vec(w).unwrap());
+        let decode =
+            |w: &StoredWallet| Vault::decode_wallet(&CFData::from_buffer(&bytes(w)).as_CFType());
+        let padding = 16_384 - bytes(&wallet).len();
+        wallet.mnemonic = "x".repeat(padding);
+        assert_eq!(bytes(&wallet).len(), 16_384);
+        let encoded = Vault::encode_wallet(&wallet).unwrap();
+        assert_eq!(encoded.len(), 16_384);
+        assert!(Vault::decode_wallet(&CFData::from_buffer(&encoded).as_CFType()).is_ok());
+
+        wallet.mnemonic.push('x');
+        assert_eq!(bytes(&wallet).len(), 16_385);
+        assert!(matches!(decode(&wallet), Err(WalletError::Corrupt)));
+        assert!(matches!(
+            Vault::encode_wallet(&wallet),
+            Err(WalletError::Corrupt)
+        ));
+
+        wallet.mnemonic.clear();
+        wallet.version = 2;
+        assert!(matches!(decode(&wallet), Err(WalletError::Corrupt)));
+        assert!(matches!(
+            Vault::encode_wallet(&wallet),
+            Err(WalletError::Corrupt)
+        ));
+    }
+
     #[test]
     fn node_authentication_window_is_fixed_and_zero_never_retains_a_context() {
         let now = Instant::now();

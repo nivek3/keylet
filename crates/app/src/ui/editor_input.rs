@@ -348,8 +348,11 @@ impl EditorInput {
             return draw(ui);
         }
         let focused = ctx.memory(egui::Memory::focused);
-        let finish_previous =
-            self.target != Some(id) && self.edits.iter().any(|edit| edit.owner == id);
+        let first = self.edits.iter().find(|edit| edit.owner == id);
+        let finish_previous = self.target != Some(id) && first.is_some();
+        // A shortcut, background click, or delayed commit can assign an
+        // edit before the first caret click, even from another editor.
+        let starts_with_edit = first.is_some_and(|edit| edit.click.is_none());
         let tab = self.tab == Some(id);
         let focus_search = id == Id::new(SEARCH_ID)
             && self.target == Some(id)
@@ -388,7 +391,7 @@ impl EditorInput {
         });
         // Keep the previous selection while finishing that editor. For a
         // trailing Tab, let egui advance focus only after the edit.
-        if finish_previous || focus_search || tab {
+        if finish_previous || focus_search || tab || starts_with_edit {
             ctx.memory_mut(|m| {
                 if tab {
                     m.move_focus(egui::FocusDirection::None);

@@ -249,7 +249,7 @@ impl WalletApp {
         theme::stepper(ui, self.setup_steps(), 0);
         let actions = |ui: &mut egui::Ui| {
             ui.add_space(12.0);
-            theme::button_bar(ui, None, None, Action::primary("Continue")).default
+            theme::button_bar(ui, None, None, Action::primary("Continue"))
         };
         let proceed = if self.setup == WalletSetup::Create {
             theme::public_field(ui, "Wallet name", &mut self.name);
@@ -301,7 +301,7 @@ impl WalletApp {
                 actions,
             )
         };
-        if proceed {
+        if proceed.default {
             let request = match self.request() {
                 Ok(request) => request,
                 Err(error) => {

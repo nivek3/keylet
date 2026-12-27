@@ -94,7 +94,9 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
             ui.horizontal(|ui| {
                 theme::search_icon(ui);
                 let show_clear = !search.is_empty();
-                let mut editor = |ui: &mut egui::Ui| theme::search_editor(ui, search_id, search);
+                let mut editor = |ui: &mut egui::Ui| {
+                    theme::search_editor(ui, search_id, background.interact_rect, search)
+                };
                 let (mut edit, cleared) = if show_clear {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cleared = theme::clear_search_button(ui).clicked();
@@ -1053,6 +1055,15 @@ mod tests {
             );
             assert!((icon_x(&output) - icon_x(&typed)).abs() < 0.5);
             assert_eq!(search, "wallet");
+
+            let mut input = test_ui::screen(width, 160.);
+            input.events.push(Event::Text("x".into()));
+            test_ui::click(&mut input, pos);
+            input.events.push(Event::Text("y".into()));
+            test_ui::panel(&ctx, input, |ui| {
+                wallet_search(ui, &mut search);
+            });
+            assert_eq!(search, "walletxy");
         }
     }
 

@@ -850,6 +850,7 @@ impl<'a> Action<'a> {
 }
 
 pub struct ButtonClicks {
+    default_id: egui::Id,
     pub default: bool,
     pub secondary: bool,
     pub leading: bool,
@@ -866,14 +867,18 @@ pub fn button_bar(
     let draw = |ui: &mut Ui, action: Action<'_>| {
         ui.add_enabled_ui(action.enabled, |ui| button(ui, action.label, action.tone))
             .inner
-            .clicked()
     };
     ui.horizontal(|ui| {
-        let leading = leading.is_some_and(|action| draw(ui, action));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ButtonClicks {
-            default: draw(ui, default),
-            secondary: secondary.is_some_and(|label| draw(ui, Action::secondary(label))),
-            leading,
+        let leading = leading.is_some_and(|action| draw(ui, action).clicked());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let response = draw(ui, default);
+            ButtonClicks {
+                default_id: response.id,
+                default: response.clicked(),
+                secondary: secondary
+                    .is_some_and(|label| draw(ui, Action::secondary(label)).clicked()),
+                leading,
+            }
         })
         .inner
     })

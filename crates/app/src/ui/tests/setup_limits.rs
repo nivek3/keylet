@@ -241,36 +241,64 @@ fn continue_validates_the_last_identifier_after_reentry() {
 
 #[test]
 fn tab_returns_to_the_clicked_caret_and_can_leave_the_editor_group() {
+    for split in [true, false] {
+        let mut app = import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let path = test_ui::text_rect(&out, "Path").left_bottom() + egui::vec2(50., 20.);
+        let mut raw = screen();
+        test_ui::click(
+            &mut raw,
+            test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
+        );
+        test_ui::click(&mut raw, path);
+        if split {
+            draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+        }
+        raw.events
+            .push(test_ui::key_event(egui::Key::Tab, egui::Modifiers::SHIFT));
+        raw.events.push(Event::Text("x".into()));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.name.complete(), Ok("xdemo"));
+        let mut raw = screen();
+        raw.events.push(Event::Text("y".into()));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.name.complete(), Ok("xydemo"));
+
+        let mut raw = screen();
+        test_ui::click(&mut raw, path);
+        test_ui::press(&mut raw, egui::Key::Tab);
+        test_ui::press(&mut raw, egui::Key::Tab);
+        draw(&mut app, &ctx, raw);
+
+        draw(
+            &mut app,
+            &ctx,
+            key_input(egui::Key::Enter, egui::Modifiers::NONE),
+        );
+        assert_eq!(app.stage, Stage::Secrets);
+    }
+}
+
+#[test]
+fn shift_tab_from_continue_validates_the_revisited_identifier() {
+    use egui::{Key, Modifiers};
     let mut app = import_details(Curve::Secp256k1);
     let ctx = test_ui::context();
     let out = draw(&mut app, &ctx, screen());
-    let path = test_ui::text_rect(&out, "Path").left_bottom() + egui::vec2(50., 20.);
     let mut raw = screen();
     test_ui::click(
         &mut raw,
-        test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
+        test_ui::text_rect(&out, "Ethereum address (optional)").left_bottom()
+            + egui::vec2(40., 20.),
     );
-    test_ui::click(&mut raw, path);
-    raw.events
-        .push(test_ui::key_event(egui::Key::Tab, egui::Modifiers::SHIFT));
-    raw.events.push(Event::Text("x".into()));
-    draw(&mut app, &ctx, raw);
-    assert_eq!(app.name.complete(), Ok("xdemo"));
-    let mut raw = screen();
-    raw.events.push(Event::Text("y".into()));
-    draw(&mut app, &ctx, raw);
-    assert_eq!(app.name.complete(), Ok("xydemo"));
-
-    let mut raw = screen();
-    test_ui::click(&mut raw, path);
-    test_ui::press(&mut raw, egui::Key::Tab);
-    test_ui::press(&mut raw, egui::Key::Tab);
+    test_ui::press(&mut raw, Key::Tab);
     draw(&mut app, &ctx, raw);
 
-    draw(
-        &mut app,
-        &ctx,
-        key_input(egui::Key::Enter, egui::Modifiers::NONE),
-    );
-    assert_eq!(app.stage, Stage::Secrets);
+    let mut raw = key_input(Key::Tab, Modifiers::SHIFT);
+    raw.events.push(Event::Paste("0x123".into()));
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.expected.complete(), Ok("0x123"));
+    assert_eq!(app.stage, Stage::Details);
 }

@@ -590,7 +590,7 @@ fn signer_name_edits_follow_each_click_in_order() {
 
 #[test]
 fn signer_name_selection_keeps_distinct_clicks_separate() {
-    for double in [true, false] {
+    for (double, visit_key) in [(true, false), (true, true), (false, false)] {
         let (mut app, ctx, name) = signer_edit_form();
         let mut raw = egui::RawInput::default();
         let out = draw_signer(&mut app, &ctx, vec![]);
@@ -600,6 +600,15 @@ fn signer_name_selection_keeps_distinct_clicks_separate() {
             draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
         }
         raw.events.push(Event::Text("x".into()));
+        if visit_key {
+            let key = ctx
+                .read_response(Id::new("signer-import"))
+                .unwrap()
+                .rect
+                .center();
+            test_ui::click(&mut raw, key);
+            raw.events.push(Event::Text("fixture".into()));
+        }
         if double {
             test_ui::click(&mut raw, start);
         }
@@ -637,4 +646,36 @@ fn signer_private_click_uses_last_position_before_input() {
             .index,
         1
     );
+}
+
+#[test]
+fn search_keeps_edits_before_the_first_caret_click() {
+    for find in [true, false] {
+        let ctx = test_ui::context();
+        let mut draw = signer_window(&ctx);
+        ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
+        draw(screen());
+        let mut raw = screen();
+        if find {
+            raw.events
+                .push(test_ui::key_event(egui::Key::F, egui::Modifiers::COMMAND));
+        } else {
+            let icon = ctx
+                .read_response(Id::new("wallet-search-background"))
+                .unwrap()
+                .rect
+                .left_center()
+                + egui::vec2(4., 0.);
+            test_ui::click(&mut raw, icon);
+        }
+        raw.events.push(Event::Text("x".into()));
+        let search = ctx
+            .read_response(Id::new("wallet-search"))
+            .unwrap()
+            .rect
+            .center();
+        test_ui::click(&mut raw, search);
+        raw.events.push(Event::Text("y".into()));
+        test_ui::text_rect(&draw(raw), "xy");
+    }
 }

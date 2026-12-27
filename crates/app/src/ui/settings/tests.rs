@@ -800,3 +800,35 @@ fn saving_minutes_uses_the_last_edit_after_returning_to_the_field() {
         }
     }
 }
+
+#[test]
+fn saving_minutes_keeps_shift_click_and_double_click_selection() {
+    for shift in [true, false] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let out = minute_form(&ctx, &store)(&mut auth, vec![]);
+        let rect = test_ui::text_rect(&out, "77");
+        let mut raw = test_ui::screen(460., 440.);
+        let end = rect.right_center() - egui::vec2(1., 0.);
+        test_ui::click(&mut raw, end);
+        if shift {
+            let start = raw.events.len();
+            test_ui::click(&mut raw, rect.left_center() + egui::vec2(1., 0.));
+            for event in &mut raw.events[start..] {
+                if let egui::Event::PointerButton { modifiers, .. } = event {
+                    *modifiers = egui::Modifiers::SHIFT;
+                }
+            }
+        } else {
+            test_ui::click(&mut raw, end - egui::vec2(1., 0.));
+        }
+        raw.events.push(egui::Event::Text("5".into()));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store), Some(Ok(())));
+        });
+        assert_eq!(store.writes.take(), [("node", 300), ("signer", 5280)]);
+    }
+}

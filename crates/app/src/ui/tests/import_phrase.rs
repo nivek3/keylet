@@ -157,8 +157,15 @@ fn only_seed_words_can_be_revealed_and_focus_loss_masks_them() {
     assert_eq!(app.import.passphrase.values(), ["", ""]);
     type_passphrases(&mut app, &ctx, ["secret fixture"; 2]);
     let toggle = |app: &mut WalletApp, label| check(click_label(app, &ctx, label), label == "Show");
+    let start = Instant::now();
     toggle(&mut app, "Show");
+    let deadline = app.import.mnemonic.visible_until.unwrap();
+    assert!(
+        (start + Duration::from_secs(60)..=Instant::now() + Duration::from_secs(60))
+            .contains(&deadline)
+    );
     toggle(&mut app, "Hide");
+    assert!(app.import.mnemonic.visible_until.is_none());
     let mut blur = screen();
     blur.focused = false;
     let mut bounce = screen();

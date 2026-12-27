@@ -264,7 +264,7 @@ impl ImportPhrase {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.visible_until = (!shown).then(|| now + Duration::from_secs(60));
+                    self.visible_until = (!shown).then(|| now + REVEAL_DURATION);
                 }
             });
         });

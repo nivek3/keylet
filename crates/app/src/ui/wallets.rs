@@ -574,6 +574,11 @@ impl WalletApp {
         }
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
+        // Search can outlive the form. Finish only its pending composition
+        // with the same owner that suppressed its preedit.
+        if self.stage != Stage::NewSigner && self.signer_view.edits.search_pending() {
+            self.signer_view.edits.prepare(ui.ctx(), std::iter::empty());
+        }
         let blocked = self.blocks_clipboard();
         let edits = if self.stage == Stage::NewSigner || self.signer_view.edits.prepared(ui.ctx()) {
             &mut self.signer_view.edits
@@ -701,6 +706,7 @@ impl WalletApp {
     }
 
     pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let signer_form = self.stage == Stage::NewSigner;
         let after_sidebar = self.browser_shortcuts(ui);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
@@ -737,7 +743,10 @@ impl WalletApp {
                     ui.disable();
                 }
                 self.content_toolbar(ui);
-                if self.stage != Stage::NewSigner && self.signer_view.edits.prepared(ctx) {
+                if signer_form
+                    && self.stage != Stage::NewSigner
+                    && self.signer_view.edits.prepared(ctx)
+                {
                     // Search has received its edits. Newly mounted controls
                     // must not replay the outgoing form's original text.
                     ui.input_mut(|input| {

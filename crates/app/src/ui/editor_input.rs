@@ -97,6 +97,12 @@ impl EditorInput {
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.clone().any(|field| field == *id));
+        // Escape can surrender focus at begin_pass. Edits delivered before
+        // that key still belong to the editor focused on the previous pass.
+        let escaped = target.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
+        if escaped {
+            target = ctx.memory(|m| fields.clone().find(|id| m.had_focus_last_frame(*id)));
+        }
         let background = ctx.read_response(Id::new(SEARCH_BACKGROUND));
         let mut rects = Vec::new();
         if ctx.input(|i| i.pointer.primary_pressed()) {
@@ -157,6 +163,14 @@ impl EditorInput {
                         None
                     }
                     Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } if escaped => {
+                        target = None;
+                        None
+                    }
+                    Event::Key {
                         key: Key::Tab,
                         pressed: true,
                         modifiers,
@@ -199,6 +213,11 @@ impl EditorInput {
             && !search.changed()
             && (previous || matches!(self.composing, Composition::Editing(id) if id == search.id));
         previous
+    }
+
+    pub(super) fn search_pending(&self) -> bool {
+        self.search_candidate
+            || matches!(self.composing, Composition::Editing(id) if id == Id::new(SEARCH_ID))
     }
 
     pub(super) fn end_search_composition(&mut self) -> bool {

@@ -353,3 +353,81 @@ fn leaving_signer_deletion_returns_to_signers() {
     click_back(&mut app, &ctx);
     assert_eq!(app.stage, Stage::Signers);
 }
+
+#[test]
+fn leaving_signer_import_keeps_its_composition_out_of_search_and_history() {
+    use egui::{
+        ImeEvent::{Commit, Disabled, Enabled, Preedit},
+        Key, Modifiers,
+    };
+    let command = |key| test_ui::key_event(key, Modifiers::COMMAND);
+    let screen = || test_ui::screen(960., 680.);
+    let commit = || Event::Ime(Commit("fixture".into()));
+    let candidate = || Event::Ime(Preedit("fixture".into()));
+    let disabled = || Event::Ime(Disabled);
+    let finish = || vec![disabled(), commit(), disabled()];
+    for (key, destination) in [(Key::N, Stage::Welcome), (Key::Comma, Stage::Settings)] {
+        let nav = || command(key);
+        for frames in [
+            vec![finish(), vec![nav()]],
+            vec![vec![nav()], finish()],
+            vec![vec![disabled(), commit(), disabled(), nav()]],
+            vec![vec![nav(), disabled(), commit(), disabled()]],
+            vec![vec![nav(), candidate()], finish()],
+            vec![vec![disabled(), nav(), command(Key::F), commit()]],
+            vec![vec![nav(), disabled()]],
+        ] {
+            let mut app = test_app();
+            app.start_new_signer();
+            let ctx = test_ui::context();
+            let draw = |app: &mut WalletApp, input| {
+                let out = app_frame(app, &ctx, input);
+                assert!(!labels(&out).any(|s| s.contains("fixture")));
+                assert!(!app.search.contains("fixture"));
+                out
+            };
+            let first = draw(&mut app, screen());
+            let mut open = screen();
+            test_ui::click(&mut open, test_ui::text_rect(&first, "Import Key").center());
+            draw(&mut app, open);
+            let focus = |app: &mut WalletApp, id: Id| {
+                let mut click = screen();
+                test_ui::click(&mut click, ctx.read_response(id).unwrap().rect.center());
+                draw(app, click);
+                assert!(ctx.memory(|m| m.has_focus(id)));
+            };
+            focus(&mut app, Id::new("signer-import"));
+            let mut compose = screen();
+            compose.events.extend([Event::Ime(Enabled), candidate()]);
+            draw(&mut app, compose);
+            let search = Id::new("wallet-search");
+            focus(&mut app, search);
+
+            for events in frames {
+                let mut input = screen();
+                input.events = events;
+                draw(&mut app, input);
+            }
+            draw(&mut app, screen());
+            assert_eq!(app.stage, destination);
+            assert_eq!(app.search, "");
+            assert!(ctx.memory(|m| m.has_focus(search)));
+
+            let mut public = screen();
+            public.events.extend([
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("query".into())),
+                Event::Ime(Commit("query".into())),
+                Event::Ime(Disabled),
+                Event::Text("x".into()),
+            ]);
+            test_ui::text_rect(&draw(&mut app, public), "queryx");
+            for (key, expected) in [(Key::Z, ""), (Key::Y, "queryx")] {
+                let mut edit = screen();
+                edit.events.push(command(key));
+                draw(&mut app, edit);
+                assert_eq!(app.search, expected);
+            }
+        }
+    }
+}

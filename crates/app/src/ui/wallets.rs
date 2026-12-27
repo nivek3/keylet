@@ -575,7 +575,7 @@ impl WalletApp {
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
         let blocked = self.blocks_clipboard();
-        let edits = if self.stage == Stage::NewSigner {
+        let edits = if self.stage == Stage::NewSigner || self.signer_view.edits.prepared(ui.ctx()) {
             &mut self.signer_view.edits
         } else {
             &mut self.wallet_edits
@@ -649,7 +649,8 @@ impl WalletApp {
         }
     }
 
-    fn browser_shortcuts(&mut self, ctx: &egui::Context) -> Option<PendingNavigation> {
+    fn browser_shortcuts(&mut self, ui: &egui::Ui) -> Option<PendingNavigation> {
+        let ctx = ui.ctx();
         let draft = self.stage.has_draft();
         let mut find = false;
         let mut settings = false;
@@ -682,6 +683,9 @@ impl WalletApp {
         if self.stage == Stage::Fatal {
             return None;
         }
+        // A shortcut can remove the import field before search runs. Resolve
+        // this pass against the outgoing form while it still owns its edits.
+        self.prepare_signer_editor(ui, None);
         for (pressed, target) in [
             (settings, PendingNavigation::OpenSettings),
             (add_wallet, PendingNavigation::AddWallet),
@@ -697,7 +701,7 @@ impl WalletApp {
     }
 
     pub(super) fn wallet_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let after_sidebar = self.browser_shortcuts(ctx);
+        let after_sidebar = self.browser_shortcuts(ui);
         self.prepare_wallet_editors(ctx);
         let p = theme::palette(ui);
         if self.sidebar_visible {
@@ -733,6 +737,15 @@ impl WalletApp {
                     ui.disable();
                 }
                 self.content_toolbar(ui);
+                if self.stage != Stage::NewSigner && self.signer_view.edits.prepared(ctx) {
+                    // Search has received its edits. Newly mounted controls
+                    // must not replay the outgoing form's original text.
+                    ui.input_mut(|input| {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, Event::Text(_) | Event::Ime(_)));
+                    });
+                }
                 // The phrase page has its own inline countdown and clear action.
                 let toast_remaining = self
                     .clipboard

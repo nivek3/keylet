@@ -21,12 +21,7 @@ enum Composition {
 }
 
 impl Composition {
-    fn recipient(
-        &mut self,
-        ime: &ImeEvent,
-        target: Option<Id>,
-        next: Option<&Event>,
-    ) -> Option<Id> {
+    fn recipient(&mut self, ime: &ImeEvent, target: Option<Id>, following: &[Event]) -> Option<Id> {
         match ime {
             ImeEvent::Enabled => *self = Self::Idle,
             ImeEvent::Preedit(_) => {
@@ -37,7 +32,11 @@ impl Composition {
                 }
             }
             ImeEvent::Disabled => {
-                // macOS can clear marked text immediately before Commit.
+                // macOS can clear marked text before Commit. Shortcuts or
+                // pointer events in between don't start a new text edit.
+                let next = following.iter().find(|event| {
+                    matches!(event, Event::Ime(_) | Event::Text(_) | Event::Paste(_))
+                });
                 if !matches!(next, Some(Event::Ime(ImeEvent::Commit(_)))) {
                     *self = Self::Idle;
                 }
@@ -149,7 +148,7 @@ impl EditorInput {
                     Event::Ime(ime) => {
                         self.route = true;
                         self.composing
-                            .recipient(ime, target, input.raw.events.get(index + 1))
+                            .recipient(ime, target, &input.raw.events[index + 1..])
                     }
                     event if search_release == Some(index) || (find && find_shortcut(event)) => {
                         self.route = true;
@@ -235,11 +234,13 @@ impl EditorInput {
             self.discard_form();
         }
         let composing = &mut self.composing;
-        let mut events = raw.events.iter_mut().peekable();
-        while matches!(composing, Composition::Discarded) {
-            let Some(event) = events.next() else { break };
+        let mut events = raw.events.as_mut_slice();
+        while matches!(composing, Composition::Discarded)
+            && let Some((event, following)) = events.split_first_mut()
+        {
+            events = following;
             if let Event::Ime(ime) = event {
-                composing.recipient(ime, None, events.peek().map(|next| &**next));
+                composing.recipient(ime, None, events);
                 if !matches!(ime, ImeEvent::Enabled) {
                     *event = Event::Text(String::new());
                 }

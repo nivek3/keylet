@@ -297,3 +297,42 @@ pub(crate) fn ordered_editor(
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_fit_uses_bytes_but_positions_and_counts_characters() {
+        let suffix = "a".repeat(1017);
+        let mut field = PublicInput::from(format!("文{suffix}"));
+        assert_eq!(field.insert_text("🟢", 1), 1);
+        let expected = format!("文🟢{suffix}");
+        assert_eq!(expected.len(), 1024);
+        assert_eq!(field.complete().unwrap(), expected);
+        assert_eq!(field.trimmed(1019).unwrap(), expected);
+        assert_eq!(field.trimmed(1018), Err(WalletError::Input));
+
+        assert_eq!(field.insert_text("x", 2), 0);
+        assert_eq!(field.as_str(), expected);
+        assert_eq!(field.complete(), Err(WalletError::Input));
+    }
+
+    #[test]
+    fn partial_insert_keeps_whole_characters_and_requires_a_fresh_field() {
+        let prefix = "a".repeat(1020);
+        let mut field = PublicInput::from(prefix.clone());
+        assert_eq!(field.insert_text("文🟢", 1020), 1);
+        assert_eq!(field.as_str(), format!("{prefix}文"));
+        assert_eq!(field.complete(), Err(WalletError::Input));
+        assert_eq!(field.trimmed(1024), Err(WalletError::Input));
+
+        field.delete_char_range(1020..1021);
+        assert_eq!(field.as_str(), prefix);
+        assert_eq!(field.complete(), Err(WalletError::Input));
+        field.delete_char_range(0..1020);
+        assert_eq!(field.complete(), Ok(""));
+        assert_eq!(field.insert_text("新", 0), 1);
+        assert_eq!(field.complete(), Ok("新"));
+    }
+}

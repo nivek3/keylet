@@ -278,9 +278,10 @@ impl WalletApp {
                 ui.add_space(6.0);
                 curve_selector(ui, &mut self.curve, &mut self.path);
                 ui.add_space(6.0);
-                theme::public_field(ui, path_label(self.curve), &mut self.path);
+                theme::public_form(ui, [(path_label(self.curve), &mut self.path)], actions)
+            } else {
+                actions(ui)
             }
-            actions(ui)
         } else {
             if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
                 self.expected = PublicInput::default();

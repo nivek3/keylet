@@ -679,3 +679,32 @@ fn search_keeps_edits_before_the_first_caret_click() {
         test_ui::text_rect(&draw(raw), "xy");
     }
 }
+
+#[test]
+fn only_nearby_consecutive_clicks_select_a_word() {
+    for (visit_key, clicks, expected) in [
+        (true, 1, "alpha betax"),
+        (false, 1, "xalpha beta"),
+        (true, 2, "alpha x"),
+    ] {
+        let (mut app, ctx, _) = signer_edit_form();
+        app.signer_view.name = "alpha beta".into();
+        let out = draw_signer(&mut app, &ctx, vec![]);
+        let rect = test_ui::text_rect(&out, "alpha beta");
+        let mut raw = screen();
+        test_ui::click(&mut raw, rect.right_center());
+        let caret = if visit_key {
+            let key = ctx.read_response(Id::new("signer-import")).unwrap().rect;
+            test_ui::click(&mut raw, key.center());
+            rect.right_center()
+        } else {
+            rect.left_center() + egui::vec2(1., 0.)
+        };
+        for _ in 0..clicks {
+            test_ui::click(&mut raw, caret);
+        }
+        raw.events.push(Event::Text("x".into()));
+        draw_signer(&mut app, &ctx, raw.events);
+        assert_eq!(app.signer_view.name.complete(), Ok(expected));
+    }
+}

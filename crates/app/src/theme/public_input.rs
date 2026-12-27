@@ -279,7 +279,7 @@ enum Departure {
 struct Click {
     pos: egui::Pos2,
     shift: bool,
-    count: u8,
+    double: bool,
 }
 
 impl Click {
@@ -290,31 +290,27 @@ impl Click {
         };
 
         let cursor = galley.cursor_from_pos(self.pos - origin);
-        let selection = match self.count {
-            1 => {
-                let mut range = CCursorRange::one(cursor);
-                if self.shift
-                    && let Some(previous) = state.cursor.range(galley)
-                {
-                    range.secondary = previous.secondary;
-                }
-                range
+        let selection = if self.double {
+            // Match TextEdit's word selection at either side of a boundary.
+            let text = galley.text();
+            let mut chars = text.chars().skip(cursor.index.saturating_sub(1));
+            let left = cursor.index > 0 && chars.next().is_some_and(is_word_char);
+            let right = chars.next().is_some_and(is_word_char);
+            let start = if !left && right {
+                cursor
+            } else {
+                ccursor_previous_word(text, cursor)
+            };
+            let end = ccursor_next_word(text, if left { start } else { cursor });
+            CCursorRange::two(start, end)
+        } else {
+            let mut range = CCursorRange::one(cursor);
+            if self.shift
+                && let Some(previous) = state.cursor.range(galley)
+            {
+                range.secondary = previous.secondary;
             }
-            2 => {
-                // Match TextEdit's word selection at either side of a boundary.
-                let text = galley.text();
-                let mut chars = text.chars().skip(cursor.index.saturating_sub(1));
-                let left = cursor.index > 0 && chars.next().is_some_and(is_word_char);
-                let right = chars.next().is_some_and(is_word_char);
-                let start = if !left && right {
-                    cursor
-                } else {
-                    ccursor_previous_word(text, cursor)
-                };
-                let end = ccursor_next_word(text, if left { start } else { cursor });
-                CCursorRange::two(start, end)
-            }
-            _ => CCursorRange::select_all(galley),
+            range
         };
         state.cursor.set_char_range(Some(selection));
     }
@@ -330,7 +326,7 @@ fn press(event: &Event) -> Option<Click> {
         } => Some(Click {
             pos: *pos,
             shift: modifiers.shift,
-            count: 1,
+            double: false,
         }),
         _ => None,
     }
@@ -367,6 +363,8 @@ fn segments(
         max_click_dist,
     } = editor;
     let events = &input.events;
+    let mut presses = input.raw.events.iter().filter_map(press);
+    let multiple_presses = presses.clone().nth(1).is_some();
     let mut tabs = tabs.iter().peekable();
     let mut edits = Vec::new();
     let mut start = 0;
@@ -376,13 +374,21 @@ fn segments(
     let mut focus_frame = false;
 
     for (index, event) in events.iter().enumerate() {
-        let (leave, mut hit) = match event {
+        let (leave, hit) = match event {
             Event::PointerButton { .. } => {
-                let Some(click) = press(event) else { continue };
-                (
-                    Departure::Restore,
-                    rect.contains(click.pos).then_some(click),
-                )
+                let Some(mut next) = press(event) else {
+                    continue;
+                };
+                // Match this press to its raw copy. Guarded forms omit
+                // clicks on other fields, which break a double click.
+                let adjacent = presses.position(|raw| raw.pos == next.pos) == Some(0);
+                next.double = adjacent
+                    && !editing
+                    && !next.shift
+                    && click.is_some_and(|previous| {
+                        !previous.shift && next.pos.distance(previous.pos) <= max_click_dist
+                    });
+                (Departure::Restore, rect.contains(next.pos).then_some(next))
             }
             Event::Key {
                 key: Key::Tab,
@@ -409,14 +415,6 @@ fn segments(
             _ => continue,
         };
         let resolved = tabs.next_if(|tab| tab.index == index);
-        if !editing
-            && let (Some(previous), Some(next)) = (click, hit.as_mut())
-            && !next.shift
-            && !previous.shift
-            && next.pos.distance(previous.pos) <= max_click_dist
-        {
-            next.count = previous.count.saturating_add(1);
-        }
         // Even a click without text can anchor a later Shift selection
         // or a return by Tab. A plain click in the same field supersedes it.
         let preserve_click = click.is_some() && hit.is_none_or(|next| next.shift);
@@ -442,17 +440,10 @@ fn segments(
         click = hit;
         editing = false;
     }
-    // egui counts releases anywhere in a pass as a double click. Use
-    // its pointer only for ordinary selection within this editor.
+    // egui counts all releases in the pass. A distant click or a
+    // return from another editor must still place a single caret.
     let position = click.filter(|click| {
-        (!edits.is_empty() && click.count == 1)
-            || !input.pointer.primary_pressed()
-            || input
-                .raw
-                .events
-                .iter()
-                .filter_map(press)
-                .any(|other| !rect.contains(other.pos))
+        !input.pointer.primary_pressed() || !edits.is_empty() || (multiple_presses && !click.double)
     });
     if (pending && (edits.is_empty() || focused)) || position.is_some() || focus_frame {
         edits.push(Segment {

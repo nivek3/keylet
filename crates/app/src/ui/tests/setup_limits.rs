@@ -281,24 +281,39 @@ fn tab_returns_to_the_clicked_caret_and_can_leave_the_editor_group() {
 }
 
 #[test]
-fn shift_tab_from_continue_validates_the_revisited_identifier() {
+fn shift_tab_from_continue_validates_the_last_field() {
     use egui::{Key, Modifiers};
-    let mut app = import_details(Curve::Secp256k1);
-    let ctx = test_ui::context();
-    let out = draw(&mut app, &ctx, screen());
-    let mut raw = screen();
-    test_ui::click(
-        &mut raw,
-        test_ui::text_rect(&out, "Ethereum address (optional)").left_bottom()
-            + egui::vec2(40., 20.),
-    );
-    test_ui::press(&mut raw, Key::Tab);
-    draw(&mut app, &ctx, raw);
+    for (setup, label) in [
+        (WalletSetup::Import, "Ethereum address (optional)"),
+        (WalletSetup::Create, "Path"),
+    ] {
+        let mut app = test_app();
+        app.start_wallet_setup(setup);
+        app.advanced_details = true;
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(
+            &mut raw,
+            test_ui::text_rect(&out, label).left_bottom() + egui::vec2(40., 20.),
+        );
+        test_ui::press(&mut raw, Key::Tab);
+        draw(&mut app, &ctx, raw);
 
-    let mut raw = key_input(Key::Tab, Modifiers::SHIFT);
-    raw.events.push(Event::Paste("0x123".into()));
-    test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
-    draw(&mut app, &ctx, raw);
-    assert_eq!(app.expected.complete(), Ok("0x123"));
-    assert_eq!(app.stage, Stage::Details);
+        let mut raw = key_input(Key::Tab, Modifiers::SHIFT);
+        if setup == WalletSetup::Create {
+            raw.events.extend(select_all_input().events);
+        }
+        raw.events.push(Event::Paste("0x123".into()));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        let field = if setup == WalletSetup::Create {
+            &app.path
+        } else {
+            &app.expected
+        };
+        assert_eq!(field.complete(), Ok("0x123"));
+        assert_eq!(app.stage, Stage::Details);
+    }
 }

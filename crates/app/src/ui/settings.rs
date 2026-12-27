@@ -33,18 +33,26 @@ pub(super) struct AuthenticationReuse {
     signer_seconds: Option<u64>,
 }
 
+const SECONDS_PER_MINUTE: u64 = 60;
+const MAX_MINUTE_INPUT_CHARS: usize = 20;
+
+fn whole_minutes(seconds: u64) -> Option<u64> {
+    seconds
+        .is_multiple_of(SECONDS_PER_MINUTE)
+        .then_some(seconds / SECONDS_PER_MINUTE)
+}
+
 fn duration(seconds: u64) -> String {
-    if seconds.is_multiple_of(60) {
-        format!("{} min", seconds / 60)
-    } else {
-        format!("{seconds} sec")
+    match whole_minutes(seconds) {
+        Some(minutes) => format!("{minutes} min"),
+        None => format!("{seconds} sec"),
     }
 }
 
 fn minute_draft(seconds: Option<u64>) -> PublicInput {
     seconds
-        .filter(|s| s.is_multiple_of(60))
-        .map_or_else(String::new, |s| (s / 60).to_string())
+        .and_then(whole_minutes)
+        .map_or_else(String::new, |minutes| minutes.to_string())
         .into()
 }
 
@@ -59,14 +67,14 @@ fn save_status(write: Option<Result<()>>, current: Option<u64>) -> String {
 }
 
 pub(super) fn authentication_seconds(input: &PublicInput) -> Result<u64> {
-    let minutes = input.trimmed(20)?;
+    let minutes = input.trimmed(MAX_MINUTE_INPUT_CHARS)?;
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(WalletError::Input);
     }
     minutes
         .parse::<u64>()
         .ok()
-        .and_then(|value| value.checked_mul(60))
+        .and_then(|value| value.checked_mul(SECONDS_PER_MINUTE))
         .ok_or(WalletError::Input)
 }
 
@@ -74,7 +82,7 @@ fn minute_field(ui: &mut egui::Ui, value: &mut PublicInput, presets: &[u64]) {
     let p = theme::palette(ui);
     let current = authentication_seconds(value)
         .ok()
-        .map(|seconds| seconds / 60);
+        .map(|seconds| seconds / SECONDS_PER_MINUTE);
     for &minutes in presets {
         let selected = current == Some(minutes);
         let label = format!("{minutes}m");
@@ -174,7 +182,7 @@ impl AuthenticationReuse {
         if let Ok(seconds) = authentication_seconds(&self.signer_minutes)
             && seconds > 0
         {
-            let signer_min = seconds / 60;
+            let signer_min = seconds / SECONDS_PER_MINUTE;
             theme::footnote_tinted(
                 ui,
                 &format!(

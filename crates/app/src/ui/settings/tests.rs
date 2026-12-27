@@ -750,3 +750,19 @@ fn recent_authentication_save_does_not_claim_the_temporary_theme_was_saved() {
     assert!(!test_ui::labels(&out).any(|s| s == "Settings saved"));
     assert!(fully_visible(&out, "Authentication reuse saved"));
 }
+
+#[test]
+fn minute_input_counts_padding_and_preserves_exact_seconds() {
+    for padding in ["0", "　"] {
+        let at_limit = format!("{}1", padding.repeat(19));
+        assert_eq!(authentication_seconds(&at_limit.clone().into()), Ok(60));
+        assert_eq!(
+            authentication_seconds(&format!("{at_limit} ").into()),
+            Err(WalletError::Input)
+        );
+    }
+    for (seconds, display, draft) in [(59, "59 sec", ""), (60, "1 min", "1"), (61, "61 sec", "")] {
+        assert_eq!(duration(seconds), display);
+        assert_eq!(minute_draft(Some(seconds)).complete().unwrap(), draft);
+    }
+}

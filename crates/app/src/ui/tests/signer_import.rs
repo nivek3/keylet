@@ -797,3 +797,32 @@ fn tabbing_back_then_clicking_key_finishes_the_name_first() {
     test_ui::text_rect(&out, "•••••••");
     assert!(!labels(&out).any(|s| s.contains("fixture")));
 }
+
+#[test]
+fn tab_sequence_returns_to_the_public_name_after_multiple_controls() {
+    use egui::{Key, Modifiers};
+    for (leave, back, split) in [
+        (Modifiers::NONE, Modifiers::SHIFT, false),
+        (Modifiers::NONE, Modifiers::SHIFT, true),
+        (Modifiers::SHIFT, Modifiers::NONE, true),
+    ] {
+        let (mut app, ctx, name) = signer_edit_form();
+        let mut raw = screen();
+        test_ui::click(&mut raw, name);
+        draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+        raw.events.push(Event::Text("x".into()));
+        for _ in 0..2 {
+            raw.events.push(test_ui::key_event(Key::Tab, leave));
+        }
+        if split {
+            draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+        }
+        for _ in 0..2 {
+            raw.events.push(Event::Text("outside".into()));
+            raw.events.push(test_ui::key_event(Key::Tab, back));
+        }
+        raw.events.push(Event::Ime(Commit("y".into())));
+        draw_signer(&mut app, &ctx, raw.events);
+        assert_eq!(app.signer_view.name.complete(), Ok("demoxy"));
+    }
+}

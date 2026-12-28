@@ -103,8 +103,7 @@ fn minute_field(
             .corner_radius(6)
             .min_size(egui::vec2(30.0, 24.0)),
         );
-        tabs.button(&chip);
-        if chip.clicked() {
+        if tabs.button_clicked(&chip) {
             *value = minutes.to_string().into();
         }
     }

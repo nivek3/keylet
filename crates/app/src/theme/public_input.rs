@@ -29,11 +29,11 @@ struct TabField {
     neighbor: Option<Neighbor>,
 }
 
-// At most one adjacent control can hold focus. Its id is unknown
-// until egui finishes the move.
+// Keep the distance from the edge while Tab is outside this group.
+// Only trust it while the actual recipient still holds focus.
 #[derive(Clone, Copy)]
 struct Neighbor {
-    direction: FocusDirection,
+    offset: isize,
     id: Option<egui::Id>,
 }
 
@@ -44,16 +44,23 @@ impl Neighbor {
                 .flatten()
         })
     }
-    fn focused(self, ui: &Ui, source: egui::Id) -> Option<Self> {
-        let id = self.target(ui.ctx())?;
-        (id != source && ui.memory(|m| m.has_focus(id))).then_some(Self {
+
+    fn focused(self, ctx: &egui::Context, source: egui::Id) -> Option<Self> {
+        let id = self.target(ctx)?;
+        // Earlier widgets may already have forwarded focus on Tab.
+        // A newly inserted button may have taken the final step. Honor
+        // that actual recipient instead of routing its edit to the field.
+        let forwarded = self.offset < 0
+            && (self.offset < -1 || ctx.memory(|m| m.focused().is_none()))
+            && ctx.input(|i| i.key_pressed(Key::Tab))
+            && ctx
+                .with_plugin(|target: &mut TabTarget| target.initial)
+                .flatten()
+                == Some(id);
+        (id != source && (forwarded || ctx.memory(|m| m.has_focus(id)))).then_some(Self {
             id: Some(id),
             ..self
         })
-    }
-
-    fn at(self, direction: FocusDirection) -> Option<egui::Id> {
-        self.id.filter(|_| self.direction == direction)
     }
 }
 
@@ -61,13 +68,19 @@ impl Neighbor {
 // effect at the start of the following pass, before any widgets render.
 #[derive(Default)]
 struct TabTarget {
+    initial: Option<egui::Id>,
     pending: Option<FocusDirection>,
     surrender: Option<egui::SurrenderFocusOn>,
     focused: Option<egui::Id>,
 }
 
 impl TabTarget {
-    fn observe(ui: &Ui, direction: FocusDirection) -> Neighbor {
+    fn observe(ui: &Ui, offset: isize) -> Neighbor {
+        let direction = if offset < 0 {
+            FocusDirection::Previous
+        } else {
+            FocusDirection::Next
+        };
         let observer = ui.ctx().plugin_or_default::<Self>();
         let mut observer = observer.lock();
         observer.pending = Some(direction);
@@ -84,10 +97,7 @@ impl TabTarget {
                 )
             }));
         }
-        Neighbor {
-            direction,
-            id: None,
-        }
+        Neighbor { offset, id: None }
     }
 }
 
@@ -97,8 +107,9 @@ impl egui::Plugin for TabTarget {
     }
 
     fn on_begin_pass(&mut self, ctx: &egui::Context) {
+        self.initial = ctx.memory(egui::Memory::focused);
         if self.pending.take() == Some(FocusDirection::Previous) {
-            self.focused = ctx.memory(|m| m.focused().filter(|&id| !m.had_focus_last_frame(id)));
+            self.focused = self.initial;
         }
     }
 
@@ -147,25 +158,26 @@ impl TabField {
         if self.id != id || self.pass + 1 != ctx.cumulative_pass_nr() {
             return None;
         }
-        let neighbor = self.neighbor?;
-        let source = neighbor.target(ctx)?;
-        let backwards = neighbor.direction == FocusDirection::Next;
-        if !ctx.memory(|m| {
-            m.has_focus(source)
-                || (!backwards
-                    && m.focused().is_none()
-                    && (neighbor.id.is_none() || m.had_focus_last_frame(source)))
-        }) {
-            return None;
-        }
+        let neighbor = self.neighbor?.focused(ctx, id)?;
         ctx.input(|input| {
-            let (index, change) = input
-                .raw
-                .events
-                .iter()
-                .enumerate()
-                .find_map(|(index, event)| focus_change(event).map(|change| (index, change)))?;
-            matches!(change, FocusChange::Tab { shift } if shift == backwards).then_some(index)
+            let mut offset = neighbor.offset;
+            // Pass all the intervening Tabs to the editor. Sending only
+            // the last one would leave its local position outside the field.
+            let mut first = None;
+            for (index, event) in input.raw.events.iter().enumerate() {
+                match focus_change(event) {
+                    Some(FocusChange::Tab { shift }) => {
+                        first.get_or_insert(index);
+                        offset += if shift { -1 } else { 1 };
+                        if offset == 0 {
+                            return first;
+                        }
+                    }
+                    Some(_) => break,
+                    None => {}
+                }
+            }
+            None
         })
     }
 }
@@ -342,14 +354,12 @@ pub(super) struct Tab {
 enum TabStop {
     Editor(egui::Id, egui::Rect),
     Button(egui::Id),
-    Outside(Option<egui::Id>),
 }
 
 impl TabStop {
-    fn id(self) -> Option<egui::Id> {
+    fn id(self) -> egui::Id {
         match self {
-            Self::Editor(id, _) | Self::Button(id) => Some(id),
-            Self::Outside(id) => id,
+            Self::Editor(id, _) | Self::Button(id) => id,
         }
     }
 }
@@ -366,12 +376,22 @@ pub(crate) struct TabGroup {
 pub(crate) struct TabControls<'a> {
     stops: &'a mut Vec<TabStop>,
     steps: &'a [Tab],
+    presses: Option<&'a [usize]>,
 }
 
 impl TabControls<'_> {
-    pub(crate) fn button(&mut self, button: &egui::Response) {
-        if button.enabled() {
-            self.stops.push(TabStop::Button(button.id));
+    pub(crate) fn button_clicked(&mut self, button: &egui::Response) -> bool {
+        if !button.enabled() {
+            return false;
+        }
+        let index = self.stops.len();
+        self.stops.push(TabStop::Button(button.id));
+        // A focused egui button sees every Enter/Space in this pass. In
+        // a Tab sequence only accept keys pressed while on this button.
+        if let Some(presses) = self.presses {
+            button.clicked_by(PointerButton::Primary) || presses.contains(&index)
+        } else {
+            button.clicked()
         }
     }
 
@@ -406,60 +426,95 @@ impl TabGroup {
         };
         self.stops.clear();
         let clicks = order.draw(ui, &mut self.neighbor, |ui, steps| {
-            draw(
-                ui,
-                &mut TabControls {
-                    stops: &mut self.stops,
-                    steps,
-                },
-            )
+            let mut controls = TabControls {
+                stops: &mut self.stops,
+                steps,
+                presses: order.presses.as_deref().filter(|_| !steps.is_empty()),
+            };
+            let mut clicks = draw(ui, &mut controls);
+            clicks.default = controls.button_clicked(&clicks.default_button);
+            clicks
         });
-        self.stops.push(TabStop::Button(clicks.default_id));
+        // A keyboard activation can expand or collapse this form.
+        if order.presses.is_some()
+            && let Some(Destination {
+                slot, offset: 0, ..
+            }) = order.destination
+            && let Some(stop) = self.stops.get(slot)
+        {
+            ui.memory_mut(|m| m.request_focus(stop.id()));
+        }
         clicks
     }
+}
+
+#[derive(Clone, Copy)]
+struct Destination {
+    id: egui::Id,
+    slot: usize,
+    // Zero on a known control, otherwise the signed distance from the edge.
+    offset: isize,
 }
 
 #[derive(Default)]
 struct TabOrder {
     steps: Vec<Tab>,
-    destination: Option<(egui::Id, FocusDirection)>,
+    destination: Option<Destination>,
+    presses: Option<Vec<usize>>,
 }
 
 impl TabOrder {
-    // egui normally resolves only one move per pass. Include one unknown
-    // neighbor on each side so a Tab out and back still works at the edges.
+    // egui normally resolves only one move per pass. Walk the events
+    // without clamping to the group: outside controls never get edits
+    // here, but reversing the same number of steps returns to the edge.
     fn resolve(ui: &Ui, stops: &[TabStop], neighbor: &mut Option<Neighbor>) -> Self {
-        *neighbor = neighbor.and_then(|n| {
-            let source = if n.direction == FocusDirection::Previous {
-                stops.first()
-            } else {
-                stops.last()
-            }?;
-            n.focused(ui, source.id()?)
-        });
-        let count = stops.len() + 2;
-        let stop = |i| {
-            if i == 0 {
-                TabStop::Outside(neighbor.and_then(|n| n.at(FocusDirection::Previous)))
-            } else if i == count - 1 {
-                TabStop::Outside(neighbor.and_then(|n| n.at(FocusDirection::Next)))
-            } else {
-                stops[i - 1]
-            }
-        };
         let mut order = Self::default();
+        let Some(last) = stops.len().checked_sub(1) else {
+            return order;
+        };
+        let end = isize::try_from(last).expect("a slice fits in isize");
+        *neighbor = neighbor
+            .and_then(|n| n.focused(ui.ctx(), stops[if n.offset < 0 { 0 } else { last }].id()));
         if !ui.is_enabled() || !ui.input(|i| i.key_pressed(Key::Tab)) {
             return order;
         }
-        let mut current =
-            ui.memory(|m| (0..count).find(|&i| stop(i).id().is_some_and(|id| m.has_focus(id))));
+        let mut current = neighbor
+            .map(|n| {
+                if n.offset < 0 {
+                    n.offset
+                } else {
+                    end + n.offset
+                }
+            })
+            .or_else(|| {
+                ui.memory(|m| stops.iter().position(|s| m.has_focus(s.id())))
+                    .and_then(|i| isize::try_from(i).ok())
+            });
         ui.input(|input| {
             for (index, event) in input.events.iter().enumerate() {
+                if matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Space | Key::Enter,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    let presses = order.presses.get_or_insert_default();
+                    if let Some(slot) = current.and_then(|i| usize::try_from(i).ok())
+                        && matches!(stops.get(slot), Some(TabStop::Button(_)))
+                    {
+                        presses.push(slot);
+                    }
+                }
                 match focus_change(event) {
                     Some(FocusChange::Press(pos)) => {
-                        current = (0..count).find(
-                            |&i| matches!(stop(i),TabStop::Editor(_,rect) if rect.contains(pos)),
-                        );
+                        current = stops
+                            .iter()
+                            .position(
+                                |s| matches!(s, TabStop::Editor(_,rect) if rect.contains(pos)),
+                            )
+                            .and_then(|i| isize::try_from(i).ok());
                         order.destination = None;
                     }
                     Some(FocusChange::Leave) => {
@@ -467,29 +522,23 @@ impl TabOrder {
                         order.destination = None;
                     }
                     Some(FocusChange::Tab { shift }) => {
-                        let Some(i) = current else {
+                        let Some(position) = current.as_mut() else {
                             continue;
                         };
-                        current = i
-                            .checked_add_signed(if shift { -1 } else { 1 })
-                            .filter(|&i| i < count);
-                        let (target, destination) = match current.map(&stop) {
-                            Some(TabStop::Editor(id, _)) => (Some(id), (id, FocusDirection::None)),
-                            Some(TabStop::Button(id)) => (None, (id, FocusDirection::None)),
-                            _ => {
-                                let Some(source) = stop(i).id() else {
-                                    continue;
-                                };
-                                let direction = if shift {
-                                    FocusDirection::Previous
-                                } else {
-                                    FocusDirection::Next
-                                };
-                                (None, (source, direction))
-                            }
+                        *position += if shift { -1 } else { 1 };
+                        let slot = (*position).clamp(0, end);
+                        let offset = *position - slot;
+                        let slot = usize::try_from(slot).expect("clamped to the group");
+                        let target = match stops[slot] {
+                            TabStop::Editor(id, _) if offset == 0 => Some(id),
+                            _ => None,
                         };
                         order.steps.push(Tab { index, target });
-                        order.destination = Some(destination);
+                        order.destination = Some(Destination {
+                            id: stops[slot].id(),
+                            slot,
+                            offset,
+                        });
                     }
                     None => {}
                 }
@@ -509,13 +558,25 @@ impl TabOrder {
         if !self.steps.is_empty() {
             ui.memory_mut(|m| {
                 m.move_focus(FocusDirection::None);
-                if let Some((id, direction)) = self.destination {
+                if let Some(Destination { id, offset, .. }) = self.destination {
+                    if offset < 0
+                        && let Some(previous) = neighbor.filter(|n| n.offset < 0).and_then(|n| n.id)
+                    {
+                        if m.focused().is_none() {
+                            // A batched outward move can leave the actual focus
+                            // one step away. Consume egui's early handoff until
+                            // the matching number of Tabs has returned.
+                            m.interested_in_focus(id, ui.layer_id());
+                            m.request_focus(previous);
+                        }
+                        return;
+                    }
                     m.request_focus(id);
-                    if direction == FocusDirection::Previous {
-                        m.move_focus(direction);
+                    if offset < 0 {
+                        m.move_focus(FocusDirection::Previous);
                         m.interested_in_focus(id, ui.layer_id());
                     }
-                    if direction != FocusDirection::None {
+                    if offset != 0 {
                         m.surrender_focus(id);
                     }
                 }
@@ -525,7 +586,9 @@ impl TabOrder {
             .destination
             .map(|_| ui.input_mut(|input| std::mem::take(&mut input.pointer)));
         let result = fields(ui, &self.steps);
-        if let Some((id, FocusDirection::Next)) = self.destination {
+        if let Some(Destination { id, offset, .. }) = self.destination
+            && offset > 0
+        {
             ui.memory_mut(|m| {
                 m.request_focus(id);
                 m.move_focus(FocusDirection::Next);
@@ -535,10 +598,10 @@ impl TabOrder {
         if let Some(pointer) = pointer {
             ui.input_mut(|input| input.pointer = pointer);
         }
-        if let Some((_, direction)) = self.destination
-            && direction != FocusDirection::None
+        if let Some(Destination { offset, .. }) = self.destination
+            && offset != 0
         {
-            *neighbor = Some(TabTarget::observe(ui, direction));
+            *neighbor = Some(TabTarget::observe(ui, offset));
         }
         result
     }

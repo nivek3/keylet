@@ -950,3 +950,39 @@ fn tabbing_across_presets_validates_the_destination_before_saving() {
         assert_eq!(auth.signer_minutes.complete().is_err(), !round_trip);
     }
 }
+
+#[test]
+fn tab_sequence_activates_the_preset_instead_of_save() {
+    use egui::Key;
+    for key in [Key::Enter, Key::Space] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        test_ui::press(&mut raw, Key::Tab);
+        test_ui::press(&mut raw, key);
+        for _ in 0..4 {
+            test_ui::press(&mut raw, Key::Tab);
+        }
+        let mut result = None;
+        test_ui::padded_panel(&ctx, raw, 16, |ui| result = auth.show(ui, &store));
+        assert_eq!(store.writes.take(), []);
+        assert!(result.is_none());
+        assert_eq!(auth.signer_minutes.complete(), Ok("0"));
+
+        // Save really is focused now. Activate it before moving back.
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::press(&mut raw, key);
+        raw.events
+            .push(test_ui::key_event(Key::Tab, egui::Modifiers::SHIFT));
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store), Some(Ok(())));
+        });
+        assert_eq!(store.writes.take(), [("node", 4620), ("signer", 0)]);
+    }
+}

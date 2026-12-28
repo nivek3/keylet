@@ -280,8 +280,7 @@ impl WalletApp {
                         .frame(false),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                tabs.button(&advanced);
-                if advanced.clicked() {
+                if tabs.button_clicked(&advanced) {
                     self.advanced_details = !self.advanced_details;
                 }
                 if self.advanced_details {

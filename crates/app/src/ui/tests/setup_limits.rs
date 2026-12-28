@@ -380,3 +380,21 @@ fn tabbing_across_curve_controls_validates_the_destination() {
         assert_eq!(app.path.complete().is_err(), setup == WalletSetup::Create);
     }
 }
+
+#[test]
+fn tab_sequence_expands_advanced_without_continuing() {
+    let mut app = test_app();
+    app.start_wallet_setup(WalletSetup::Create);
+    app.name = "demo".into();
+    let ctx = test_ui::context();
+    let out = draw(&mut app, &ctx, screen());
+    let mut raw = screen();
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+    draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+    for key in [egui::Key::Tab, egui::Key::Enter, egui::Key::Tab] {
+        test_ui::press(&mut raw, key);
+    }
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.stage, Stage::Details);
+    assert!(app.advanced_details);
+}

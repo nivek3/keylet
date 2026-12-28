@@ -471,9 +471,6 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
                         })
                         .corner_radius(5),
                     );
-                    if let Some(tabs) = tabs.as_deref_mut() {
-                        tabs.button(&item);
-                    }
                     if selected && !ui.visuals().dark_mode {
                         // Subtle bottom bevel under the active segment thumb like macOS Sequoia.
                         ui.painter().hline(
@@ -491,7 +488,10 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
                         )
                     });
                     focus_ring(ui, item.rect, item.has_focus());
-                    if item.clicked() {
+                    if tabs
+                        .as_deref_mut()
+                        .map_or_else(|| item.clicked(), |tabs| tabs.button_clicked(&item))
+                    {
                         *current = value;
                     }
                 }
@@ -865,7 +865,7 @@ impl<'a> Action<'a> {
 }
 
 pub struct ButtonClicks {
-    default_id: egui::Id,
+    default_button: egui::Response,
     pub default: bool,
     pub secondary: bool,
     pub leading: bool,
@@ -888,8 +888,8 @@ pub fn button_bar(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let response = draw(ui, default);
             ButtonClicks {
-                default_id: response.id,
                 default: response.clicked(),
+                default_button: response,
                 secondary: secondary
                     .is_some_and(|label| draw(ui, Action::secondary(label)).clicked()),
                 leading,

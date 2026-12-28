@@ -4,7 +4,9 @@ use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     TextStyle, Ui,
 };
-pub(crate) use public_input::{PublicInput, public_form, search_editor};
+pub(crate) use public_input::{
+    PublicInput, public_form, reset_search, search_editor, search_returning_tab,
+};
 
 /// Visual theme mode for the Keylet window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

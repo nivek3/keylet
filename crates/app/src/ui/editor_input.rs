@@ -96,7 +96,11 @@ impl EditorInput {
         self.edits.clear();
         self.tab = None;
         let search = Id::new(SEARCH_ID);
-        let incoming = public.and_then(|(id, field)| field.returning_tab(ctx, id));
+        let incoming = public
+            .and_then(|(id, field)| field.returning_tab(ctx, id).map(|index| (index, id)))
+            .or_else(|| {
+                crate::theme::search_returning_tab(ctx, search).map(|index| (index, search))
+            });
         let public = public.map(|(id, _)| id);
         let fields = private.chain(public).chain([search]);
         let mut target = ctx
@@ -143,9 +147,10 @@ impl EditorInput {
             let mut public_tab = None;
             for (index, event) in input.raw.events.iter().enumerate() {
                 let mut click = None;
-                let returning_tab = incoming == Some(index) && target.is_none();
-                if returning_tab {
-                    target = public;
+                let entry = incoming.filter(|(at, _)| *at == index && target.is_none());
+                let returning_tab = entry.is_some();
+                if let Some((_, id)) = entry {
+                    target = Some(id);
                 }
                 let owner = match event {
                     Event::PointerButton {
@@ -209,9 +214,9 @@ impl EditorInput {
                         key: Key::Tab,
                         pressed: true,
                         ..
-                    } if target == public && public.is_some() => {
-                        public_tab = public.filter(|_| !returning_tab);
-                        public
+                    } if target == Some(search) || (target == public && public.is_some()) => {
+                        public_tab = target.filter(|_| !returning_tab);
+                        target
                     }
                     Event::Key {
                         key: Key::Tab,

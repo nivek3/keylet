@@ -16,10 +16,15 @@ pub(crate) struct PublicInput {
 }
 
 struct Presentation {
-    pass: u64,
-    id: egui::Id,
+    tab: TabField,
     galley: std::sync::Arc<egui::Galley>,
     origin: egui::Pos2,
+}
+
+#[derive(Clone, Copy)]
+struct TabField {
+    pass: u64,
+    id: egui::Id,
     rect: egui::Rect,
     neighbor: Option<Neighbor>,
 }
@@ -124,15 +129,31 @@ impl From<&str> for PublicInput {
     }
 }
 
-impl PublicInput {
+impl TabField {
+    fn draw(
+        mut self,
+        ui: &mut Ui,
+        draw: impl FnOnce(&mut Ui, &[Tab]) -> egui::Response,
+    ) -> (egui::Response, Option<Neighbor>) {
+        self.neighbor = self.neighbor.and_then(|n| n.focused(ui, self.id));
+        let order = TabOrder::resolve(ui, [Some(self)]);
+        let response = order.draw(ui, draw, |_, response| response);
+        let neighbor = match order.destination {
+            Some((source, direction)) if source == self.id && direction != FocusDirection::None => {
+                Some(TabTarget::observe(ui, direction))
+            }
+            _ => self.neighbor,
+        };
+        (response, neighbor)
+    }
+
     // A guarded form must identify an incoming Tab before routing IME
     // commits. The previous control may have already forwarded focus.
-    pub(crate) fn returning_tab(&self, ctx: &egui::Context, id: egui::Id) -> Option<usize> {
-        let last = self
-            .last_shown
-            .as_ref()
-            .filter(|last| last.id == id && last.pass + 1 == ctx.cumulative_pass_nr())?;
-        let neighbor = last.neighbor?;
+    fn returning_tab(self, ctx: &egui::Context, id: egui::Id) -> Option<usize> {
+        if self.id != id || self.pass + 1 != ctx.cumulative_pass_nr() {
+            return None;
+        }
+        let neighbor = self.neighbor?;
         let source = neighbor.target(ctx)?;
         let backwards = neighbor.direction == FocusDirection::Next;
         if !ctx.memory(|m| {
@@ -161,6 +182,12 @@ impl PublicInput {
             }
         })
     }
+}
+
+impl PublicInput {
+    pub(crate) fn returning_tab(&self, ctx: &egui::Context, id: egui::Id) -> Option<usize> {
+        self.last_shown.as_ref()?.tab.returning_tab(ctx, id)
+    }
 
     pub(crate) fn complete(&self) -> Result<&str> {
         if self.incomplete {
@@ -185,7 +212,8 @@ impl PublicInput {
         let id = ui.next_auto_id();
         let Some(last) = self
             .last_shown
-            .as_mut()
+            .as_ref()
+            .map(|shown| shown.tab)
             .filter(|last| last.pass + 1 == ui.ctx().cumulative_pass_nr() && last.id == id)
         else {
             return super::with_ime_commits(ui, |ui| self.edit(ui, id));
@@ -193,21 +221,9 @@ impl PublicInput {
         if !tabs.is_empty() {
             return self.ordered(ui, id, tabs);
         }
-        last.neighbor = last.neighbor.and_then(|neighbor| neighbor.focused(ui, id));
-        let neighbor = last.neighbor;
-        let local = TabOrder::resolve(ui, [self]);
-        let response = local.draw(
-            ui,
-            |ui, steps| self.ordered(ui, id, steps),
-            |_, response| response,
-        );
+        let (response, neighbor) = last.draw(ui, |ui, steps| self.ordered(ui, id, steps));
         if let Some(last) = self.last_shown.as_mut() {
-            last.neighbor = match local.destination {
-                Some((source, direction)) if source == id && direction != FocusDirection::None => {
-                    Some(TabTarget::observe(ui, direction))
-                }
-                _ => neighbor,
-            };
+            last.tab.neighbor = neighbor;
         }
         response
     }
@@ -233,12 +249,14 @@ impl PublicInput {
             .show(ui);
         self.editor = output.state;
         self.last_shown = Some(Presentation {
-            pass: ui.ctx().cumulative_pass_nr(),
-            id,
+            tab: TabField {
+                pass: ui.ctx().cumulative_pass_nr(),
+                id,
+                rect: output.response.interact_rect,
+                neighbor: None,
+            },
             galley: output.galley,
             origin: output.galley_pos,
-            rect: output.response.interact_rect,
-            neighbor: None,
         });
         // egui only locks arrows after a full frame of focus. A selection
         // just after a click must not also move focus to another field.
@@ -310,22 +328,17 @@ struct TabOrder {
 impl TabOrder {
     // egui defers Shift+Tab to the next pass and resolves a single
     // change. Consecutive fields can resolve each change up front.
-    fn resolve<const N: usize>(ui: &Ui, fields: [&PublicInput; N]) -> Self {
+    fn resolve<const N: usize>(ui: &Ui, fields: [Option<TabField>; N]) -> Self {
         let mut order = Self::default();
         if !ui.is_enabled() || !ui.input(|i| i.key_pressed(Key::Tab)) {
             return order;
         }
         let pass = ui.ctx().cumulative_pass_nr();
-        let shown = fields.map(|value| {
-            value
-                .last_shown
-                .as_ref()
-                .filter(|last| last.pass + 1 == pass)
-        });
+        let shown = fields.map(|value| value.filter(|last| last.pass + 1 == pass));
         // Slots 1..=N are the editors. Their immediate neighbors need
         // no id to recognize a pair of opposite Tabs within one pass.
         let editor = |slot: usize| shown.get(slot.checked_sub(1)?)?.map(|last| last.id);
-        let neighbor = |field: Option<&Presentation>, direction| field?.neighbor?.at(direction);
+        let neighbor = |field: Option<TabField>, direction| field?.neighbor?.at(direction);
         let control = |slot: usize| {
             if slot == 0 {
                 neighbor(*shown.first()?, FocusDirection::Previous)
@@ -429,7 +442,12 @@ pub(crate) fn public_form<const N: usize>(
     mut fields: [(&str, &mut PublicInput); N],
     actions: impl FnOnce(&mut Ui) -> super::ButtonClicks,
 ) -> super::ButtonClicks {
-    let order = TabOrder::resolve(ui, fields.each_ref().map(|(_, text)| &**text));
+    let order = TabOrder::resolve(
+        ui,
+        fields
+            .each_ref()
+            .map(|(_, text)| text.last_shown.as_ref().map(|shown| shown.tab)),
+    );
     let response = order.draw(
         ui,
         |ui, steps| {
@@ -443,7 +461,7 @@ pub(crate) fn public_form<const N: usize>(
     if let Some((_, field)) = fields.last_mut()
         && let Some(last) = &mut field.last_shown
     {
-        last.neighbor = Some(Neighbor {
+        last.tab.neighbor = Some(Neighbor {
             direction: FocusDirection::Next,
             id: Some(response.default_id),
         });
@@ -648,26 +666,66 @@ fn segments(
 
 const MAX_SEARCH_CHARS: usize = 128;
 
+pub(crate) fn search_returning_tab(ctx: &egui::Context, id: egui::Id) -> Option<usize> {
+    ctx.data(|data| data.get_temp::<TabField>(id))?
+        .returning_tab(ctx, id)
+}
+
+pub(crate) fn reset_search(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| {
+        data.remove::<TabField>(id);
+        data.remove::<egui::Pos2>(id);
+    });
+    TextEditState::default().store(ctx, id);
+}
+
 pub(crate) fn search_editor(
     ui: &mut Ui,
     id: egui::Id,
     frame: egui::Rect,
     search: &mut String,
 ) -> egui::Response {
-    ordered_editor(ui, id, frame, &[], |ui, click| {
-        if let Some(click) = click {
-            let origin = ui
-                .data(|data| data.get_temp::<egui::Pos2>(id))
-                .unwrap_or(ui.available_rect_before_wrap().min);
-            let galley = ui.painter().layout_no_wrap(
-                search.clone(),
-                egui::FontSelection::Default.resolve(ui.style()),
-                ui.visuals().widgets.inactive.text_color(),
-            );
-            let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            click.apply(&mut state, &galley, origin);
-            state.store(ui.ctx(), id);
-        }
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut field = TabField {
+        pass,
+        id,
+        rect: frame,
+        neighbor: None,
+    };
+    let last = ui
+        .data(|data| data.get_temp::<TabField>(id))
+        .filter(|last| last.pass + 1 == pass)
+        .unwrap_or(field);
+    let (response, neighbor) = last.draw(ui, |ui, tabs| {
+        ordered_editor(ui, id, frame, tabs, |ui, click| {
+            edit_search(ui, id, search, click)
+        })
+    });
+    field.neighbor = neighbor;
+    ui.data_mut(|data| data.insert_temp(id, field));
+    response
+}
+
+fn edit_search(
+    ui: &mut Ui,
+    id: egui::Id,
+    search: &mut String,
+    click: Option<Click>,
+) -> egui::Response {
+    if let Some(click) = click {
+        let origin = ui
+            .data(|data| data.get_temp::<egui::Pos2>(id))
+            .unwrap_or(ui.available_rect_before_wrap().min);
+        let galley = ui.painter().layout_no_wrap(
+            search.clone(),
+            egui::FontSelection::Default.resolve(ui.style()),
+            ui.visuals().widgets.inactive.text_color(),
+        );
+        let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        click.apply(&mut state, &galley, origin);
+        state.store(ui.ctx(), id);
+    }
+    let mut edit = |ui: &mut Ui| {
         let output = TextEdit::singleline(search)
             .id(id)
             .hint_text("Search")
@@ -678,7 +736,23 @@ pub(crate) fn search_editor(
             .show(ui);
         ui.data_mut(|data| data.insert_temp(id, output.galley_pos));
         output.response
-    })
+    };
+    // A commit without a marked range can follow a focus change.
+    // egui otherwise drops it if the caret moved during the Tab.
+    let direct = ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Commit(_))))
+            && !i
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Preedit(_))))
+    });
+    if direct {
+        super::with_ime_commits(ui, edit)
+    } else {
+        edit(ui)
+    }
 }
 
 fn ordered_editor(

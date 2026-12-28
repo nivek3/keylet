@@ -66,7 +66,7 @@ fn clear_query(search: &mut String) {
 }
 
 fn reset_search_editor(ctx: &egui::Context) {
-    egui::text_edit::TextEditState::default().store(ctx, Id::new(SEARCH_ID));
+    theme::reset_search(ctx, Id::new(SEARCH_ID));
 }
 
 fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {

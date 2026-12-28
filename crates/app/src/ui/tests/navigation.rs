@@ -254,9 +254,10 @@ fn return_from_settings(
     }
     browser(app, ctx, back);
     // A lingering signer-only filter can redirect the next frame to Signers.
-    browser(app, ctx, screen);
+    let home = browser(app, ctx, screen);
     assert_eq!(app.stage, Stage::Wallets);
     assert_eq!(app.search, "");
+    test_ui::text_rect(&home, "bot");
 }
 
 #[test]

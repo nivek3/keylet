@@ -427,6 +427,11 @@ impl WalletApp {
             self.clear_search();
         }
         self.return_to_wallets();
+        #[cfg(test)]
+        if self.vault.group == Vault::UI_TEST_GROUP {
+            // The fixture's in-memory rows are the entire catalog.
+            return;
+        }
         self.wallets.clear();
         match Catalog::for_group(&self.vault.group).and_then(|c| c.load()) {
             Ok(entries) => self.wallets = entries,
@@ -1579,7 +1584,7 @@ mod tests {
         let clipboard = Clipboard::isolated();
         let clipboard_gate = ClipboardGate::noop(&clipboard);
         let vault = Vault {
-            group: "test.keylet.ui".into(),
+            group: Vault::UI_TEST_GROUP.into(),
         };
         WalletApp {
             stage: Stage::Wallets,

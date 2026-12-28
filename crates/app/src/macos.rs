@@ -288,6 +288,9 @@ const MAX_WALLET_RECORD_BYTES: usize = 16 * 1024;
 const WALLET_RECORD_VERSION: u32 = 1;
 
 impl Vault {
+    #[cfg(test)]
+    pub(crate) const UI_TEST_GROUP: &str = "test.keylet.ui";
+
     pub fn new() -> Result<Self> {
         let bundle = NSBundle::mainBundle();
         let id = bundle
@@ -384,6 +387,10 @@ impl Vault {
     }
 
     fn read_ttl(&self, account: &str) -> Result<u64> {
+        #[cfg(test)]
+        if self.group == Self::UI_TEST_GROUP {
+            return Ok(0); // No saved duration in the synthetic UI fixture.
+        }
         // SAFETY: The query owns its attributes. A successful lookup returns a retained object.
         unsafe {
             let mut query = self.item_query(SETTINGS_SERVICE, Some(account));

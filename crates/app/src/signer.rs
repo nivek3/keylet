@@ -388,7 +388,10 @@ mod tests {
             ("create", "--wallet test"),
             ("create", "--path m/0'"),
             ("import", ""),
+            ("import", "--curve bad"),
+            ("import", "--curve ed25519 --key secret"),
             ("import", "--curve ed25519 --wallet test"),
+            ("import", "--curve ed25519 --path m/0'"),
             ("import", "--curve ed25519 --curve secp256k1"),
             ("derive", "--path m/0' --wallet test"),
             ("derive", "--path m/0' --curve ed25519"),
@@ -397,7 +400,7 @@ mod tests {
             ("derive", "--wallet --test --curve ed25519 --path m/0'"),
         ] {
             let result = parse_create(op, "bot", &args(line));
-            assert_eq!(result, Err(WalletError::Input), "{op} {line}");
+            assert_eq!(result, Err(WalletError::Input), "{op} {line:?}");
         }
     }
 

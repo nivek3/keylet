@@ -135,16 +135,10 @@ impl TabField {
         ui: &mut Ui,
         draw: impl FnOnce(&mut Ui, &[Tab]) -> egui::Response,
     ) -> (egui::Response, Option<Neighbor>) {
-        self.neighbor = self.neighbor.and_then(|n| n.focused(ui, self.id));
-        let order = TabOrder::resolve(ui, [Some(self)]);
-        let response = order.draw(ui, draw, |_, response| response);
-        let neighbor = match order.destination {
-            Some((source, direction)) if source == self.id && direction != FocusDirection::None => {
-                Some(TabTarget::observe(ui, direction))
-            }
-            _ => self.neighbor,
-        };
-        (response, neighbor)
+        let stops = [TabStop::Editor(self.id, self.rect)];
+        let order = TabOrder::resolve(ui, &stops, &mut self.neighbor);
+        let response = order.draw(ui, &mut self.neighbor, draw);
+        (response, self.neighbor)
     }
 
     // A guarded form must identify an incoming Tab before routing IME
@@ -344,6 +338,87 @@ pub(super) struct Tab {
     target: Option<egui::Id>,
 }
 
+#[derive(Clone, Copy)]
+enum TabStop {
+    Editor(egui::Id, egui::Rect),
+    Button(egui::Id),
+    Outside(Option<egui::Id>),
+}
+
+impl TabStop {
+    fn id(self) -> Option<egui::Id> {
+        match self {
+            Self::Editor(id, _) | Self::Button(id) => Some(id),
+            Self::Outside(id) => id,
+        }
+    }
+}
+
+// Keep one pass of widget identities and editor hit areas. The controls
+// themselves define the keyboard order, including any intervening buttons.
+#[derive(Default)]
+pub(crate) struct TabGroup {
+    pass: Option<u64>,
+    stops: Vec<TabStop>,
+    neighbor: Option<Neighbor>,
+}
+
+pub(crate) struct TabControls<'a> {
+    stops: &'a mut Vec<TabStop>,
+    steps: &'a [Tab],
+}
+
+impl TabControls<'_> {
+    pub(crate) fn button(&mut self, button: &egui::Response) {
+        if button.enabled() {
+            self.stops.push(TabStop::Button(button.id));
+        }
+    }
+
+    pub(crate) fn text_field(&mut self, ui: &mut Ui, value: &mut PublicInput, width: f32) {
+        self.editor(&super::field_with_tabs(ui, value, width, self.steps));
+    }
+
+    pub(crate) fn public_field(&mut self, ui: &mut Ui, title: &str, value: &mut PublicInput) {
+        self.editor(&super::labeled_field(ui, title, value, self.steps));
+    }
+
+    fn editor(&mut self, response: &egui::Response) {
+        if response.enabled() {
+            self.stops
+                .push(TabStop::Editor(response.id, response.interact_rect));
+        }
+    }
+}
+
+impl TabGroup {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        draw: impl FnOnce(&mut Ui, &mut TabControls<'_>) -> super::ButtonClicks,
+    ) -> super::ButtonClicks {
+        let pass = ui.ctx().cumulative_pass_nr();
+        let order = if self.pass.replace(pass).is_some_and(|prev| prev + 1 == pass) {
+            TabOrder::resolve(ui, &self.stops, &mut self.neighbor)
+        } else {
+            self.neighbor = None;
+            TabOrder::default()
+        };
+        self.stops.clear();
+        let clicks = order.draw(ui, &mut self.neighbor, |ui, steps| {
+            draw(
+                ui,
+                &mut TabControls {
+                    stops: &mut self.stops,
+                    steps,
+                },
+            )
+        });
+        self.stops.push(TabStop::Button(clicks.default_id));
+        clicks
+    }
+}
+
 #[derive(Default)]
 struct TabOrder {
     steps: Vec<Tab>,
@@ -351,38 +426,40 @@ struct TabOrder {
 }
 
 impl TabOrder {
-    // egui defers Shift+Tab to the next pass and resolves a single
-    // change. Consecutive fields can resolve each change up front.
-    fn resolve<const N: usize>(ui: &Ui, fields: [Option<TabField>; N]) -> Self {
+    // egui normally resolves only one move per pass. Include one unknown
+    // neighbor on each side so a Tab out and back still works at the edges.
+    fn resolve(ui: &Ui, stops: &[TabStop], neighbor: &mut Option<Neighbor>) -> Self {
+        *neighbor = neighbor.and_then(|n| {
+            let source = if n.direction == FocusDirection::Previous {
+                stops.first()
+            } else {
+                stops.last()
+            }?;
+            n.focused(ui, source.id()?)
+        });
+        let count = stops.len() + 2;
+        let stop = |i| {
+            if i == 0 {
+                TabStop::Outside(neighbor.and_then(|n| n.at(FocusDirection::Previous)))
+            } else if i == count - 1 {
+                TabStop::Outside(neighbor.and_then(|n| n.at(FocusDirection::Next)))
+            } else {
+                stops[i - 1]
+            }
+        };
         let mut order = Self::default();
         if !ui.is_enabled() || !ui.input(|i| i.key_pressed(Key::Tab)) {
             return order;
         }
-        let pass = ui.ctx().cumulative_pass_nr();
-        let shown = fields.map(|value| value.filter(|last| last.pass + 1 == pass));
-        // Slots 1..=N are the editors. Their immediate neighbors need
-        // no id to recognize a pair of opposite Tabs within one pass.
-        let editor = |slot: usize| shown.get(slot.checked_sub(1)?)?.map(|last| last.id);
-        let neighbor = |field: Option<TabField>, direction| field?.neighbor?.at(direction);
-        let control = |slot: usize| {
-            if slot == 0 {
-                neighbor(*shown.first()?, FocusDirection::Previous)
-            } else if slot == N + 1 {
-                neighbor(*shown.last()?, FocusDirection::Next)
-            } else {
-                editor(slot)
-            }
-        };
         let mut current =
-            ui.memory(|m| (0..=N + 1).find(|&i| control(i).is_some_and(|id| m.has_focus(id))));
+            ui.memory(|m| (0..count).find(|&i| stop(i).id().is_some_and(|id| m.has_focus(id))));
         ui.input(|input| {
             for (index, event) in input.events.iter().enumerate() {
                 match focus_change(event) {
                     Some(FocusChange::Press(pos)) => {
-                        current = shown
-                            .iter()
-                            .position(|last| last.is_some_and(|last| last.rect.contains(pos)))
-                            .map(|i| i + 1);
+                        current = (0..count).find(
+                            |&i| matches!(stop(i),TabStop::Editor(_,rect) if rect.contains(pos)),
+                        );
                         order.destination = None;
                     }
                     Some(FocusChange::Leave) => {
@@ -395,21 +472,21 @@ impl TabOrder {
                         };
                         current = i
                             .checked_add_signed(if shift { -1 } else { 1 })
-                            .filter(|&i| i <= N + 1);
-                        let target = current.and_then(editor);
-                        let destination = if let Some(target) = target {
-                            (target, FocusDirection::None)
-                        } else if let Some(source) = control(i) {
-                            (
-                                source,
-                                if shift {
+                            .filter(|&i| i < count);
+                        let (target, destination) = match current.map(&stop) {
+                            Some(TabStop::Editor(id, _)) => (Some(id), (id, FocusDirection::None)),
+                            Some(TabStop::Button(id)) => (None, (id, FocusDirection::None)),
+                            _ => {
+                                let Some(source) = stop(i).id() else {
+                                    continue;
+                                };
+                                let direction = if shift {
                                     FocusDirection::Previous
                                 } else {
                                     FocusDirection::Next
-                                },
-                            )
-                        } else {
-                            continue;
+                                };
+                                (None, (source, direction))
+                            }
                         };
                         order.steps.push(Tab { index, target });
                         order.destination = Some(destination);
@@ -423,12 +500,12 @@ impl TabOrder {
 
     // Hand Tab back to egui at each edge. Keep the pointer snapshot out
     // of the following control if a later Tab won focus.
-    fn draw<T, R>(
+    fn draw<T>(
         &self,
         ui: &mut Ui,
+        neighbor: &mut Option<Neighbor>,
         fields: impl FnOnce(&mut Ui, &[Tab]) -> T,
-        after: impl FnOnce(&mut Ui, T) -> R,
-    ) -> R {
+    ) -> T {
         if !self.steps.is_empty() {
             ui.memory_mut(|m| {
                 m.move_focus(FocusDirection::None);
@@ -455,44 +532,16 @@ impl TabOrder {
                 m.interested_in_focus(id, ui.layer_id());
             });
         }
-        let response = after(ui, result);
         if let Some(pointer) = pointer {
             ui.input_mut(|input| input.pointer = pointer);
         }
-        response
+        if let Some((_, direction)) = self.destination
+            && direction != FocusDirection::None
+        {
+            *neighbor = Some(TabTarget::observe(ui, direction));
+        }
+        result
     }
-}
-
-pub(crate) fn public_form<const N: usize>(
-    ui: &mut Ui,
-    mut fields: [(&str, &mut PublicInput); N],
-    actions: impl FnOnce(&mut Ui) -> super::ButtonClicks,
-) -> super::ButtonClicks {
-    let order = TabOrder::resolve(
-        ui,
-        fields
-            .each_ref()
-            .map(|(_, text)| text.last_shown.as_ref().map(|shown| shown.tab)),
-    );
-    let response = order.draw(
-        ui,
-        |ui, steps| {
-            for (title, text) in &mut fields {
-                super::labeled_field(ui, title, text, steps);
-            }
-        },
-        |ui, ()| actions(ui),
-    );
-    // The action is also a possible origin for a later Shift+Tab.
-    if let Some((_, field)) = fields.last_mut()
-        && let Some(last) = &mut field.last_shown
-    {
-        last.tab.neighbor = Some(Neighbor {
-            direction: FocusDirection::Next,
-            id: Some(response.default_id),
-        });
-    }
-    response
 }
 
 #[derive(Clone, Copy)]

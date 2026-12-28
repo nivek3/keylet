@@ -348,3 +348,35 @@ fn clicking_name_then_tabbing_away_and_back_validates_the_replacement() {
         assert_eq!(app.stage, Stage::Details);
     }
 }
+
+#[test]
+fn tabbing_across_curve_controls_validates_the_destination() {
+    use egui::{Key, Modifiers};
+    for setup in [WalletSetup::Create, WalletSetup::Import] {
+        let mut app = test_app();
+        app.start_wallet_setup(setup);
+        app.advanced_details = true;
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        // Create crosses Advanced and both curves to reach Path.
+        // Import visits both curves and returns to Wallet name.
+        for step in 0..4 {
+            let mods = if setup == WalletSetup::Import && step < 2 {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            raw.events.push(test_ui::key_event(Key::Tab, mods));
+        }
+        raw.events.extend(select_all_input().events);
+        raw.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.stage, Stage::Details);
+        assert_eq!(app.name.complete().is_err(), setup == WalletSetup::Import);
+        assert_eq!(app.path.complete().is_err(), setup == WalletSetup::Create);
+    }
+}

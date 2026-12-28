@@ -5,7 +5,7 @@ use eframe::egui::{
     TextStyle, Ui,
 };
 pub(crate) use public_input::{
-    PublicInput, public_form, reset_search, search_editor, search_returning_tab,
+    PublicInput, TabControls, TabGroup, reset_search, search_editor, search_returning_tab,
 };
 
 /// Visual theme mode for the Keylet window.
@@ -426,6 +426,16 @@ pub fn segmented<T: Copy + PartialEq>(
     current: &mut T,
     min_width: f32,
 ) -> egui::Response {
+    segmented_with_tabs(ui, items, current, min_width, None)
+}
+
+pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    items: &[(T, &str)],
+    current: &mut T,
+    min_width: f32,
+    mut tabs: Option<&mut TabControls<'_>>,
+) -> egui::Response {
     let p = palette(ui);
     let previous = *current;
     let thumb_fill = if ui.visuals().dark_mode {
@@ -461,6 +471,9 @@ pub fn segmented<T: Copy + PartialEq>(
                         })
                         .corner_radius(5),
                     );
+                    if let Some(tabs) = tabs.as_deref_mut() {
+                        tabs.button(&item);
+                    }
                     if selected && !ui.visuals().dark_mode {
                         // Subtle bottom bevel under the active segment thumb like macOS Sequoia.
                         ui.painter().hline(
@@ -1061,7 +1074,7 @@ pub(crate) fn with_ime_commits(
 }
 
 pub fn public_field(ui: &mut Ui, title: &str, text: &mut PublicInput) -> egui::Id {
-    labeled_field(ui, title, text, &[])
+    labeled_field(ui, title, text, &[]).id
 }
 
 fn labeled_field(
@@ -1069,11 +1082,11 @@ fn labeled_field(
     title: &str,
     text: &mut PublicInput,
     tabs: &[public_input::Tab],
-) -> egui::Id {
+) -> egui::Response {
     let label = label(ui, title);
     let field = field_with_tabs(ui, text, f32::INFINITY, tabs).labelled_by(label.id);
     ui.add_space(4.);
-    field.id
+    field
 }
 
 /// A 64pt rounded tile with a glyph and an optional corner badge, like the app icon

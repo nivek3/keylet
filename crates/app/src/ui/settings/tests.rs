@@ -910,3 +910,43 @@ fn typing_on_a_preset_does_not_edit_the_previous_duration() {
     assert_eq!(auth.node_minutes.complete(), Ok("77"));
     assert_eq!(auth.signer_minutes.complete(), Ok("88"));
 }
+
+#[test]
+fn tabbing_across_presets_validates_the_destination_before_saving() {
+    use egui::{Event, Key, Modifiers};
+    for round_trip in [false, true] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
+        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+        raw.events.extend([select(), Event::Text("15".into())]);
+        // Two steps back and forward return to Node. Four forward
+        // cross the three Signer presets to reach the second field.
+        for step in 0..4 {
+            let mods = if round_trip && step < 2 {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            raw.events.push(test_ui::key_event(Key::Tab, mods));
+            if round_trip && step == 1 {
+                draw(&mut auth, std::mem::take(&mut raw.events));
+            }
+        }
+        raw.events
+            .extend([select(), Event::Paste("x".repeat(2048))]);
+        test_ui::press(&mut raw, Key::Backspace);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert!(matches!(auth.show(ui, &store), Some(Err(_))));
+        });
+        assert_eq!(store.writes.take(), []);
+        assert_eq!(auth.node_minutes.complete().is_err(), round_trip);
+        assert_eq!(auth.signer_minutes.complete().is_err(), !round_trip);
+    }
+}

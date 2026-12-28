@@ -67,7 +67,7 @@ fn save_status(write: Option<Result<()>>, current: Option<u64>) -> String {
     format!("{status}. Current duration is {current}")
 }
 
-pub(super) fn authentication_seconds(input: &PublicInput) -> Result<u64> {
+fn authentication_seconds(input: &PublicInput) -> Result<u64> {
     let minutes = input.trimmed(MAX_MINUTE_INPUT_CHARS)?;
     if minutes.is_empty() || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(WalletError::Input);

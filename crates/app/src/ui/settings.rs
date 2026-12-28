@@ -86,10 +86,6 @@ fn minute_field(
     presets: &[u64],
 ) {
     let p = theme::palette(ui);
-    tabs.choices(presets.len(), |i| {
-        *value = presets[i].to_string().into();
-        true
-    });
     let current = authentication_seconds(value)
         .ok()
         .map(|seconds| seconds / SECONDS_PER_MINUTE);
@@ -107,7 +103,7 @@ fn minute_field(
             .corner_radius(6)
             .min_size(egui::vec2(30.0, 24.0)),
         );
-        if tabs.choice_clicked(&chip) {
+        if tabs.button_clicked(&chip) {
             *value = minutes.to_string().into();
         }
     }
@@ -211,9 +207,10 @@ impl AuthenticationReuse {
             }
 
             ui.add_space(12.0);
-            if tabs.submit(ui, "Save") && !matches!(result, Some(Ok(()))) {
+            if tabs.submit(ui, "Save") {
                 result = Some(self.save(store));
             }
+            std::ops::ControlFlow::Continue(())
         });
         self.tabs = group;
         result
@@ -287,7 +284,7 @@ impl WalletApp {
         });
 
         match self.authentication.show(ui, &self.vault) {
-            Some(Ok(())) => self.authentication_saved(),
+            Some(Ok(())) => return self.authentication_saved(),
             Some(Err(message)) => self.message = message,
             None => {}
         }

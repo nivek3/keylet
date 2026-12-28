@@ -1,9 +1,10 @@
 //! Keyboard traversal and activation for single editors and public forms.
-//! Only widget identities, hit rectangles and focus position survive a pass.
-use super::{FieldEvents, PublicInput, Tab, TabField};
-use crate::editor_events::{key_press, primary_press, primary_release};
+//! Only widget identities, hit geometry and focus survive a pass.
+use super::{FieldEvents, PublicInput, Tab, TabField, is_edit};
+use crate::editor_events::{Composition, key_press, primary_press};
 use crate::theme;
 use eframe::egui::{self, Event, FocusDirection, Key, PointerButton, Ui};
+use std::{cell::Cell, ops::ControlFlow};
 
 // Keep the distance from the edge while Tab is outside this group.
 // Only trust it while the actual recipient still holds focus.
@@ -108,7 +109,11 @@ impl TabField {
         draw: impl FnOnce(&mut Ui, &[Tab]) -> egui::Response,
     ) -> (egui::Response, Option<Neighbor>) {
         let stops = [TabStop::Editor(self.id, self.rect)];
-        let order = TabOrder::resolve(ui, &stops, &mut self.neighbor, 0);
+        let mut order = TabOrder::default();
+        let current = initial_position(ui, &stops, &mut self.neighbor);
+        if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Tab)) {
+            ui.input(|i| order.walk(&stops, current, &i.events, |_| None));
+        }
         let response = order.draw(ui, &mut self.neighbor, draw);
         (response, self.neighbor)
     }
@@ -189,97 +194,65 @@ pub(crate) struct TabGroup {
     pass: Option<u64>,
     stops: Vec<TabStop>,
     neighbor: Option<Neighbor>,
+    held: Option<HeldButton>,
+}
+
+struct HeldButton {
+    id: egui::Id,
+    origin: egui::Pos2,
+    expires: f64,
 }
 
 pub(crate) struct TabControls<'a> {
     stops: &'a mut Vec<TabStop>,
     fields: FieldEvents<'a>,
-    presses: Option<&'a [Activation]>,
-    choice: Option<usize>,
-    early_submit: Option<egui::Id>,
+    activation: Option<egui::Id>,
 }
 
-impl<'a> TabControls<'a> {
+impl TabControls<'_> {
     pub(crate) fn submit(&mut self, ui: &mut Ui, label: &str) -> bool {
         let clicks = theme::button_bar(ui, None, None, theme::Action::primary(label));
-        let button = &clicks.default_button;
-        self.button_clicked(button) || (button.enabled() && self.early_submit == Some(button.id))
+        self.button_clicked(&clicks.default_button)
     }
 
     pub(crate) fn button_clicked(&mut self, button: &egui::Response) -> bool {
-        let slot = self.stops.len();
-        self.register_button(button)
-            || button.enabled()
-                && self
-                    .presses
-                    .is_some_and(|presses| presses.iter().any(|press| press.slot == slot))
-    }
-
-    // egui synthesizes a click on whichever button has final focus.
-    // With Tab and Enter/Space together, handle the keys separately.
-    fn register_button(&mut self, button: &egui::Response) -> bool {
         if !button.enabled() {
             return false;
         }
         self.stops
             .push(TabStop::Button(button.id, button.interact_rect));
-        if self.presses.is_some() {
-            button.clicked_by(PointerButton::Primary)
-        } else {
-            button.clicked()
-        }
-    }
-
-    // Apply the next row's keyboard choices in event order, not visual
-    // order. A true result starts a new draft for the dependent fields.
-    pub(crate) fn choices(&mut self, count: usize, mut choose: impl FnMut(usize) -> bool) {
-        self.choice = None;
-        let first = self.stops.len();
-        let range = first..first + count;
-        for press in self.presses.unwrap_or_default() {
-            if range.contains(&press.slot) && choose(press.slot - first) {
-                self.choice = Some(press.index);
+        // egui synthesizes a click on the button with final focus and
+        // retains only the last pointer click. Neither is a second action.
+        let clicked = match self.activation {
+            Some(id) => id == button.id,
+            None => {
+                self.fields.resume.is_none()
+                    && self.fields.next.is_none()
+                    && self.fields.steps.is_empty()
+                    && button.clicked()
+                    && !button.clicked_by(PointerButton::Primary)
             }
-        }
-    }
-
-    pub(crate) fn choice_clicked(&mut self, button: &egui::Response) -> bool {
-        let clicked = self.register_button(button);
-        if clicked && self.presses.is_some() {
-            self.choice = button.ctx.input(|i| {
-                i.events
-                    .iter()
-                    .rposition(|event| primary_release(event).is_some())
+        };
+        if clicked {
+            // Intermediate draws hide egui's pointer snapshot. A click
+            // must still blur the previous field before replacing it.
+            button.ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused()
+                    && focused != button.id
+                {
+                    m.surrender_focus(focused);
+                }
             });
         }
         clicked
     }
 
-    fn events(&self, value: &PublicInput) -> FieldEvents<'a> {
-        // Presets and curves replace only the dependent drafts. Surviving
-        // fields (e.g. the name) still receive their entire edit sequence.
-        let start = if value.last_shown.is_none() && self.presses.is_some() {
-            self.choice.map_or(0, |index| index + 1)
-        } else {
-            0
-        };
-        FieldEvents {
-            start: start.max(self.fields.start),
-            ..self.fields
-        }
-    }
-
     pub(crate) fn text_field(&mut self, ui: &mut Ui, value: &mut PublicInput, width: f32) {
-        self.editor(&theme::field_with_tabs(
-            ui,
-            value,
-            width,
-            self.events(value),
-        ));
+        self.editor(&theme::field_with_tabs(ui, value, width, self.fields));
     }
 
     pub(crate) fn public_field(&mut self, ui: &mut Ui, title: &str, value: &mut PublicInput) {
-        self.editor(&theme::labeled_field(ui, title, value, self.events(value)));
+        self.editor(&theme::labeled_field(ui, title, value, self.fields));
     }
 
     fn editor(&mut self, response: &egui::Response) {
@@ -291,209 +264,258 @@ impl<'a> TabControls<'a> {
 }
 
 impl TabGroup {
+    fn click(
+        &self,
+        ui: &Ui,
+        clicks: &mut theme::PrimaryClicks<egui::Id>,
+        event: &Event,
+    ) -> Option<egui::Id> {
+        let (id, origin, pos) = clicks.release(event, |pos| {
+            // Respect the native hit target in egui's interaction margin.
+            // Earlier clicks only have the painted hit rectangles.
+            self.stops.iter().find_map(|stop| {
+                let TabStop::Button(id, rect) = *stop else {
+                    return None;
+                };
+                let nearby = || {
+                    rect.distance_to_pos(pos) <= ui.style().interaction.interact_radius
+                        && ui.ctx().interaction_snapshot(|i| i.hovered.contains(&id))
+                };
+                (rect.contains(pos) || nearby()).then_some(id)
+            })
+        })?;
+        theme::on_layer(ui, origin, pos).then_some(id)
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
-        mut draw: impl FnMut(&mut Ui, &mut TabControls<'_>),
+        mut draw: impl FnMut(&mut Ui, &mut TabControls<'_>) -> ControlFlow<()>,
     ) {
         let pass = ui.ctx().cumulative_pass_nr();
-        let mut order = if self.pass.replace(pass).is_some_and(|prev| prev + 1 == pass) {
-            TabOrder::resolve(ui, &self.stops, &mut self.neighbor, 0)
-        } else {
+        if self.pass.replace(pass).is_none_or(|prev| prev + 1 != pass) {
+            self.stops.clear();
             self.neighbor = None;
-            TabOrder::default()
-        };
+            self.held = None;
+        }
         let builder = egui::UiBuilder::new().id(ui.next_auto_id());
-        let mut start = 0;
-        // Only split when the user leaves the submit button again. Run
-        // the action once on the earlier state, then paint the correction
-        // at the same widget ids. Never queue a redraw or retain input.
-        if let Some(end) = order.submit_before_return {
-            let (mut tail, pointer) =
-                ui.input_mut(|i| (i.events.split_off(end), std::mem::take(&mut i.pointer)));
+        let mut current = initial_position(ui, &self.stops, &mut self.neighbor);
+        let held = self
+            .held
+            .take()
+            .filter(|press| ui.input(|i| i.focused && i.time <= press.expires))
+            .map(|press| (press.id, press.origin));
+        let mut clicks = theme::PrimaryClicks::new(ui, held);
+        let mut remaining = ui.input_mut(|i| std::mem::take(&mut i.events)).into_iter();
+        let mut restored = Vec::new();
+        let mut fields = FieldEvents {
+            grouped: true,
+            ..FieldEvents::default()
+        };
+        let mut pending = None;
+
+        // An action can hide a field or replace its draft. Apply pending
+        // edits to the old layout first. Only the activating event remains
+        // for the button, and later input sees the new order of controls.
+        loop {
+            let mut order = TabOrder::default();
+            let end = if let Some(id) = pending.take() {
+                order.activation = Some(id);
+                1
+            } else if self.stops.is_empty() || !ui.is_enabled() {
+                remaining.len()
+            } else {
+                let (end, next) = order.walk(&self.stops, current, remaining.as_slice(), |event| {
+                    self.click(ui, &mut clicks, event)
+                });
+                pending = next;
+                end
+            };
+            if end == remaining.len() {
+                // No split on ordinary input. Return the original vector to egui.
+                ui.input_mut(|i| i.events = remaining.collect());
+                let _ = ui.scope_builder(builder, |ui| self.render(ui, &order, fields, draw));
+                break;
+            }
+
+            // Only the final draw paints and advances the parent. The
+            // pointer snapshot belongs to the last click in the batch.
+            let pointer = ui.input_mut(|i| {
+                i.events.extend(remaining.by_ref().take(end));
+                std::mem::take(&mut i.pointer)
+            });
             ui.memory_mut(|m| m.move_focus(FocusDirection::None));
             let mut hidden = ui.new_child(builder.clone());
             hidden.set_opacity(0.);
-            self.render(&mut hidden, &order, 0, Some(&tail), &mut draw);
-            start = ui.input_mut(|i| {
+            let next = Cell::new(Composition::Discarded);
+            let flow = self.render(
+                &mut hidden,
+                &order,
+                FieldEvents {
+                    following: remaining.as_slice(),
+                    next: Some(&next),
+                    ..fields
+                },
+                &mut draw,
+            );
+            ui.input_mut(|i| {
                 i.pointer = pointer;
-                let start = i.events.len();
-                i.events.append(&mut tail);
-                start
+                restored.append(&mut i.events);
             });
-            order = TabOrder::resolve(ui, &self.stops, &mut self.neighbor, start);
+            if flow.is_break() {
+                restored.extend(remaining);
+                break;
+            }
+            fields.resume = Some(next.get());
+            current = initial_position(ui, &self.stops, &mut self.neighbor);
         }
-        ui.scope_builder(builder, |ui| self.render(ui, &order, start, None, draw));
+        if let Some((id, origin)) = clicks.down
+            && theme::on_layer(ui, origin, origin)
+            && let Some(start) = ui.input(|i| {
+                let pointer = &i.pointer;
+                (i.focused && pointer.primary_down() && pointer.could_any_button_be_click())
+                    .then(|| pointer.press_start_time())
+                    .flatten()
+            })
+        {
+            self.held = Some(HeldButton {
+                id,
+                origin,
+                expires: start + ui.ctx().options(|o| o.input_options.max_click_duration),
+            });
+        }
+        if !restored.is_empty() {
+            ui.input_mut(|i| {
+                restored.append(&mut i.events);
+                i.events = restored;
+            });
+        }
     }
 
     fn render(
         &mut self,
         ui: &mut Ui,
         order: &TabOrder,
-        start: usize,
-        after_submit: Option<&[Event]>,
-        draw: impl FnOnce(&mut Ui, &mut TabControls<'_>),
-    ) {
-        let early_submit = order
-            .submit_before_return
-            .and_then(|_| self.stops.last().map(|s| s.id()));
+        fields: FieldEvents<'_>,
+        draw: impl FnOnce(&mut Ui, &mut TabControls<'_>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         self.stops.clear();
         order.draw(ui, &mut self.neighbor, |ui, steps| {
-            let mut controls = TabControls {
-                stops: &mut self.stops,
-                fields: FieldEvents {
-                    steps,
-                    start,
-                    after_submit,
+            draw(
+                ui,
+                &mut TabControls {
+                    stops: &mut self.stops,
+                    fields: FieldEvents { steps, ..fields },
+                    activation: order.activation,
                 },
-                presses: order
-                    .presses
-                    .as_deref()
-                    .filter(|_| !steps.is_empty() || start > 0),
-                early_submit,
-                choice: None,
-            };
-            draw(ui, &mut controls);
-        });
-        // A keyboard activation can expand or collapse this form.
-        if order.presses.is_some()
-            && let Some(Destination {
-                slot, offset: 0, ..
-            }) = order.destination
-            && let Some(stop) = self.stops.get(slot)
-        {
-            ui.memory_mut(|m| m.request_focus(stop.id()));
-        }
+            )
+        })
     }
 }
 
 #[derive(Clone, Copy)]
 struct Destination {
     id: egui::Id,
-    slot: usize,
     // Zero on a known control, otherwise the signed distance from the edge.
     offset: isize,
-}
-
-struct Activation {
-    slot: usize,
-    index: usize,
 }
 
 #[derive(Default)]
 struct TabOrder {
     steps: Vec<Tab>,
     destination: Option<Destination>,
-    presses: Option<Vec<Activation>>,
-    submit_before_return: Option<usize>,
+    activation: Option<egui::Id>,
+}
+
+fn initial_position(ui: &Ui, stops: &[TabStop], neighbor: &mut Option<Neighbor>) -> Option<isize> {
+    let last = stops.len().checked_sub(1)?;
+    *neighbor =
+        neighbor.and_then(|n| n.focused(ui.ctx(), stops[if n.offset < 0 { 0 } else { last }].id()));
+    neighbor
+        .map(|n| {
+            if n.offset < 0 {
+                n.offset
+            } else {
+                isize::try_from(last).expect("a slice fits in isize") + n.offset
+            }
+        })
+        .or_else(|| {
+            ui.memory(|m| stops.iter().position(|s| m.has_focus(s.id())))
+                .and_then(|i| isize::try_from(i).ok())
+        })
 }
 
 impl TabOrder {
     // egui normally resolves only one move per pass. Walk the events
     // without clamping to the group: outside controls never get edits
     // here, but reversing the same number of steps returns to the edge.
-    fn resolve(ui: &Ui, stops: &[TabStop], neighbor: &mut Option<Neighbor>, start: usize) -> Self {
-        let mut order = Self::default();
-        let Some(last) = stops.len().checked_sub(1) else {
-            return order;
-        };
-        let end = isize::try_from(last).expect("a slice fits in isize");
-        *neighbor = neighbor
-            .and_then(|n| n.focused(ui.ctx(), stops[if n.offset < 0 { 0 } else { last }].id()));
-        let submit = match stops[last] {
-            TabStop::Button(_, rect) => Some(rect),
-            TabStop::Editor(..) => None,
-        };
-        if !ui.is_enabled()
-            || !ui.input(|i| {
-                i.key_pressed(Key::Tab) || (submit.is_some() && i.pointer.primary_pressed())
-            })
-        {
-            return order;
-        }
-        let mut current = neighbor
-            .map(|n| {
-                if n.offset < 0 {
-                    n.offset
-                } else {
-                    end + n.offset
+    fn walk(
+        &mut self,
+        stops: &[TabStop],
+        mut current: Option<isize>,
+        events: &[Event],
+        mut click: impl FnMut(&Event) -> Option<egui::Id>,
+    ) -> (usize, Option<egui::Id>) {
+        let mut editing = false;
+        let end = isize::try_from(stops.len() - 1).expect("a slice fits in isize");
+        for (index, event) in events.iter().enumerate() {
+            let button = if matches!(key_press(event), Some((Key::Space | Key::Enter, _))) {
+                match current.and_then(|i| stops.get(usize::try_from(i).ok()?)) {
+                    Some(TabStop::Button(id, _)) => Some(*id),
+                    _ => None,
                 }
-            })
-            .or_else(|| {
-                ui.memory(|m| stops.iter().position(|s| m.has_focus(s.id())))
-                    .and_then(|i| isize::try_from(i).ok())
-            });
-        let click = submit.and_then(|rect| theme::primary_click(ui, rect, None));
-        let mut submitted = None;
-        if start > 0 {
-            current = Some(end);
-            order.presses = Some(vec![]);
-        }
-        ui.input(|input| {
-            for (index, event) in input.events.iter().enumerate().skip(start) {
-                let change = focus_change(event);
-                if start == 0
-                    && submitted.is_some()
-                    && matches!(
-                        change,
-                        Some(FocusChange::Press(_) | FocusChange::Tab { .. })
-                    )
-                {
-                    order.submit_before_return = submitted;
-                    break;
+            } else {
+                click(event)
+            };
+            if let Some(id) = button {
+                if editing {
+                    return (index, Some(id));
                 }
-                if click == Some(index) {
-                    submitted = Some(index + 1);
-                }
-                if matches!(key_press(event), Some((Key::Space | Key::Enter, _))) {
-                    let presses = order.presses.get_or_insert_default();
-                    if let Some(slot) = current.and_then(|i| usize::try_from(i).ok())
-                        && matches!(stops.get(slot), Some(TabStop::Button(..)))
-                    {
-                        presses.push(Activation { slot, index });
-                        if slot == last {
-                            submitted = Some(index + 1);
-                        }
-                    }
-                }
-                match change {
-                    Some(FocusChange::Press(pos)) => {
-                        current = stops
-                            .iter()
-                            .position(
-                                |s| matches!(s, TabStop::Editor(_,rect) if rect.contains(pos)),
-                            )
-                            .and_then(|i| isize::try_from(i).ok());
-                        order.destination = None;
-                    }
-                    Some(FocusChange::Leave) => {
-                        current = None;
-                        order.destination = None;
-                    }
-                    Some(FocusChange::Tab { shift }) => {
-                        let Some(position) = current.as_mut() else {
-                            continue;
-                        };
-                        *position += if shift { -1 } else { 1 };
-                        let slot = (*position).clamp(0, end);
-                        let offset = *position - slot;
-                        let slot = usize::try_from(slot).expect("clamped to the group");
-                        let target = match stops[slot] {
-                            TabStop::Editor(id, _) if offset == 0 => Some(id),
-                            _ => None,
-                        };
-                        order.steps.push(Tab { index, target });
-                        order.destination = Some(Destination {
-                            id: stops[slot].id(),
-                            slot,
-                            offset,
-                        });
-                    }
-                    None => {}
-                }
+                self.activation = Some(id);
+                return (index + 1, None);
             }
-        });
-        order
+            match focus_change(event) {
+                Some(FocusChange::Press(pos)) => {
+                    current = stops
+                        .iter()
+                        .position(|s| matches!(s, TabStop::Editor(_,rect) if rect.contains(pos)))
+                        .and_then(|i| isize::try_from(i).ok());
+                    editing |= current.is_some();
+                    // Clicking the button that Tab just focused keeps its focus.
+                    self.destination = self.destination.filter(|d| {
+                        stops.iter().any(|stop| match *stop {
+                            TabStop::Button(id, rect) => id == d.id && rect.contains(pos),
+                            TabStop::Editor(..) => false,
+                        })
+                    });
+                }
+                Some(FocusChange::Leave) => {
+                    current = None;
+                    self.destination = None;
+                }
+                Some(FocusChange::Tab { shift }) => {
+                    let Some(position) = current.as_mut() else {
+                        // With no known target, Tab belongs to the window.
+                        continue;
+                    };
+                    *position += if shift { -1 } else { 1 };
+                    let slot = (*position).clamp(0, end);
+                    let offset = *position - slot;
+                    let slot = usize::try_from(slot).expect("clamped to the group");
+                    let target = match stops[slot] {
+                        TabStop::Editor(id, _) if offset == 0 => Some(id),
+                        _ => None,
+                    };
+                    self.steps.push(Tab { index, target });
+                    self.destination = Some(Destination {
+                        id: stops[slot].id(),
+                        offset,
+                    });
+                }
+                None => editing |= is_edit(event) || matches!(event, Event::Ime(_)),
+            }
+        }
+        (events.len(), None)
     }
 
     // Hand Tab back to egui at each edge. Keep the pointer snapshot out

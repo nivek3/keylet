@@ -447,6 +447,14 @@ fn tab_sequence_expands_advanced_without_continuing() {
     draw(&mut app, &ctx, raw);
     assert_eq!(app.stage, Stage::Details);
     assert!(app.advanced_details);
+
+    // Both activations target Advanced, even as the next tab stop changes.
+    let mut raw = key_input(egui::Key::Tab, egui::Modifiers::SHIFT);
+    test_ui::press(&mut raw, egui::Key::Enter);
+    test_ui::press(&mut raw, egui::Key::Space);
+    draw(&mut app, &ctx, raw);
+    assert!(app.advanced_details);
+    assert_eq!(app.stage, Stage::Details);
 }
 
 #[test]
@@ -507,4 +515,51 @@ fn correcting_the_identifier_after_continue_requires_another_submission() {
     assert_eq!(app.stage, Stage::Details);
     assert_ne!(app.message, "");
     assert_eq!(app.expected.complete(), Ok(valid.as_str()));
+
+    // Successful navigation ends input for the outgoing form.
+    let mut raw = key_input(Key::Tab, Modifiers::NONE);
+    test_ui::press(&mut raw, Key::Enter);
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Backspace);
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.stage, Stage::Secrets);
+    assert_eq!(app.expected.complete(), Ok(valid.as_str()));
+}
+
+#[test]
+fn collapsing_advanced_keeps_path_edits_before_continue() {
+    use egui::{Key, Modifiers};
+    for (path, stage) in [
+        ("invalid", Stage::Details),
+        ("m/44'/60'/0'/0/5", Stage::Secrets),
+    ] {
+        let mut app = test_app();
+        app.start_wallet_setup(WalletSetup::Create);
+        app.name = "demo".into();
+        app.advanced_details = true;
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(
+            &mut raw,
+            test_ui::text_rect(&out, app.path.complete().unwrap()).right_center(),
+        );
+        draw(&mut app, &ctx, raw);
+
+        let mut raw = select_all_input();
+        raw.events.push(Event::Paste(path.into()));
+        for _ in 0..3 {
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+        }
+        for key in [Key::Enter, Key::Tab, Key::Enter] {
+            test_ui::press(&mut raw, key);
+        }
+        draw(&mut app, &ctx, raw);
+        assert!(!app.advanced_details);
+        assert_eq!(app.path.complete(), Ok(path));
+        assert_eq!(app.stage, stage);
+        assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
+    }
 }

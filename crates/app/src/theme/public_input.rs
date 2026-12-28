@@ -75,13 +75,13 @@ impl PublicInput {
         let id = ui.next_auto_id();
         let pass = ui.ctx().cumulative_pass_nr();
         // Only continue a draft seen in the preceding pass, or earlier
-        // in this pass after Submit. Presets and reloads replace drafts.
+        // in this pass after a button activation. Presets and reloads replace drafts.
         let Some(last) = self
             .last_shown
             .as_ref()
             .map(|shown| shown.tab)
             .filter(|last| {
-                let continuous = if tabs.start > 0 {
+                let continuous = if tabs.resume.is_some() {
                     last.pass == pass
                 } else {
                     last.pass + 1 == pass
@@ -91,7 +91,7 @@ impl PublicInput {
         else {
             return self.ordered(ui, id, tabs, EditorKind::Replacement);
         };
-        if tabs.start > 0 || !tabs.steps.is_empty() {
+        if tabs.resume.is_some() || !tabs.steps.is_empty() {
             return self.ordered(ui, id, tabs, EditorKind::Draft);
         }
         let (response, neighbor) = last.draw(ui, |ui, steps| {
@@ -213,8 +213,10 @@ impl TextBuffer for PublicInput {
 #[derive(Default, Clone, Copy)]
 pub(super) struct FieldEvents<'a> {
     steps: &'a [Tab],
-    start: usize,
-    after_submit: Option<&'a [Event]>,
+    grouped: bool,
+    resume: Option<Composition>,
+    following: &'a [Event],
+    next: Option<&'a std::cell::Cell<Composition>>,
 }
 
 struct Tab {
@@ -298,7 +300,7 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(ui: &Ui, id: Id, kind: EditorKind, resume: bool) -> Self {
+    fn new(ui: &Ui, id: Id, kind: EditorKind, resume: Option<Composition>) -> Self {
         let draft = (kind != EditorKind::Replacement).then_some(id);
         let composition = Composition::for_public_editor(ui.ctx(), draft, resume);
         Self {
@@ -345,11 +347,10 @@ impl Editor {
     fn show(
         self,
         ui: &mut Ui,
-        before_submit: bool,
+        next: Option<&std::cell::Cell<Composition>>,
         render: impl FnOnce(&mut Ui) -> egui::Response,
     ) -> egui::Response {
-        self.composition
-            .finish_public_editor(ui.ctx(), before_submit);
+        self.composition.finish_public_editor(ui.ctx(), next);
         let mut accepted = self.accepted.into_iter().peekable();
         super::route_ime(ui, |index, _| accepted.next_if_eq(&index).is_some(), render)
     }
@@ -372,37 +373,26 @@ fn segments(
     tabs: FieldEvents<'_>,
 ) -> Vec<Segment> {
     let events = &input.events;
-    // Disabled and Commit can straddle Submit in a single macOS batch.
-    // Inspect the tail for cancellation, but only edit up to Submit.
-    let following = |index: usize| {
-        events[index + 1..]
-            .iter()
-            .chain(tabs.after_submit.unwrap_or_default())
+    // Disabled and Commit can straddle an action in a single macOS batch.
+    let following = |index: usize| events[index + 1..].iter().chain(tabs.following);
+    // Only guarded forms filter clicks. On a split public form the
+    // current slice is complete, so never rescan earlier actions.
+    let raw = if tabs.grouped {
+        events
+    } else {
+        &input.raw.events
     };
-    let mut presses = input.raw.events.iter().filter_map(primary_press);
-    let multiple_presses = presses.clone().nth(1).is_some();
-    let mut start = tabs.start.min(events.len());
-    let mut tabs = tabs
-        .steps
-        .iter()
-        .skip_while(|tab| tab.index < tabs.start)
-        .peekable();
+    let mut presses = raw.iter().filter_map(primary_press);
+    let multiple_presses = tabs.resume.is_some() || presses.clone().nth(1).is_some();
+    let mut start = 0;
+    let mut tabs = tabs.steps.iter().peekable();
     let mut edits = Vec::new();
     let mut click: Option<Click> = None;
     let mut editing = false;
-    let mut pending = start > 0;
+    let mut pending = false;
     let mut keep_cursor = false;
 
-    // An earlier candidate can still commit after a preset or curve
-    // replaced the draft. Track the session without replaying those edits.
-    if editor.kind == EditorKind::Replacement {
-        for (index, event) in events[..start].iter().enumerate() {
-            if let Event::Ime(ime) = event {
-                editor.recipient(index, ime, false, following(index));
-            }
-        }
-    }
-    for (index, event) in events.iter().enumerate().skip(start) {
+    for (index, event) in events.iter().enumerate() {
         let press = primary_press(event);
         let find = find_shortcut(event);
         let (leave, hit) = match event {
@@ -603,7 +593,7 @@ fn ordered_editor(
     }
     let (outgoing, focus) = ui.memory(|m| {
         (
-            tabs.start == 0
+            tabs.resume.is_none()
                 && (m.had_focus_last_frame(id) || (tabs.steps.is_empty() && m.has_focus(id))),
             m.focused(),
         )
@@ -617,10 +607,10 @@ fn ordered_editor(
             m.has_focus(id)
         });
     let same_draft = kind != EditorKind::Replacement;
-    let mut editor = Editor::new(ui, id, kind, same_draft && tabs.start > 0);
+    let mut editor = Editor::new(ui, id, kind, tabs.resume);
     let edits = ui.input(|i| segments(i, &mut editor, outgoing && same_draft, tab_target, tabs));
-    editor.show(ui, tabs.after_submit.is_some(), |ui| {
-        if !same_draft && tabs.start == 0 {
+    editor.show(ui, tabs.next, |ui| {
+        if !same_draft && !tabs.grouped {
             return draw(ui, None);
         }
         apply_segments(ui, id, &edits, focus, draw)

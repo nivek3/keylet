@@ -62,45 +62,43 @@ pub(crate) enum Composition {
 struct PublicIme {
     pass: u64,
     incoming: Composition,
-    // A form may render once at Submit, then again on return to a field.
-    // Only the final draw can carry a candidate into the next pass.
-    submitted: Composition,
     outgoing: Composition,
 }
 
 impl Composition {
-    pub(crate) fn for_public_editor(ctx: &egui::Context, draft: Option<Id>, resume: bool) -> Self {
+    pub(crate) fn for_public_editor(
+        ctx: &egui::Context,
+        draft: Option<Id>,
+        resume: Option<Self>,
+    ) -> Self {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|data| {
             let state = data.get_temp_mut_or_default::<PublicIme>(Id::NULL);
             if state.pass != pass {
                 state.pass = pass;
                 state.incoming = state.outgoing;
-                state.submitted = Self::Discarded;
                 state.outgoing = Self::Discarded;
             }
-            let incoming = if resume {
-                state.submitted
-            } else {
-                state.incoming
-            };
-            match incoming {
+            match resume.unwrap_or(state.incoming) {
                 Self::Editing(owner) if Some(owner) != draft => Self::Discarded,
                 other => other,
             }
         })
     }
 
-    pub(crate) fn finish_public_editor(self, ctx: &egui::Context, before_submit: bool) {
+    pub(crate) fn finish_public_editor(
+        self,
+        ctx: &egui::Context,
+        next: Option<&std::cell::Cell<Self>>,
+    ) {
         if !matches!(self, Self::Discarded) {
-            ctx.data_mut(|data| {
-                let state = data.get_temp_mut_or_default::<PublicIme>(Id::NULL);
-                if before_submit {
-                    state.submitted = self;
-                } else {
-                    state.outgoing = self;
-                }
-            });
+            if let Some(next) = next {
+                next.set(self);
+            } else {
+                ctx.data_mut(|data| {
+                    data.get_temp_mut_or_default::<PublicIme>(Id::NULL).outgoing = self;
+                });
+            }
         }
     }
 

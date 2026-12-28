@@ -439,28 +439,23 @@ fn segments(
     let mut presses = raw.iter().filter_map(primary_press);
     let multiple_presses = tabs.resume.is_some() || presses.clone().nth(1).is_some();
     // Multiple presses in this pass already have ordered hit tests below.
-    let correction = editor.correction.filter(|_| !multiple_presses);
+    if multiple_presses {
+        editor.correction = None;
+    }
+    // Guarded forms replay the press only. When the press came in an
+    // earlier pass, a corrected double click selects the word on release.
+    let word = editor.correction.filter(|click| click.double);
     let mut start = 0;
     let mut tabs = tabs.steps.iter().peekable();
     let mut edits = Vec::new();
-    let mut click: Option<Click> = None;
+    let release_only = editor.correction.is_some() && !input.pointer.primary_pressed();
+    let mut click = word.filter(|_| release_only);
     let mut editing = false;
     let mut pending = false;
-    let mut keep_cursor = false;
+    // A previous control may have reclaimed focus in the pass with our press.
+    let mut keep_cursor = release_only && click.is_none();
 
     for (index, event) in events.iter().enumerate() {
-        if let Some(correction) = correction
-            && !keep_cursor
-            && primary_release(event) == Some(correction.pos)
-        {
-            if correction.double {
-                click = Some(correction);
-            } else {
-                // A press in a previous pass already placed the caret or Shift selection.
-                keep_cursor = click.is_none();
-            }
-            continue;
-        }
         let press = primary_press(event);
         let find = find_shortcut(event);
         let (leave, hit) = match event {
@@ -475,13 +470,8 @@ fn segments(
                     && click.is_some_and(|previous| {
                         !previous.shift && pos.distance(previous.pos) <= editor.max_click_dist
                     });
-                (
-                    Departure::Restore,
-                    editor
-                        .rect
-                        .contains(pos)
-                        .then_some(Click { pos, shift, double }),
-                )
+                let hit = word.unwrap_or(Click { pos, shift, double });
+                (Departure::Restore, editor.rect.contains(pos).then_some(hit))
             }
             _ if let Some((Key::Tab, modifiers)) = key_press(event) => (
                 if modifiers.shift {
@@ -558,7 +548,9 @@ fn segments(
         !input.pointer.primary_pressed()
             || !edits.is_empty()
             || (multiple_presses && !click.double)
-            || correction.is_some()
+            || editor.correction.is_some()
+            // The snapshot may still report the previous widget's release.
+            || (input.pointer.primary_released() && input.pointer.primary_down())
     });
     if (pending && (edits.is_empty() || focused)) || position.is_some() || keep_cursor {
         edits.push(Segment {
@@ -680,12 +672,21 @@ fn ordered_editor(
     let same_draft = kind != EditorKind::Replacement;
     let mut editor = Editor::new(ui, id, kind, tabs.resume);
     let edits = ui.input(|i| segments(i, &mut editor, outgoing && same_draft, tab_target, tabs));
-    editor.show(ui, tabs.next, |ui| {
+    // A later press may have moved focus away. Suppress the incorrect
+    // release even if there is no edit left to replay in this field.
+    let pointer = editor
+        .correction
+        .map(|_| ui.input_mut(|i| std::mem::take(&mut i.pointer)));
+    let response = editor.show(ui, tabs.next, |ui| {
         if !same_draft && !tabs.grouped {
             return draw(ui, None);
         }
         apply_segments(ui, id, &edits, focus, draw)
-    })
+    });
+    if let Some(pointer) = pointer {
+        ui.input_mut(|i| i.pointer = pointer);
+    }
+    response
 }
 
 fn apply_segments(

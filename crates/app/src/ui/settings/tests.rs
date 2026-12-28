@@ -283,19 +283,31 @@ fn clicking_a_preset_replaces_pending_edits_only_in_that_row() {
 
 #[test]
 fn clicking_after_a_preset_places_the_caret_in_the_new_duration() {
-    for (preset, minutes, node, signer) in [("1m", "1", 77, 19), ("15m", "15", 159, 88)] {
+    for (preset, minutes, via, node, signer) in [
+        ("1m", "1", None, 77, 19),
+        ("15m", "15", None, 159, 88),
+        ("15m", "15", Some("88"), 159, 88),
+    ] {
         let (mut form, out) = minute_form();
-        let mut click = |pos| {
-            let mut down = RawInput::default();
-            test_ui::pointer_down(&mut down, pos);
-            form.frame(down, |saved| assert_eq!(saved, None));
-            let mut up = RawInput::default();
-            test_ui::pointer_up(&mut up, pos);
-            form.frame(up, |saved| assert_eq!(saved, None));
+        let mut clicks = |positions: &[egui::Pos2]| {
+            let mut raw = RawInput::default();
+            for &pos in positions {
+                // Deliver the previous release with the next press.
+                test_ui::pointer_down(&mut raw, pos);
+                raw.predicted_dt = 0.095;
+                form.frame(take(&mut raw), |saved| assert_eq!(saved, None));
+                test_ui::pointer_up(&mut raw, pos);
+            }
+            form.frame(raw, |saved| assert_eq!(saved, None));
             form.frame(RawInput::default(), |saved| assert_eq!(saved, None))
         };
-        let out = click(test_ui::text_rect(&out, preset).center());
-        click(test_ui::text_rect(&out, minutes).right_center());
+        let out = clicks(&[test_ui::text_rect(&out, preset).center()]);
+        let field = test_ui::text_rect(&out, minutes).right_center();
+        if let Some(other) = via {
+            clicks(&[field, test_ui::text_rect(&out, other).right_center(), field]);
+        } else {
+            clicks(&[field]);
+        }
         let out = form.draw([Event::Text("9".into())]);
         let mut save = RawInput::default();
         test_ui::click(&mut save, test_ui::text_rect(&out, "Save").center());

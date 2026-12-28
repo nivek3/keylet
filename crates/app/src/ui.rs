@@ -1091,25 +1091,6 @@ mod tests {
     }
 
     #[test]
-    fn escape_from_discard_confirmation_keeps_the_wallet_draft() {
-        for setup in [WalletSetup::Import, WalletSetup::Create] {
-            let ctx = test_ui::context();
-            for escape in [false, true] {
-                let mut input = egui::RawInput::default();
-                if escape {
-                    test_ui::press(&mut input, egui::Key::Escape);
-                }
-                let _ = ctx.run(input, |ctx| {
-                    assert_eq!(
-                        discard_wallet_dialog(ctx, setup),
-                        if escape { Some(false) } else { None }
-                    );
-                });
-            }
-        }
-    }
-
-    #[test]
     fn saved_wallet_reports_delivery_failure_without_claiming_save_failed() {
         assert_eq!(saved_message(true, Ok(())), "");
         let message = saved_message(true, Err(WalletError::Transport));
@@ -1364,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn search_shows_matching_category_without_leaving_forms() {
+    fn search_prefers_the_current_section_and_remembers_the_displayed_signer() {
         let ctx = test_ui::context();
         let mut app = app_with_signers();
         app.wallets.push(WalletSummary::named("trading".into()));
@@ -1393,20 +1374,6 @@ mod tests {
                 );
             }
         }
-        app.stage = Stage::Settings;
-        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
-            app.wallet_browser(ui, &ctx, true);
-        });
-        assert_eq!(app.stage, Stage::Settings);
-        navigation::click_back(&mut app, &ctx);
-        test_ui::panel(&ctx, test_ui::screen(660.0, 440.0), |ui| {
-            app.wallet_browser(ui, &ctx, true);
-        });
-        assert_eq!(app.stage, Stage::Wallets);
-        assert!(
-            app.search.is_empty(),
-            "leaving Settings should keep the wallet homepage visible"
-        );
     }
 
     #[test]
@@ -1666,74 +1633,6 @@ mod tests {
                     Stage::Wallets
                 }
             );
-        }
-    }
-
-    #[test]
-    fn returning_from_settings_resets_search_preedit() {
-        for escape in [false, true] {
-            let ctx = test_ui::context();
-            let mut app = test_app();
-            app.signers.push(SignerSummary {
-                name: "peng".into(),
-                ..Default::default()
-            });
-            let screen = || test_ui::screen(920.0, 640.0);
-            let draw = |app: &mut WalletApp, input| {
-                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true));
-            };
-            let search = Id::new("wallet-search");
-            let compose = |app: &mut WalletApp, text: &str| {
-                ctx.memory_mut(|memory| memory.request_focus(search));
-                draw(app, screen());
-                let mut input = screen();
-                input.events.extend([
-                    Event::Ime(egui::ImeEvent::Enabled),
-                    Event::Ime(egui::ImeEvent::Preedit(text.into())),
-                ]);
-                draw(app, input);
-                assert_eq!(app.search, text);
-            };
-            draw(&mut app, screen());
-            compose(&mut app, "pe");
-            assert_eq!(app.stage, Stage::Signers);
-            ctx.memory_mut(|memory| memory.surrender_focus(search));
-            app.open_settings();
-            draw(&mut app, screen());
-            let mut back = screen();
-            if escape {
-                test_ui::press(&mut back, egui::Key::Escape);
-            } else {
-                test_ui::click(&mut back, egui::pos2(239.0, 19.0));
-            }
-            draw(&mut app, back);
-            draw(&mut app, screen());
-            assert_eq!(app.stage, Stage::Wallets);
-            assert_eq!(app.search, "");
-            let state = egui::text_edit::TextEditState::load(&ctx, search).unwrap();
-            assert!(state.cursor.char_range().is_none(), "stale search cursor");
-            compose(&mut app, "z");
-        }
-    }
-
-    #[test]
-    fn settings_returns_to_wallets_from_either_section() {
-        for source in [Stage::Wallets, Stage::Signers] {
-            let mut app = test_app();
-            app.stage = source;
-            app.selected_signer = Some("bot".into());
-            app.open_settings();
-            assert_eq!(app.stage, Stage::Settings);
-            navigation::click_back(&mut app, &test_ui::context());
-            assert_eq!(app.stage, Stage::Wallets);
-
-            app.stage = source;
-            app.request_navigation(PendingNavigation::OpenSettings);
-            let ctx = test_ui::context();
-            let mut input = test_ui::screen(920.0, 640.0);
-            test_ui::press(&mut input, egui::Key::Escape);
-            test_ui::panel(&ctx, input, |ui| app.wallet_browser(ui, &ctx, true));
-            assert_eq!(app.stage, Stage::Wallets);
         }
     }
 

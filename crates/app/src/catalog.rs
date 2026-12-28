@@ -155,7 +155,11 @@ impl<'a> JsonStore<'a> {
 
     fn write(&self, value: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| WalletError::Catalog)?;
-        if Self::oversized(&bytes) {
+        self.write_bytes(&bytes)
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if Self::oversized(bytes) {
             return Err(WalletError::Catalog);
         }
         let nonce = SystemTime::now()
@@ -172,7 +176,7 @@ impl<'a> JsonStore<'a> {
             .open(&temp)
             .map_err(|_| WalletError::Catalog)?;
         let result = (|| {
-            file.write_all(&bytes).map_err(|_| WalletError::Catalog)?;
+            file.write_all(bytes).map_err(|_| WalletError::Catalog)?;
             file.sync_all().map_err(|_| WalletError::Catalog)?;
             fs::rename(&temp, self.path).map_err(|_| WalletError::Catalog)
         })();
@@ -359,7 +363,15 @@ impl SignerCatalog {
     }
 
     pub fn load(&self) -> Result<Vec<SignerSummary>> {
-        Self::validate(self.store().read()?)
+        self.load_with_bytes().map(|(entries, _)| entries)
+    }
+
+    fn load_with_bytes(&self) -> Result<(Vec<SignerSummary>, Option<Vec<u8>>)> {
+        let Some(raw) = self.store().read_bytes()? else {
+            return Ok((Vec::new(), None));
+        };
+        let entries = serde_json::from_slice(&raw).map_err(|_| WalletError::Catalog)?;
+        Ok((Self::validate(entries)?, Some(raw)))
     }
 
     /// A malformed *other* row must not disable a healthy signer. Ambiguous
@@ -421,7 +433,7 @@ impl SignerCatalog {
         validate_name(name)?;
         let store = self.store();
         let revision = store.revision()?;
-        let Ok(mut existing) = self.load() else {
+        let Ok((mut existing, raw)) = self.load_with_bytes() else {
             // A healthy selection can still be confirmed. Never rewrite a broken file.
             let selected = self.selection(name)?;
             if store.revision()? != revision {
@@ -435,15 +447,19 @@ impl SignerCatalog {
         }
         let cached = existing.iter().find(|entry| entry.name == name);
         delete(cached)?;
-        if cached.is_none() {
-            return Ok(true);
-        }
         // The protected deletion is final even when cache maintenance fails.
         let Ok(_lock) = store.lock() else {
             return Ok(false);
         };
-        if store.revision() != Ok(revision) || self.load().as_ref() != Ok(&existing) {
+        if store.revision() != Ok(revision) || store.read_bytes().as_ref() != Ok(&raw) {
             return Ok(false);
+        }
+        // Even a cache miss must invalidate older syncs. Replace the file
+        // atomically without re-encoding unrelated entries.
+        if cached.is_none()
+            && let Some(bytes) = raw
+        {
+            return Ok(store.write_bytes(&bytes).is_ok());
         }
         existing.retain(|entry| entry.name != name);
         Ok(self.write(existing).is_ok())
@@ -1225,6 +1241,48 @@ mod tests {
         let no_cache = catalog.sync(|_| Ok(staged())).unwrap();
         assert_eq!(no_cache.entries[1].state, State::Unavailable);
         assert_eq!(catalog.load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn uncached_signer_deletion_invalidates_an_older_sync() {
+        for initial in [None, Some("[]"), Some(r#"[ { "name": "other" } ]"#)] {
+            let (_dir, catalog) = signer_fixture();
+            if let Some(raw) = initial {
+                fs::write(&catalog.path, raw).unwrap();
+            }
+            let before = catalog.load().unwrap();
+            let stale = catalog.sync(|_| {
+                let deleted = signer("a", 1);
+                let updated = catalog.remove_after("a", |cached| {
+                    assert_eq!(cached, None);
+                    Ok(())
+                });
+                assert_eq!(updated, Ok(true));
+                Ok(vec![deleted])
+            });
+            assert_eq!(stale, Err(WalletError::CatalogChanged));
+            assert_eq!(catalog.load().unwrap(), before);
+            if let Some(raw) = initial {
+                assert_eq!(fs::read_to_string(&catalog.path).unwrap(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn uncached_signer_deletion_warns_and_preserves_concurrent_writes() {
+        for name in ["a", "other"] {
+            let (_dir, catalog) = signer_fixture();
+            let replacement = signer(name, 2);
+            let updated = catalog.remove_after("a", |cached| {
+                assert_eq!(cached, None);
+                catalog.upsert(replacement.clone())
+            });
+            assert_eq!(updated, Ok(false));
+            assert_eq!(
+                catalog.selection(name).unwrap().unwrap().public_key,
+                replacement.public_key
+            );
+        }
     }
 
     #[test]

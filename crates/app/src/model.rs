@@ -402,6 +402,17 @@ impl WalletSeed {
             .map_err(derive_failure)
     }
 
+    pub fn refresh_address(
+        &self,
+        request: &KeyRequest,
+        remembered: &[SavedAccount],
+    ) -> Result<(String, WalletSummary)> {
+        let address = self.derive(request, None)?.address;
+        let mut summary = WalletSummary::from_seed(&request.name, self, remembered)?;
+        summary.remember(request.curve, &request.path, &address);
+        Ok((address, summary))
+    }
+
     pub fn derive(&self, request: &KeyRequest, expected: Option<&str>) -> Result<Derived> {
         request.validate()?;
         if let Some(expected) = expected {

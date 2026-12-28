@@ -386,9 +386,18 @@ impl TabOrder {
                     };
                     order.steps.push(Tab { index, target });
                     order.destination = Some(destination);
-                } else if current.is_some_and(|i| control(i).is_none()) && is_edit(event) {
-                    // An intervening edit ends an inferred round trip.
+                } else if matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    // Escape surrenders focus. Text and editing keys on a
+                    // neighboring control leave its place in the Tab order intact.
                     current = None;
+                    order.destination = None;
                 }
             }
         });

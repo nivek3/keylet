@@ -1,5 +1,6 @@
 use super::{
     Back, PendingNavigation, Sdk, Stage, WalletApp, WalletSetup,
+    accounts::{AccountSelection, AccountView},
     signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
@@ -279,20 +280,20 @@ impl WalletApp {
 
     // The toolbar renders before the detail page. Both must refer to the current
     // selection even on the frame when a filter changes the displayed wallet.
-    fn sync_account_view(&mut self) -> bool {
+    fn sync_account_view(&mut self) -> Option<&AccountView> {
         let Some(entry) = self.selected_entry() else {
-            self.account_view = super::accounts::AccountView::default();
-            return false;
+            self.account_view = AccountView::default();
+            return None;
         };
         if self.account_view.cached != *entry {
             let summary = entry.clone();
             self.account_view.set_cached(summary);
         }
-        true
+        Some(&self.account_view)
     }
 
     pub(super) fn wallet_detail(&mut self, ui: &mut egui::Ui) {
-        if !self.sync_account_view() {
+        if self.sync_account_view().is_none() {
             self.empty_state(ui, Stage::Wallets);
             return;
         }
@@ -429,14 +430,14 @@ impl WalletApp {
             }
         });
 
-        let can_snippet = match self.stage {
+        let show_code = match self.stage {
             Stage::Wallets => self.selected_entry().is_some(),
             Stage::Signers => self
                 .selected_signer_entry()
                 .is_some_and(|entry| entry.state != crate::model::record::State::Unavailable),
             _ => false,
         };
-        if can_snippet {
+        if show_code {
             let code = theme::code_button(ui);
             theme::focus_ring(ui, code.rect, code.has_focus());
             egui::Popup::menu(&code).show(|ui| self.snippet_menu(ui));
@@ -444,47 +445,49 @@ impl WalletApp {
     }
 
     fn snippet_menu(&mut self, ui: &mut egui::Ui) {
-        const COPY_ERROR: &str = "Unable to copy the snippet.";
+        fn sdk_buttons<T>(
+            ui: &mut egui::Ui,
+            selected: Option<&T>,
+            snippet: fn(&T, Sdk) -> String,
+        ) -> Option<(&'static str, String)> {
+            let enabled = selected.is_some();
+            for (sdk, title, label) in [
+                (Sdk::Node, "Copy Node.js Snippet", "Node.js snippet"),
+                (Sdk::Python, "Copy Python Snippet", "Python snippet"),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                    return Some((label, snippet(selected?, sdk)));
+                }
+            }
+            None
+        }
+
         ui.set_min_width(190.0);
-        let (enabled, signer) = match self.stage {
-            Stage::Wallets => (
-                self.sync_account_view() && self.account_view.can_snippet(),
-                None,
-            ),
+        let copy = match self.stage {
+            Stage::Wallets => {
+                let account = self
+                    .sync_account_view()
+                    .and_then(|view| view.selection().ok());
+                sdk_buttons(ui, account.as_ref(), AccountSelection::snippet)
+            }
             Stage::Signers => {
-                let examples = self.selected_signer_entry().and_then(SignerExamples::new);
-                if examples.is_none() {
+                let signer = self.selected_signer_entry().and_then(SignerExamples::new);
+                if signer.is_none() {
                     theme::hint(ui, "Verify this signer first.");
                 }
-                (examples.is_some(), examples)
+                sdk_buttons(ui, signer.as_ref(), SignerExamples::snippet).or_else(|| {
+                    let cli = egui::Button::new("Copy CLI Session Command");
+                    if !ui.add_enabled(signer.is_some(), cli).clicked() {
+                        return None;
+                    }
+                    let code = signer?.session_command(self.authentication.command_ttl());
+                    Some(("CLI command", code))
+                })
             }
             _ => return,
         };
-        for (sdk, title, label) in [
-            (Sdk::Node, "Copy Node.js Snippet", "Node.js snippet"),
-            (Sdk::Python, "Copy Python Snippet", "Python snippet"),
-        ] {
-            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
-                let code = if self.stage == Stage::Wallets {
-                    self.account_view.snippet(sdk)
-                } else {
-                    signer.as_ref().map(|examples| examples.snippet(sdk))
-                };
-                if let Some(code) = code {
-                    self.copy_public_text(label, &code, COPY_ERROR);
-                    ui.close();
-                    return;
-                }
-            }
-        }
-        if self.stage == Stage::Signers
-            && ui
-                .add_enabled(enabled, egui::Button::new("Copy CLI Session Command"))
-                .clicked()
-            && let Some(examples) = signer
-        {
-            let code = examples.session_command(self.authentication.command_ttl());
-            self.copy_public_text("CLI command", &code, COPY_ERROR);
+        if let Some((label, code)) = copy {
+            self.copy_public_text(label, &code, "Unable to copy the snippet.");
             ui.close();
         }
     }
@@ -1005,15 +1008,22 @@ mod tests {
             .into();
         let input = || test_ui::screen(300., 160.);
         let output = test_ui::panel(&ctx, input(), |ui| app.snippet_menu(ui));
+        assert!(!test_ui::labels(&output).any(|label| label == "Copy CLI Session Command"));
         let mut click = input();
         test_ui::click(
             &mut click,
             test_ui::text_rect(&output, "Copy Node.js Snippet").center(),
         );
         app.search = "beta".into();
-        test_ui::panel(&ctx, click, |ui| app.snippet_menu(ui));
+        test_ui::panel(&ctx, click.clone(), |ui| app.snippet_menu(ui));
         let code = app.clipboard.paste_text().unwrap();
         assert!(code.contains("name: 'beta'"));
+        assert_eq!(app.copied, Some("Node.js snippet"));
+
+        app.clipboard.copy("keep me").unwrap();
+        app.search = "missing".into();
+        test_ui::panel(&ctx, click, |ui| app.snippet_menu(ui));
+        assert_eq!(app.clipboard.paste_text().unwrap().as_str(), "keep me");
     }
 
     #[test]

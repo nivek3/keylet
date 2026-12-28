@@ -391,14 +391,14 @@ impl WalletApp {
         match target {
             PendingNavigation::SelectWallet(name) => {
                 self.return_to_wallets();
-                if !self.search.is_empty() && self.matching_wallet(&name).is_none() {
+                if !self.search.is_empty() && self.wallet_list().exact(&name).is_none() {
                     self.clear_search();
                 }
                 self.selected_wallet = Some(name);
             }
             PendingNavigation::SelectSigner(name) => {
                 self.return_to_wallets();
-                if !self.search.is_empty() && self.matching_signer(&name).is_none() {
+                if !self.search.is_empty() && self.signer_list().exact(&name).is_none() {
                     self.clear_search();
                 }
                 self.selected_signer = Some(name);
@@ -423,7 +423,7 @@ impl WalletApp {
 
     fn show_wallet_catalogs(&mut self) {
         // A signer-only filter would immediately redirect Settings back to Signers.
-        if self.stage == Stage::Settings && self.selected_entry().is_none() {
+        if self.stage == Stage::Settings && self.wallet_list().displayed().is_none() {
             self.clear_search();
         }
         self.return_to_wallets();
@@ -1389,7 +1389,7 @@ mod tests {
                 test_ui::text_rect(&out, "No Results");
             } else if stage == Stage::Signers {
                 assert_eq!(
-                    app.selected_signer_entry().map(|s| s.name.as_str()),
+                    app.signer_list().displayed().map(|s| s.name.as_str()),
                     Some("bot")
                 );
             }
@@ -1894,7 +1894,10 @@ mod tests {
         use crate::model::SignerOrigin;
 
         let mut app = test_app();
-        app.wallets = vec![WalletSummary::named("trading".into())];
+        // “bot” matches another wallet. Only a match on the source should keep the query.
+        app.wallets = ["bot", "trading"]
+            .map(|name| WalletSummary::named(name.into()))
+            .into();
         app.signers = vec![SignerSummary {
             state: crate::model::record::State::Cached,
             name: "bot".into(),
@@ -1906,27 +1909,22 @@ mod tests {
                 path: "m/44'/501'/0'/0'".into(),
             }),
         }];
-        app.search = "bot".into();
-        app.stage = Stage::Signers;
-        app.selected_signer = Some("bot".into());
+        for (query, retained) in [("bot", ""), (" TrAd ", " TrAd ")] {
+            app.search = query.into();
+            app.stage = Stage::Signers;
+            app.selected_signer = Some("bot".into());
+            app.selected_wallet = Some("bot".into());
 
-        click_signer_action(&mut app, &test_ui::context(), "Open");
+            click_signer_action(&mut app, &test_ui::context(), "Open");
 
-        assert_eq!(app.stage, Stage::Wallets);
-        assert_eq!(app.search, "");
-        assert_eq!(
-            app.selected_entry().map(|entry| entry.name.as_str()),
-            Some("trading")
-        );
-
-        // Selecting a matching wallet preserves an active search filter.
-        app.search = "trad".into();
-        app.select_wallet("trading".into());
-        assert_eq!(app.search, "trad");
-        assert_eq!(
-            app.selected_entry().map(|entry| entry.name.as_str()),
-            Some("trading")
-        );
+            assert_eq!(app.stage, Stage::Wallets);
+            assert_eq!(app.search, retained);
+            assert_eq!(app.selected_wallet.as_deref(), Some("trading"));
+            assert_eq!(
+                app.wallet_list().displayed().map(|w| w.name.as_str()),
+                Some("trading")
+            );
+        }
     }
 
     #[test]
@@ -1942,7 +1940,7 @@ mod tests {
         assert_eq!(app.stage, Stage::Signers);
         assert_eq!(app.search, "");
         assert_eq!(
-            app.selected_signer_entry().map(|entry| entry.name.as_str()),
+            app.signer_list().displayed().map(|s| s.name.as_str()),
             Some("alpha")
         );
     }

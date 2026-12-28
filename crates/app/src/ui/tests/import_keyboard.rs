@@ -373,6 +373,56 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     assert_eq!(app.import.passphrase.values()[0], passphrase);
 }
 
+fn phrase_paste_warning(out: &egui::FullOutput) -> bool {
+    labels(out).any(|label| label.starts_with("Paste failed. Paste the full phrase"))
+}
+
+#[test]
+fn typing_the_next_word_clears_a_failed_paste_across_frame_boundaries() {
+    for (split, last) in [(true, "junk"), (false, "junk"), (false, "junk ")] {
+        let (mut app, ctx) = import_app();
+        click_label(&mut app, &ctx, "01");
+        let prefix = WORDS.strip_suffix(" junk").unwrap();
+        import_frame(&mut app, &ctx, secret_text(prefix.into(), false));
+        app.import.mnemonic.paste(10, None).unwrap_err();
+        let failed = import_frame(&mut app, &ctx, screen());
+        assert!(phrase_paste_warning(&failed));
+        assert_eq!(app.import.ready(), Err(WalletError::Mnemonic));
+
+        let mut input = secret_text(" ".into(), false);
+        if split {
+            let out = import_frame(&mut app, &ctx, input);
+            assert_eq!(
+                ctx.memory(egui::Memory::focused),
+                Some(ImportPhrase::id(11))
+            );
+            assert!(phrase_paste_warning(&out));
+            assert_eq!(app.import.ready(), Err(WalletError::Mnemonic));
+            input = screen();
+        }
+        input.events.push(Event::Text(last.into()));
+        let out = import_frame(&mut app, &ctx, input);
+        assert_eq!(app.import.mnemonic.phrase().unwrap().as_str(), WORDS);
+        assert!(!phrase_paste_warning(&out));
+        assert_eq!(app.import.ready(), Ok(()));
+    }
+}
+
+#[test]
+fn filling_multiple_words_keeps_an_independent_passphrase_error() {
+    let (mut app, ctx) = import_app();
+    click_label(&mut app, &ctx, "01");
+    import_frame(&mut app, &ctx, secret_text("test".into(), false));
+    app.import.mnemonic.paste(0, None).unwrap_err();
+    app.import.passphrase.paste(&ctx, 0, None);
+
+    let out = import_frame(&mut app, &ctx, secret_text(" test junk".into(), false));
+    assert_eq!(app.import.mnemonic.words()[2].as_str(), "junk");
+    assert!(!phrase_paste_warning(&out));
+    assert_eq!(passphrase_errors(&out), [true, false]);
+    assert_eq!(app.import.ready(), Err(WalletError::Input));
+}
+
 #[test]
 fn fast_typing_splits_words_and_paste_replaces_only_the_focused_word() {
     let (mut app, ctx) = import_app();

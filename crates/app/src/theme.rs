@@ -1051,6 +1051,14 @@ pub(crate) fn with_ime_commits(
     ui: &mut Ui,
     edit: impl FnOnce(&mut Ui) -> egui::Response,
 ) -> egui::Response {
+    route_ime(ui, |_, ime| matches!(ime, egui::ImeEvent::Commit(_)), edit)
+}
+
+fn route_ime(
+    ui: &mut Ui,
+    mut accept: impl FnMut(usize, &egui::ImeEvent) -> bool,
+    edit: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
     use egui::{Event, ImeEvent};
 
     // egui can collapse a composition selection on focus changes and discard
@@ -1059,21 +1067,24 @@ pub(crate) fn with_ime_commits(
     let mut ime = Vec::new();
     ui.input_mut(|input| {
         for (index, event) in input.events.iter_mut().enumerate() {
-            let text = match event {
-                Event::Ime(ImeEvent::Commit(text)) => std::mem::take(text),
-                Event::Ime(_) => String::new(),
-                _ => continue,
+            let Event::Ime(update) = event else { continue };
+            let accepted = accept(index, update);
+            let text = match (accepted, update) {
+                (true, ImeEvent::Commit(text)) => std::mem::take(text),
+                (true, ImeEvent::Preedit(_)) => continue,
+                _ => String::new(),
             };
-            ime.push((index, std::mem::replace(event, Event::Text(text))));
+            ime.push((index, accepted, std::mem::replace(event, Event::Text(text))));
         }
     });
     let response = edit(ui);
     if !ime.is_empty() {
         ui.input_mut(|input| {
-            for (index, mut original) in ime {
+            for (index, accepted, mut original) in ime {
                 let slot = &mut input.events[index];
-                if let (Event::Ime(ImeEvent::Commit(commit)), Event::Text(text)) =
-                    (&mut original, &mut *slot)
+                if accepted
+                    && let (Event::Ime(ImeEvent::Commit(commit)), Event::Text(text)) =
+                        (&mut original, &mut *slot)
                 {
                     *commit = std::mem::take(text);
                 }

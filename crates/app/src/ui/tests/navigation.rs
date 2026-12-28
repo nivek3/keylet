@@ -384,6 +384,70 @@ fn signer_import_window(field: &str) -> (WalletApp, egui::Context) {
 }
 
 #[test]
+fn signer_name_keeps_its_selection_when_entering_import() {
+    use egui::{ImeEvent::*, Key, Modifiers};
+    for split in [false, true] {
+        let mut app = test_app();
+        app.start_new_signer();
+        app.signer_view.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = signer_frame(&mut app, &ctx, vec![]);
+        let mut input = egui::RawInput::default();
+        test_ui::click(&mut input, test_ui::text_rect(&out, "demo").right_center());
+        signer_frame(&mut app, &ctx, std::mem::take(&mut input.events));
+        signer_frame(
+            &mut app,
+            &ctx,
+            vec![
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("candidate".into())),
+            ],
+        );
+        test_ui::click(&mut input, test_ui::text_rect(&out, "Import Key").center());
+        if split {
+            signer_frame(&mut app, &ctx, std::mem::take(&mut input.events));
+        }
+        input
+            .events
+            .extend([Event::Ime(Disabled), Event::Ime(Commit("alpha".into()))]);
+        signer_frame(&mut app, &ctx, input.events);
+        assert_eq!(app.signer_view.name.complete(), Ok("alpha"));
+        assert_eq!(app.search, "");
+    }
+}
+
+#[test]
+fn find_accepts_the_first_search_edit_after_leaving_signer_import() {
+    use egui::{ImeEvent::*, Key, Modifiers};
+    let command = |key| test_ui::key_event(key, Modifiers::COMMAND);
+    for edit in [
+        vec![Event::Text("query".into())],
+        vec![
+            Event::Ime(Disabled),
+            Event::Ime(Commit("fixture".into())),
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("q".into())),
+            Event::Ime(Commit("query".into())),
+        ],
+    ] {
+        let (mut app, ctx) = signer_import_window("signer-import");
+        signer_frame(
+            &mut app,
+            &ctx,
+            vec![Event::Ime(Enabled), Event::Ime(Preedit("fixture".into()))],
+        );
+        signer_frame(&mut app, &ctx, vec![command(Key::N)]);
+        let mut events = vec![command(Key::F)];
+        events.extend(edit);
+        let out = signer_frame(&mut app, &ctx, events);
+        test_ui::text_rect(&out, "query");
+        assert_eq!(app.search, "query");
+        assert!(ctx.memory(|m| m.has_focus(Id::new("wallet-search"))));
+    }
+}
+
+#[test]
 fn leaving_signer_import_keeps_its_composition_out_of_search_and_history() {
     use egui::{
         ImeEvent::{Commit, Disabled, Enabled, Preedit},
@@ -617,4 +681,103 @@ fn tab_can_reach_the_new_clear_button_after_the_first_edit() {
         vec![test_ui::key_event(Key::Enter, Modifiers::NONE)],
     );
     assert_eq!(app.search, "");
+}
+
+#[test]
+fn leaving_wallet_details_discards_its_candidate_before_the_import_search_runs() {
+    use egui::{ImeEvent::*, Key, Modifiers};
+    let mut app = import_phrase::import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let screen = || test_ui::screen(960., 680.);
+    let page = app_frame(&mut app, &ctx, screen());
+    let mut click = screen();
+    test_ui::click(&mut click, test_ui::text_rect(&page, "demo").right_center());
+    app_frame(&mut app, &ctx, click);
+    let mut next = screen();
+    next.events
+        .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+    test_ui::click(&mut next, test_ui::text_rect(&page, "Continue").center());
+    app_frame(&mut app, &ctx, next);
+    assert_eq!(app.stage, Stage::Secrets);
+    let mut find = screen();
+    find.events.extend([
+        test_ui::key_event(Key::F, Modifiers::COMMAND),
+        Event::Ime(Disabled),
+        Event::Ime(Commit("old".into())),
+        Event::Text("query".into()),
+    ]);
+    app_frame(&mut app, &ctx, find);
+    assert_eq!(app.search, "query");
+}
+
+#[test]
+fn clearing_public_search_releases_the_next_direct_commit_to_wallet_name() {
+    use egui::{ImeEvent::*, Key, Modifiers};
+
+    for clear in [Some(Key::Escape), Some(Key::Backspace), None] {
+        let mut app = import_phrase::import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(960., 680.);
+        let cmd = |key| test_ui::key_event(key, Modifiers::COMMAND);
+        app_frame(&mut app, &ctx, screen());
+        let mut query = screen();
+        query.events.extend([
+            cmd(Key::F),
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("candidate".into())),
+        ]);
+        app_frame(&mut app, &ctx, query);
+        assert_eq!(app.search, "candidate");
+
+        let page = app_frame(&mut app, &ctx, screen());
+        let mut reset = screen();
+        if let Some(key) = clear {
+            if key == Key::Backspace {
+                reset.events.push(cmd(Key::A));
+            }
+            test_ui::press(&mut reset, key);
+        } else {
+            let bar = ctx
+                .read_response(Id::new("wallet-search-background"))
+                .unwrap()
+                .rect;
+            test_ui::click(&mut reset, bar.right_center() - egui::vec2(16., 0.));
+        }
+        app_frame(&mut app, &ctx, reset);
+        assert_eq!(app.search, "");
+
+        let mut edit = screen();
+        test_ui::click(&mut edit, test_ui::text_rect(&page, "demo").right_center());
+        edit.events
+            .extend([cmd(Key::A), Event::Ime(Commit("alpha".into()))]);
+        app_frame(&mut app, &ctx, edit);
+        assert_eq!(app.name.complete(), Ok("alpha"));
+        assert_eq!(app.search, "");
+    }
+}
+
+#[test]
+fn returning_from_the_search_clear_button_accepts_a_direct_commit() {
+    use egui::{ImeEvent::Commit, Key, Modifiers};
+    let mut app = import_phrase::import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let search = Id::new("wallet-search");
+    signer_frame(&mut app, &ctx, vec![]);
+    focus_signer_field(&mut app, &ctx, search);
+    signer_frame(&mut app, &ctx, vec![Event::Text("x".into())]);
+    signer_frame(
+        &mut app,
+        &ctx,
+        vec![test_ui::key_event(Key::Tab, Modifiers::SHIFT)],
+    );
+    signer_frame(
+        &mut app,
+        &ctx,
+        vec![
+            test_ui::key_event(Key::Tab, Modifiers::NONE),
+            Event::Ime(Commit("文".into())),
+        ],
+    );
+    assert!(ctx.memory(|m| m.has_focus(search)));
+    assert_eq!(app.search, "x文");
 }

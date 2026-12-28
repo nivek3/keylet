@@ -1,57 +1,12 @@
 use super::wallets::{FOCUS_SEARCH, SEARCH_BACKGROUND, SEARCH_ID};
+use crate::editor_events::{Composition, find_shortcut};
 use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
-
-pub(super) fn find_shortcut(event: &Event) -> bool {
-    matches!(event, Event::Key { key: Key::F, pressed: true, modifiers, .. }
-        if modifiers.matches_logically(egui::Modifiers::COMMAND))
-}
 
 struct Edit {
     index: usize,
     owner: Id,
     click: Option<egui::Vec2>,
     returning_tab: bool,
-}
-
-#[derive(Default)]
-enum Composition {
-    #[default]
-    Idle,
-    Editing(Id),
-    Discarded,
-}
-
-impl Composition {
-    fn recipient(&mut self, ime: &ImeEvent, target: Option<Id>, following: &[Event]) -> Option<Id> {
-        match ime {
-            ImeEvent::Enabled => *self = Self::Idle,
-            ImeEvent::Preedit(_) => {
-                if let Self::Idle = self
-                    && let Some(id) = target
-                {
-                    *self = Self::Editing(id);
-                }
-            }
-            ImeEvent::Disabled => {
-                // macOS can clear marked text before Commit. Shortcuts or
-                // pointer events in between don't start a new text edit.
-                let next = following.iter().find(|event| {
-                    matches!(event, Event::Ime(_) | Event::Text(_) | Event::Paste(_))
-                });
-                if !matches!(next, Some(Event::Ime(ImeEvent::Commit(_)))) {
-                    *self = Self::Idle;
-                }
-            }
-            ImeEvent::Commit(_) => {
-                return match std::mem::take(self) {
-                    Self::Editing(id) => Some(id),
-                    Self::Idle => target,
-                    Self::Discarded => None,
-                };
-            }
-        }
-        None
-    }
 }
 
 /// The current pass records indices into egui's raw events, never field
@@ -103,6 +58,7 @@ impl EditorInput {
             });
         let public = public.map(|(id, _)| id);
         let fields = private.chain(public).chain([search]);
+        self.composing.enter_form(ctx, fields.clone());
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.clone().any(|field| field == *id));
@@ -351,7 +307,7 @@ impl EditorInput {
         {
             events = following;
             if let Event::Ime(ime) = event {
-                composing.recipient(ime, None, events);
+                composing.recipient(ime, None, events.iter());
                 if !matches!(ime, ImeEvent::Enabled) {
                     *event = Event::Text(String::new());
                 }

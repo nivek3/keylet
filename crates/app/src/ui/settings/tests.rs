@@ -1101,3 +1101,173 @@ fn returning_to_the_field_after_save_edits_only_the_draft() {
         assert_eq!(auth.signer_minutes.complete(), Ok("5"));
     }
 }
+
+#[test]
+fn duration_composition_keeps_its_selection_when_the_other_row_gets_focus() {
+    use egui::{Event, ImeEvent::*, Key, Modifiers};
+
+    for (from, to, node, signer) in [("77", "88", 15, 885), ("88", "77", 775, 15)] {
+        for split in [false, true] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let form = draw(&mut auth, vec![]);
+            let mut input = test_ui::screen(460., 440.);
+            input.predicted_dt = 1.;
+            test_ui::click(&mut input, test_ui::text_rect(&form, from).right_center());
+            draw(&mut auth, std::mem::take(&mut input.events));
+            input.events.extend([
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("candidate".into())),
+            ]);
+            if split {
+                draw(&mut auth, std::mem::take(&mut input.events));
+            }
+            test_ui::click(&mut input, test_ui::text_rect(&form, to).right_center());
+            if split {
+                draw(&mut auth, std::mem::take(&mut input.events));
+            }
+            input.events.extend([
+                Event::Ime(Disabled),
+                Event::Ime(Commit("15".into())),
+                Event::Text("5".into()),
+            ]);
+            test_ui::click(&mut input, test_ui::text_rect(&form, "Save").center());
+            test_ui::padded_panel(&ctx, input, 16, |ui| {
+                assert_eq!(auth.show(ui, &store), Some(Ok(())));
+            });
+            assert_eq!(
+                store.writes.take(),
+                [("node", node * 60), ("signer", signer * 60)]
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_duration_commit_uses_the_initial_selection_only_on_the_original_draft() {
+    use egui::{Event, ImeEvent::*, Key, Modifiers};
+    for reload in [false, true] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let form = draw(&mut auth, vec![]);
+        let click = |auth: &mut AuthenticationReuse, label| {
+            let mut input = egui::RawInput::default();
+            test_ui::click(&mut input, test_ui::text_rect(&form, label).right_center());
+            draw(auth, input.events);
+        };
+        click(&mut auth, "77");
+        draw(
+            &mut auth,
+            vec![
+                test_ui::key_event(Key::ArrowLeft, Modifiers::SHIFT),
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("candidate".into())),
+            ],
+        );
+        click(&mut auth, "88");
+        if reload {
+            auth.open(&store);
+            draw(&mut auth, vec![]);
+        }
+        click(&mut auth, "77");
+        draw(&mut auth, vec![Event::Ime(Commit("3".into()))]);
+        auth.save(&store).unwrap();
+        let expected = if reload { 77 } else { 73 };
+        assert_eq!(
+            store.writes.take(),
+            [("node", expected * 60), ("signer", 5280)]
+        );
+    }
+}
+
+#[test]
+fn a_keyboard_preset_drops_only_the_previous_drafts_composition() {
+    use egui::{Event, ImeEvent::*, Key, Modifiers};
+    for fresh in [false, true] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").right_center());
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        raw.events.extend([
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("old".into())),
+            test_ui::key_event(Key::Tab, Modifiers::SHIFT),
+        ]);
+        test_ui::press(&mut raw, Key::Enter); // replace the draft with 5m
+        test_ui::press(&mut raw, Key::Tab);
+        raw.events
+            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        if fresh {
+            raw.events
+                .extend([Event::Ime(Enabled), Event::Ime(Preedit("new".into()))]);
+        }
+        raw.events
+            .extend([Event::Ime(Disabled), Event::Ime(Commit("3".into()))]);
+        draw(&mut auth, raw.events);
+        assert_eq!(
+            auth.signer_minutes.complete(),
+            Ok(if fresh { "3" } else { "5" })
+        );
+    }
+}
+
+#[test]
+fn returning_after_save_keeps_only_the_surviving_drafts_composition() {
+    use egui::{Event, ImeEvent::*, Key, Modifiers};
+    for (field, target, expected) in [("77", "88", "15"), ("88", "77", "77")] {
+        for delayed in [false, true] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let out = draw(&mut auth, vec![]);
+            let mut input = test_ui::screen(460., 440.);
+            test_ui::click(&mut input, test_ui::text_rect(&out, field).right_center());
+            draw(&mut auth, std::mem::take(&mut input.events));
+            input.events.extend([
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Ime(Enabled),
+                Event::Ime(Preedit("candidate".into())),
+            ]);
+            if !delayed {
+                input.events.push(Event::Ime(Disabled));
+            }
+            test_ui::click(&mut input, test_ui::text_rect(&out, "Save").center());
+            test_ui::click(&mut input, test_ui::text_rect(&out, target).right_center());
+            let commit = Event::Ime(Commit("15".into()));
+            if !delayed {
+                input.events.push(commit.clone());
+            }
+            test_ui::padded_panel(&ctx, input, 16, |ui| {
+                assert_eq!(auth.show(ui, &store), Some(Ok(())));
+            });
+            if delayed {
+                draw(&mut auth, vec![commit]);
+            }
+            assert_eq!(store.writes.take(), [("node", 4620), ("signer", 5280)]);
+            assert_eq!(
+                auth.node_minutes.complete(),
+                Ok(expected),
+                "{field} {delayed}"
+            );
+            assert_eq!(
+                auth.signer_minutes.complete(),
+                Ok("88"),
+                "{field} {delayed}"
+            );
+        }
+    }
+}

@@ -1,9 +1,10 @@
 use super::{
     ImportPhrase, Stage, WalletApp,
-    editor_input::{EditorInput, find_shortcut},
+    editor_input::EditorInput,
     passphrase::{PASSPHRASE_IDS, PassphraseDraft},
     phrase::set_cursor,
 };
+use crate::editor_events::find_shortcut;
 use crate::model::{Result, WalletError, WalletSetup};
 use eframe::egui::{self, Event, Id, Key};
 use std::collections::VecDeque;

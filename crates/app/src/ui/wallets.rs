@@ -596,7 +596,7 @@ impl WalletApp {
             reset_search_editor(ui.ctx());
         }
         let id = Id::new(SEARCH_ID);
-        self.prepare_signer_editor(ui, Some(id));
+        self.prepare_signer_editor(ui.ctx());
         if self.stage != Stage::NewSigner {
             self.signer_view.edits.finish_search(ui.ctx());
         }
@@ -712,7 +712,7 @@ impl WalletApp {
         }
         // A shortcut can remove the import field before search runs. Resolve
         // this pass against the outgoing form while it still owns its edits.
-        self.prepare_signer_editor(ui, None);
+        self.prepare_signer_editor(ctx);
         for (pressed, target) in [
             (settings, PendingNavigation::OpenSettings),
             (add_wallet, PendingNavigation::AddWallet),

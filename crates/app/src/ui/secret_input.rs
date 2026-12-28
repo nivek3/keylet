@@ -1,3 +1,4 @@
+use super::editor_input::EditorInput;
 use crate::{
     model::{MAX_SECRET_BYTES, Result, WalletError},
     theme,
@@ -81,34 +82,38 @@ impl TextBuffer for SecretInput {
     }
 }
 
-pub(super) fn secret_input_field(
-    ui: &mut Ui,
-    label: &str,
-    id: &str,
-    value: &mut dyn TextBuffer,
-) -> Response {
-    // Even within one frame, undo can restore a prefix without its incomplete flag.
-    let field_id = Id::new(id);
-    let mut state = TextEdit::load_state(ui.ctx(), field_id).unwrap_or_default();
-    state.set_undoer(Undoer::with_settings(Settings {
-        max_undos: 0,
-        ..Settings::default()
-    }));
-    state.store(ui.ctx(), field_id);
+impl EditorInput {
+    pub(super) fn secret_field(
+        &self,
+        ui: &mut Ui,
+        id: Id,
+        label: &str,
+        value: &mut dyn TextBuffer,
+    ) -> Response {
+        self.show(ui, id, |ui| {
+            // Even within one frame, undo can restore a prefix without its incomplete flag.
+            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.set_undoer(Undoer::with_settings(Settings {
+                max_undos: 0,
+                ..Settings::default()
+            }));
+            state.store(ui.ctx(), id);
 
-    theme::with_ime_commits(ui, |ui| {
-        let label = theme::label(ui, label);
-        let field = theme::input_frame_ui(ui).show(ui, |ui| {
-            // SecretInput must see the entire insertion before egui can truncate it.
-            let edit = TextEdit::singleline(value)
-                .id(field_id)
-                .margin(egui::Margin::ZERO)
-                .char_limit(usize::MAX);
-            show_secret_edit(ui, edit)
-        });
-        theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
-        field.inner.labelled_by(label.id)
-    })
+            theme::with_ime_commits(ui, |ui| {
+                let label = theme::label(ui, label);
+                let field = theme::input_frame_ui(ui).show(ui, |ui| {
+                    // SecretInput must see the entire insertion before egui can truncate it.
+                    let edit = TextEdit::singleline(value)
+                        .id(id)
+                        .margin(egui::Margin::ZERO)
+                        .char_limit(usize::MAX);
+                    show_secret_edit(ui, edit)
+                });
+                theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
+                field.inner.labelled_by(label.id)
+            })
+        })
+    }
 }
 
 pub(super) fn show_secret_edit(ui: &mut Ui, edit: TextEdit<'_>) -> Response {

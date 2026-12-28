@@ -1,9 +1,7 @@
 use super::{
     WalletApp,
     editor_input::EditorInput,
-    secret_input::{
-        SecretInput, secret_input_field, set_cursor, show_secret_edit, track_secret_edit,
-    },
+    secret_input::{SecretInput, set_cursor, show_secret_edit, track_secret_edit},
 };
 use crate::{
     macos::Clipboard,
@@ -95,15 +93,12 @@ pub(super) fn backup_fields(
             for (position, index) in confirmation.order.into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.set_width(width);
-                    let id = BackupConfirmation::field_name(index);
-                    edits.show(ui, Id::new(&id), |ui| {
-                        secret_input_field(
-                            ui,
-                            &format!("{:02}", index + 1),
-                            &id,
-                            &mut *confirmation.words[index],
-                        )
-                    });
+                    edits.secret_field(
+                        ui,
+                        Id::new(BackupConfirmation::field_name(index)),
+                        &format!("{:02}", index + 1),
+                        &mut *confirmation.words[index],
+                    );
                 });
                 if position % 3 == 2 {
                     ui.end_row();

@@ -527,12 +527,7 @@ impl WalletApp {
     }
 
     fn sidebar_toggle(&mut self, ui: &mut egui::Ui) {
-        let label = if self.sidebar_visible {
-            "Hide sidebar"
-        } else {
-            "Show sidebar"
-        };
-        if theme::navigation_button(ui, label, Some(self.sidebar_visible)).clicked() {
+        if theme::sidebar_button(ui, self.sidebar_visible).clicked() {
             self.sidebar_visible = !self.sidebar_visible;
         }
     }
@@ -550,7 +545,7 @@ impl WalletApp {
                 }
             }
             if let Some(destination) = self.stage.back_destination(Back::Toolbar)
-                && theme::navigation_button(ui, "Back", None).clicked()
+                && theme::back_button(ui).clicked()
             {
                 self.navigate_back(destination);
             }

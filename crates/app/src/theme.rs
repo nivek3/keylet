@@ -353,7 +353,12 @@ pub fn medium_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 
-fn button(ui: &mut Ui, label: &str, tone: Tone) -> egui::Response {
+fn filled_button(
+    ui: &mut Ui,
+    tone: Tone,
+    radius: u8,
+    draw: impl FnOnce(&mut Ui, Color32) -> egui::Response,
+) -> egui::Response {
     let p = palette(ui);
     let (fills, ink) = match tone {
         Tone::Primary => ([p.accent, p.accent_hover, p.accent_pressed], p.accent_ink),
@@ -371,22 +376,28 @@ fn button(ui: &mut Ui, label: &str, tone: Tone) -> egui::Response {
                 // macOS alert buttons: filled, borderless, softly rounded.
                 visual.weak_bg_fill = fill;
                 visual.bg_stroke = Stroke::NONE;
-                visual.corner_radius = 8.into();
+                visual.corner_radius = radius.into();
                 visual.expansion = 0.0;
             }
-            ui.spacing_mut().button_padding.x = 16.0;
-            ui.add(
-                egui::Button::new((
-                    egui::Atom::grow(),
-                    RichText::new(label).font(medium_font(13.0)).color(ink),
-                    egui::Atom::grow(),
-                ))
-                .min_size(egui::vec2(80.0, 32.0)),
-            )
+            draw(ui, ink)
         })
         .inner;
     focus_ring(ui, response.rect, response.has_focus());
     response
+}
+
+fn button(ui: &mut Ui, label: &str, tone: Tone) -> egui::Response {
+    filled_button(ui, tone, 8, |ui, ink| {
+        ui.spacing_mut().button_padding.x = 16.0;
+        ui.add(
+            egui::Button::new((
+                egui::Atom::grow(),
+                RichText::new(label).font(medium_font(13.0)).color(ink),
+                egui::Atom::grow(),
+            ))
+            .min_size(egui::vec2(80.0, 32.0)),
+        )
+    })
 }
 
 pub fn primary(ui: &mut Ui, label: &str) -> egui::Response {
@@ -394,29 +405,14 @@ pub fn primary(ui: &mut Ui, label: &str) -> egui::Response {
 }
 
 pub fn secondary_compact(ui: &mut Ui, label: &str) -> egui::Response {
-    let p = palette(ui);
-    let response = ui
-        .scope(|ui| {
-            let widgets = &mut ui.visuals_mut().widgets;
-            for (visual, fill) in [
-                (&mut widgets.inactive, p.secondary),
-                (&mut widgets.hovered, p.secondary_hover),
-                (&mut widgets.active, p.secondary_pressed),
-            ] {
-                visual.weak_bg_fill = fill;
-                visual.bg_stroke = Stroke::NONE;
-                visual.corner_radius = 7.into();
-                visual.expansion = 0.0;
-            }
-            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-            ui.add(
-                egui::Button::new(RichText::new(label).font(medium_font(12.0)).color(p.ink))
-                    .min_size(egui::vec2(0.0, 26.0)),
-            )
-        })
-        .inner;
-    focus_ring(ui, response.rect, response.has_focus());
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    filled_button(ui, Tone::Secondary, 7, |ui, ink| {
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+        ui.add(
+            egui::Button::new(RichText::new(label).font(medium_font(12.0)).color(ink))
+                .min_size(egui::vec2(0.0, 26.0)),
+        )
+    })
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// macOS-style segmented control shared across curve, appearance, and setup selectors.
@@ -659,6 +655,36 @@ pub fn section_with_trailing<R>(ui: &mut Ui, text: &str, trailing: impl FnOnce(&
     inner
 }
 
+fn row_area(ui: &mut Ui, height: f32, interactive: bool) -> (egui::Rect, egui::Response) {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let size = egui::vec2(ui.available_width(), height + 2.0 * ROW_PADDING.y);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let p = palette(ui);
+    if interactive && response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect.shrink(3.0), 7, p.active_overlay);
+    } else if interactive && response.hovered() {
+        ui.painter().rect_filled(rect.shrink(3.0), 7, p.hover);
+    }
+    (rect, response)
+}
+
+fn row_button(
+    ui: &Ui,
+    rect: egui::Rect,
+    response: egui::Response,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    focus_ring(ui, rect.shrink(1.0), response.has_focus());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// macOS System Settings disclosure row with an optional right-side value and `›` chevron.
 pub fn disclosure_row(
     ui: &mut Ui,
@@ -667,15 +693,8 @@ pub fn disclosure_row(
     accent_label: bool,
 ) -> egui::Response {
     let p = palette(ui);
-    let width = ui.available_width();
-    let height = 18.0 + 2.0 * ROW_PADDING.y;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let (rect, response) = row_area(ui, 18.0, true);
     let painter = ui.painter();
-    if response.is_pointer_button_down_on() {
-        painter.rect_filled(rect.shrink(3.0), 7, p.active_overlay);
-    } else if response.hovered() {
-        painter.rect_filled(rect.shrink(3.0), 7, p.hover);
-    }
     let label_color = if accent_label { p.accent_text } else { p.ink };
     painter.text(
         egui::pos2(rect.left() + ROW_PADDING.x, rect.center().y),
@@ -704,9 +723,7 @@ pub fn disclosure_row(
             p.muted,
         );
     }
-    focus_ring(ui, rect.shrink(1.0), response.has_focus());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    row_button(ui, rect, response, label, true)
 }
 
 /// The icon tile for creating or importing, shared by the choice cards and alerts.
@@ -1501,19 +1518,9 @@ fn draw_field_row(
         .map_or(caption.size().y, |row| row.height());
     let line = first_line.max(caption.size().y).max(18.0);
     let value_offset = (line - first_line) / 2.0;
-    let height = (value_offset + value.size().y).max(line) + 2.0 * ROW_PADDING.y;
-    let sense = if interactive {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let height = (value_offset + value.size().y).max(line);
+    let (rect, response) = row_area(ui, height, interactive);
     let painter = ui.painter();
-    if interactive && response.is_pointer_button_down_on() {
-        painter.rect_filled(rect.shrink(3.0), 7, p.active_overlay);
-    } else if interactive && response.hovered() {
-        painter.rect_filled(rect.shrink(3.0), 7, p.hover);
-    }
     let top = rect.top() + ROW_PADDING.y;
     let caption_y = top + (line - caption.size().y) / 2.0;
     painter.galley(
@@ -1547,9 +1554,7 @@ fn draw_field_row(
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
         return response;
     }
-    focus_ring(ui, rect.shrink(1.0), response.has_focus());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    row_button(ui, rect, response, label, true)
 }
 
 /// A cached address stays abbreviated until that exact address has been copied.
@@ -1569,36 +1574,20 @@ pub fn address_row(ui: &mut Ui, label: &str, address: &str, copied: bool) -> egu
 /// A full-width text action row, like "Delete Password" in Passwords.
 pub fn destructive_row(ui: &mut Ui, label: &str) -> egui::Response {
     let p = palette(ui);
-    let width = ui.available_width();
-    let sense = if ui.is_enabled() {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 18.0 + 2.0 * ROW_PADDING.y), sense);
-    if ui.is_enabled() && response.is_pointer_button_down_on() {
-        ui.painter()
-            .rect_filled(rect.shrink(3.0), 7, p.active_overlay);
-    } else if response.hovered() && ui.is_enabled() {
-        ui.painter().rect_filled(rect.shrink(3.0), 7, p.hover);
-    }
+    let enabled = ui.is_enabled();
+    let (rect, response) = row_area(ui, 18.0, enabled);
     ui.painter().text(
         egui::pos2(rect.left() + ROW_PADDING.x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        if ui.is_enabled() {
+        if enabled {
             p.danger_ink
         } else {
             p.danger_ink.gamma_multiply(0.45)
         },
     );
-    focus_ring(ui, rect.shrink(1.0), response.has_focus());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    row_button(ui, rect, response, label, enabled)
 }
 
 /// Caption column on the left and a control on the right, aligned with `field_row`.
@@ -1636,7 +1625,11 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
         .inner
 }
 
-fn toolbar_button(ui: &mut Ui) -> egui::Response {
+fn toolbar_button(
+    ui: &mut Ui,
+    label: &str,
+    paint: impl FnOnce(&Ui, egui::Pos2, Stroke),
+) -> egui::Response {
     let p = palette(ui);
     let response = ui
         .scope(|ui| {
@@ -1654,10 +1647,11 @@ fn toolbar_button(ui: &mut Ui) -> egui::Response {
         })
         .inner;
     focus_ring(ui, response.rect, response.has_focus());
-    response
-}
-
-fn labeled(ui: &Ui, response: egui::Response, label: &str) -> egui::Response {
+    paint(
+        ui,
+        response.rect.center(),
+        Stroke::new(TOOLBAR_STROKE, p.sidebar_ink),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
@@ -1665,51 +1659,38 @@ fn labeled(ui: &Ui, response: egui::Response, label: &str) -> egui::Response {
 }
 
 pub fn add_button(ui: &mut Ui) -> egui::Response {
-    let p = palette(ui);
-    let response = toolbar_button(ui);
-    let center = response.rect.center();
-    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
-    ui.painter().line_segment(
-        [center - egui::vec2(6.5, 0.0), center + egui::vec2(6.5, 0.0)],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [center - egui::vec2(0.0, 6.5), center + egui::vec2(0.0, 6.5)],
-        stroke,
-    );
-    labeled(ui, response, "Add wallet or signer")
+    toolbar_button(ui, "Add wallet or signer", |ui, center, stroke| {
+        for offset in [egui::vec2(6.5, 0.0), egui::vec2(0.0, 6.5)] {
+            ui.painter()
+                .line_segment([center - offset, center + offset], stroke);
+        }
+    })
 }
 
 /// Quiet `</>` toolbar icon for copying Node.js / Python / CLI snippets.
 pub fn code_button(ui: &mut Ui) -> egui::Response {
-    let p = palette(ui);
-    let response = toolbar_button(ui);
-    let center = response.rect.center();
-    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
-    for side in [-1.0, 1.0] {
-        ui.painter().line(
-            vec![
-                center + egui::vec2(side * 3.0, -4.5),
-                center + egui::vec2(side * 7.0, 0.0),
-                center + egui::vec2(side * 3.0, 4.5),
-            ],
-            stroke,
-        );
-    }
-    labeled(ui, response, "Copy SDK snippet")
+    toolbar_button(ui, "Copy SDK snippet", |ui, center, stroke| {
+        for side in [-1.0, 1.0] {
+            ui.painter().line(
+                vec![
+                    center + egui::vec2(side * 3.0, -4.5),
+                    center + egui::vec2(side * 7.0, 0.0),
+                    center + egui::vec2(side * 3.0, 4.5),
+                ],
+                stroke,
+            );
+        }
+    })
 }
 
 pub fn more_button(ui: &mut Ui) -> egui::Response {
-    let p = palette(ui);
-    let response = toolbar_button(ui);
-    let center = response.rect.center();
-    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
-    ui.painter().circle_stroke(center, 8.0, stroke);
-    for x in [-3.75, 0.0, 3.75] {
-        ui.painter()
-            .circle_filled(center + egui::vec2(x, 0.0), 1.3, p.sidebar_ink);
-    }
-    labeled(ui, response, "More actions")
+    toolbar_button(ui, "More actions", |ui, center, stroke| {
+        ui.painter().circle_stroke(center, 8.0, stroke);
+        for x in [-3.75, 0.0, 3.75] {
+            ui.painter()
+                .circle_filled(center + egui::vec2(x, 0.0), 1.3, stroke.color);
+        }
+    })
 }
 
 /// Compact circular `×` clear button inside the macOS search bar.
@@ -1750,17 +1731,11 @@ pub fn search_icon(ui: &mut Ui) {
 }
 
 pub fn search_button(ui: &mut Ui) -> egui::Response {
-    let p = palette(ui);
-    let response = toolbar_button(ui);
-    paint_search_icon(
-        ui,
-        egui::Rect::from_center_size(
-            response.rect.center() + egui::vec2(1.0, 1.0),
-            egui::vec2(16.0, 16.0),
-        ),
-        p.sidebar_ink,
-    );
-    labeled(ui, response, "Search")
+    toolbar_button(ui, "Search", |ui, center, stroke| {
+        let rect =
+            egui::Rect::from_center_size(center + egui::vec2(1.0, 1.0), egui::Vec2::splat(16.0));
+        paint_search_icon(ui, rect, stroke.color);
+    })
 }
 
 fn paint_search_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
@@ -1776,13 +1751,15 @@ fn paint_search_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
     );
 }
 
-pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egui::Response {
-    let p = palette(ui);
-    let response = toolbar_button(ui);
-    let stroke = Stroke::new(TOOLBAR_STROKE, p.sidebar_ink);
-    let painter = ui.painter();
-    if sidebar.is_some() {
-        let rect = egui::Rect::from_center_size(response.rect.center(), egui::vec2(19.0, 15.0));
+pub fn sidebar_button(ui: &mut Ui, visible: bool) -> egui::Response {
+    let label = if visible {
+        "Hide sidebar"
+    } else {
+        "Show sidebar"
+    };
+    toolbar_button(ui, label, |ui, center, stroke| {
+        let painter = ui.painter();
+        let rect = egui::Rect::from_center_size(center, egui::vec2(19.0, 15.0));
         painter.rect_stroke(rect, 3.5, stroke, egui::StrokeKind::Inside);
         painter.line_segment(
             [
@@ -1791,18 +1768,22 @@ pub fn navigation_button(ui: &mut Ui, label: &str, sidebar: Option<bool>) -> egu
             ],
             stroke,
         );
-    } else {
+    })
+}
+
+pub fn back_button(ui: &mut Ui) -> egui::Response {
+    toolbar_button(ui, "Back", |ui, center, stroke| {
         let tint = if ui.is_enabled() {
-            p.sidebar_ink
+            stroke.color
         } else {
-            p.muted.gamma_multiply(0.5)
+            palette(ui).muted.gamma_multiply(0.5)
         };
         let stroke = Stroke::new(1.8_f32, tint);
-        let left = egui::pos2(response.rect.center().x - 3.0, response.rect.center().y);
+        let painter = ui.painter();
+        let left = center - egui::vec2(3.0, 0.0);
         painter.line_segment([left, left + egui::vec2(6.0, -6.0)], stroke);
         painter.line_segment([left, left + egui::vec2(6.0, 6.0)], stroke);
-    }
-    labeled(ui, response, label)
+    })
 }
 
 fn initial(name: &str) -> String {

@@ -60,7 +60,7 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
 struct PendingDeletion {
     target: SignerSummary,
     confirmed: bool,
-    cancel_press: Option<egui::Pos2>,
+    button_press: Option<egui::Pos2>,
 }
 
 fn deletion_key(target: &SignerSummary) -> Option<&str> {
@@ -437,7 +437,7 @@ impl WalletApp {
                 self.signer_view.deletion = Some(PendingDeletion {
                     target: entry,
                     confirmed: false,
-                    cancel_press: None,
+                    button_press: None,
                 });
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
@@ -756,21 +756,26 @@ impl WalletApp {
             "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
         );
         let check_label = "I have verified the public key and understand deletion is permanent.";
-        let clicks = theme::alert(
+        let Some(action) = theme::alert(
             ui,
             |ui| theme::signer_alert_icon(ui, Some(p.danger)),
             &title,
             &body,
             |ui| {
                 ui.checkbox(&mut pending.confirmed, check_label);
-                theme::destructive_buttons(ui, "Cancel", "Delete", focused && pending.confirmed)
+                theme::signer_delete_buttons(
+                    ui,
+                    focused && pending.confirmed,
+                    &mut pending.button_press,
+                )
             },
-        );
-        if clicks.cancelled(ui, &mut pending.cancel_press) {
+        ) else {
+            return;
+        };
+        if action == theme::DeleteAction::Cancel {
             self.signer_view.deletion = None;
             self.stage = Stage::Signers;
-        } else if clicks.default
-            && focused
+        } else if focused
             && pending.confirmed
             && let Some(PendingDeletion { target, .. }) = self.signer_view.deletion.take()
         {
@@ -832,7 +837,7 @@ mod tests {
             app.signer_view.deletion = Some(PendingDeletion {
                 target: app.signers.remove(0),
                 confirmed: true,
-                cancel_press: None,
+                button_press: None,
             });
             test_ui::panel(&ctx, test_ui::screen(560., 560.), |ui| {
                 app.show_delete_signer(ui, true);

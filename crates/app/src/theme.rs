@@ -879,7 +879,7 @@ impl<'a> Action<'a> {
 // earlier button press, require a matching release on the same layer
 // and reject drags even if they end back inside the button.
 fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Option<usize> {
-    if !ui.input(|i| i.pointer.primary_pressed())
+    if (previous.is_none() && !ui.input(|i| i.pointer.primary_pressed()))
         || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
     {
         return None;
@@ -921,35 +921,9 @@ fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Opt
 
 pub struct ButtonClicks {
     default_button: egui::Response,
-    secondary_hit: Option<(egui::Rect, bool)>,
     pub default: bool,
     pub secondary: bool,
     pub leading: bool,
-}
-
-impl ButtonClicks {
-    /// Give Cancel priority even if a later click on the default button hid it.
-    pub fn cancelled(&self, ui: &Ui, press: &mut Option<egui::Pos2>) -> bool {
-        let previous = press.take();
-        let Some((rect, held)) = self.secondary_hit else {
-            return self.secondary;
-        };
-        // A release and the next click can share a frame. Only carry a press
-        // while egui still considers it a possible click on this button.
-        if held {
-            *press = ui.input(|input| {
-                let pointer = &input.pointer;
-                pointer.press_origin().filter(|&pos| {
-                    (pointer.primary_pressed() || previous == Some(pos))
-                        && pointer.primary_down()
-                        && pointer.has_pointer()
-                        && pointer.could_any_button_be_click()
-                        && rect.contains(pos)
-                })
-            });
-        }
-        self.secondary || primary_click(ui, rect, previous).is_some()
-    }
 }
 
 /// Draw the optional leading action first, then the default and secondary buttons
@@ -960,6 +934,21 @@ pub fn button_bar(
     secondary: Option<&str>,
     default: Action<'_>,
 ) -> ButtonClicks {
+    let (leading, default_button, secondary) = button_responses(ui, leading, secondary, default);
+    ButtonClicks {
+        default: default_button.clicked(),
+        default_button,
+        secondary: secondary.is_some_and(|button| button.clicked()),
+        leading,
+    }
+}
+
+fn button_responses(
+    ui: &mut Ui,
+    leading: Option<Action<'_>>,
+    secondary: Option<&str>,
+    default: Action<'_>,
+) -> (bool, egui::Response, Option<egui::Response>) {
     let draw = |ui: &mut Ui, action: Action<'_>| {
         ui.add_enabled_ui(action.enabled, |ui| button(ui, action.label, action.tone))
             .inner
@@ -969,15 +958,7 @@ pub fn button_bar(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let response = draw(ui, default);
             let secondary = secondary.map(|label| draw(ui, Action::secondary(label)));
-            ButtonClicks {
-                default: response.clicked(),
-                default_button: response,
-                secondary: secondary.as_ref().is_some_and(egui::Response::clicked),
-                secondary_hit: secondary
-                    .filter(egui::Response::enabled)
-                    .map(|button| (button.interact_rect, button.is_pointer_button_down_on())),
-                leading,
-            }
+            (leading, response, secondary)
         })
         .inner
     })
@@ -1274,6 +1255,64 @@ pub fn destructive_buttons(
         Some(secondary),
         Action::danger(default).enabled(enabled),
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteAction {
+    Cancel,
+    Delete,
+}
+
+pub fn signer_delete_buttons(
+    ui: &mut Ui,
+    enabled: bool,
+    press: &mut Option<egui::Pos2>,
+) -> Option<DeleteAction> {
+    ui.add_space(8.0);
+    let (_, delete, cancel) = button_responses(
+        ui,
+        None,
+        Some("Cancel"),
+        Action::danger("Delete").enabled(enabled),
+    );
+    let cancel = cancel?;
+    let previous = press.take();
+    // A release and the next click can share a frame. Carry a held press
+    // only while egui considers it a potential click on one of these buttons.
+    if let Some(held) = [&cancel, &delete]
+        .into_iter()
+        .find(|b| b.enabled() && b.is_pointer_button_down_on())
+    {
+        *press = ui.input(|input| {
+            let pointer = &input.pointer;
+            pointer.press_origin().filter(|&pos| {
+                (pointer.primary_pressed() || previous == Some(pos))
+                    && pointer.primary_down()
+                    && pointer.has_pointer()
+                    && pointer.could_any_button_be_click()
+                    && held.interact_rect.contains(pos)
+            })
+        });
+    }
+
+    // egui hit-tests at the final pointer position. Recover an earlier Cancel,
+    // but never turn raw pointer events alone into a destructive action.
+    let pointer_click =
+        |button: &egui::Response| primary_click(ui, button.interact_rect, previous).is_some();
+    if cancel.enabled()
+        && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
+            || pointer_click(&cancel))
+    {
+        Some(DeleteAction::Cancel)
+    } else if enabled
+        && delete.clicked()
+        && (!delete.clicked_by(PointerButton::Primary)
+            || (delete.contains_pointer() && pointer_click(&delete)))
+    {
+        Some(DeleteAction::Delete)
+    } else {
+        None
+    }
 }
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
@@ -1867,12 +1906,31 @@ mod tests {
     use crate::test_ui;
 
     #[test]
-    fn cancel_takes_priority_over_a_destructive_click_in_either_order() {
-        for (first, last, enabled, winner) in [
-            ("Cancel", "Delete", true, "Cancel"),
-            ("Cancel", "Delete", false, "Cancel"),
-            ("Delete", "Cancel", true, "Cancel"),
-            ("Delete", "Delete", true, "Delete"),
+    fn signer_delete_buttons_follow_clicks_not_the_final_hover() {
+        use DeleteAction::{Cancel, Delete};
+        #[derive(Debug)]
+        enum Then {
+            Click(&'static str),
+            Hover(&'static str),
+            Release,
+        }
+        use Then::{Click, Hover, Release};
+
+        for (first, next, enabled, expected) in [
+            ("Cancel", Release, true, Some(Cancel)),
+            ("Delete", Release, true, Some(Delete)),
+            ("Delete", Release, false, None),
+            ("Blank", Click("Delete"), true, Some(Delete)),
+            ("Cancel", Click("Delete"), true, Some(Cancel)),
+            ("Cancel", Click("Delete"), false, Some(Cancel)),
+            ("Delete", Click("Cancel"), true, Some(Cancel)),
+            ("Delete", Click("Delete"), true, Some(Delete)),
+            ("Blank", Hover("Delete"), true, None),
+            ("Blank", Hover("Cancel"), true, None),
+            ("Cancel", Hover("Delete"), true, Some(Cancel)),
+            ("Delete", Hover("Cancel"), true, None),
+            ("Delete", Hover("Blank"), true, None),
+            ("Cancel", Hover("Blank"), true, Some(Cancel)),
         ] {
             for split in [false, true] {
                 let ctx = test_ui::context();
@@ -1880,21 +1938,20 @@ mod tests {
                 let mut press = None;
                 let mut draw = |input, expected| {
                     test_ui::panel(&ctx, input, |ui| {
-                        let clicks = destructive_buttons(ui, "Cancel", "Delete", enabled);
-                        let action = if clicks.cancelled(ui, &mut press) {
-                            Some("Cancel")
-                        } else {
-                            clicks.default.then_some("Delete")
-                        };
+                        let action = signer_delete_buttons(ui, enabled, &mut press);
                         assert_eq!(
                             action, expected,
-                            "{first} then {last}, split={split}, enabled={enabled}"
+                            "{first} then {next:?}, split={split}, enabled={enabled}"
                         );
                     })
                 };
                 let out = draw(screen(), None);
+                let pos = |label| match label {
+                    "Blank" => egui::pos2(10., 100.),
+                    _ => test_ui::text_rect(&out, label).center(),
+                };
                 let mut input = screen();
-                test_ui::click(&mut input, test_ui::text_rect(&out, first).center());
+                test_ui::click(&mut input, pos(first));
                 if split {
                     let release = input.events.pop().unwrap();
                     draw(input, None);
@@ -1902,8 +1959,12 @@ mod tests {
                     input = screen();
                     input.events.push(release);
                 }
-                test_ui::click(&mut input, test_ui::text_rect(&out, last).center());
-                draw(input, Some(winner));
+                match next {
+                    Click(label) => test_ui::click(&mut input, pos(label)),
+                    Hover(label) => input.events.push(Event::PointerMoved(pos(label))),
+                    Release => {}
+                }
+                draw(input, expected);
             }
         }
     }

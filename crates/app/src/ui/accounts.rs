@@ -19,10 +19,28 @@ pub(super) enum AccountsViewMode {
 
 const MAX_INDEX_DIGITS: usize = 10;
 
-struct AccountSelection {
+pub(super) struct AccountSelection {
     request: KeyRequest,
     // Only indexed Ethereum selections can use the SDK shorthand.
     sdk_index: Option<u32>,
+}
+
+impl AccountSelection {
+    pub(super) fn snippet(&self, sdk: Sdk) -> String {
+        let KeyRequest { name, curve, path } = &self.request;
+        let (field, value) = match self.sdk_index {
+            Some(index) => ("index", index.to_string()),
+            None => ("path", format!("\"{path}\"")),
+        };
+        match sdk {
+            Sdk::Node => format!(
+                "import {{ getKeyPair }} from 'keylet';\nconst {{ privateKey }} = await getKeyPair({{\n  name: '{name}',\n  curve: '{curve}',\n  {field}: {value},\n}});"
+            ),
+            Sdk::Python => format!(
+                "from keylet import get_key_pair\npair = get_key_pair(name=\"{name}\", curve=\"{curve}\", {field}={value})"
+            ),
+        }
+    }
 }
 
 pub(super) struct AccountView {
@@ -67,7 +85,7 @@ impl AccountView {
         self.cached = entry;
     }
 
-    fn selection(&self) -> Result<AccountSelection> {
+    pub(super) fn selection(&self) -> Result<AccountSelection> {
         let index = match self.mode {
             AccountsViewMode::Compact | AccountsViewMode::AllCached => {
                 Some(self.selected_cached_index)
@@ -333,31 +351,6 @@ impl AccountView {
             }
         }
     }
-
-    pub(super) fn can_snippet(&self) -> bool {
-        self.selection().is_ok()
-    }
-
-    pub(super) fn snippet(&self, sdk: Sdk) -> Option<String> {
-        let selection = self.selection().ok()?;
-        let KeyRequest {
-            name: wallet,
-            curve,
-            path,
-        } = selection.request;
-        let (field, value) = match selection.sdk_index {
-            Some(index) => ("index", index.to_string()),
-            None => ("path", format!("\"{path}\"")),
-        };
-        Some(match sdk {
-            Sdk::Node => format!(
-                "import {{ getKeyPair }} from 'keylet';\nconst {{ privateKey }} = await getKeyPair({{\n  name: '{wallet}',\n  curve: '{curve}',\n  {field}: {value},\n}});"
-            ),
-            Sdk::Python => format!(
-                "from keylet import get_key_pair\npair = get_key_pair(name=\"{wallet}\", curve=\"{curve}\", {field}={value})"
-            ),
-        })
-    }
 }
 
 impl WalletApp {
@@ -482,11 +475,11 @@ mod tests {
     }
 
     fn assert_snippets(view: &AccountView, wallet: &str, curve: &str, field: &str, value: &str) {
-        assert!(view.can_snippet());
-        assert!(view.snippet(Sdk::Node).unwrap().contains(&format!(
+        let selection = view.selection().unwrap();
+        assert!(selection.snippet(Sdk::Node).contains(&format!(
             "name: '{wallet}',\n  curve: '{curve}',\n  {field}: {value},"
         )));
-        assert!(view.snippet(Sdk::Python).unwrap().ends_with(&format!(
+        assert!(selection.snippet(Sdk::Python).ends_with(&format!(
             "name=\"{wallet}\", curve=\"{curve}\", {field}={value})"
         )));
     }
@@ -567,8 +560,7 @@ mod tests {
                     action.as_ref().map(|r| r.path.as_str()),
                     corrected.then_some(expected)
                 );
-                assert_eq!(view.snippet(Sdk::Node).is_some(), corrected);
-                assert_eq!(view.snippet(Sdk::Python).is_some(), corrected);
+                assert_eq!(view.selection().is_ok(), corrected);
             }
         }
     }
@@ -617,9 +609,7 @@ mod tests {
                 "{text} became {}",
                 view.index.complete().unwrap()
             );
-            assert_eq!(view.can_snippet(), valid);
-            assert_eq!(view.snippet(Sdk::Node).is_some(), valid);
-            assert_eq!(view.snippet(Sdk::Python).is_some(), valid);
+            assert_eq!(view.selection().is_ok(), valid);
             if let Some(request) = action {
                 assert_eq!(request.path, "m/44'/60'/0'/0/2147483647");
             }
@@ -657,9 +647,7 @@ mod tests {
         assert_address(&edited, None);
         assert!(action.is_none());
         assert!(view.message.contains("valid derivation path"));
-        assert!(!view.can_snippet());
-        assert!(view.snippet(Sdk::Node).is_none());
-        assert!(view.snippet(Sdk::Python).is_none());
+        assert!(view.selection().is_err());
     }
 
     #[test]
@@ -730,9 +718,7 @@ mod tests {
                 test_ui::press(&mut edit, egui::Key::Backspace);
                 draw(&mut view, edit);
                 assert_eq!(view.index.complete().unwrap(), "");
-                assert!(!view.can_snippet());
-                assert!(view.snippet(Sdk::Node).is_none());
-                assert!(view.snippet(Sdk::Python).is_none());
+                assert!(view.selection().is_err());
             }
             assert_eq!(view.message, "");
         }

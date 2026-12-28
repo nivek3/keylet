@@ -1,5 +1,5 @@
 use crate::{
-    model::{Result, SignerSummary, WalletError, WalletSummary, validate_name},
+    model::{Result, SavedAccount, SignerSummary, WalletError, WalletSummary, validate_name},
     theme::Appearance,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -206,6 +206,13 @@ pub struct Catalog {
     path: PathBuf,
 }
 
+#[derive(Debug)]
+pub struct AddressRefresh {
+    pub address: String,
+    pub summary: WalletSummary,
+    pub saved: bool,
+}
+
 impl Catalog {
     pub fn for_group(group: &str) -> Result<Self> {
         Ok(Self {
@@ -239,10 +246,48 @@ impl Catalog {
 
     pub fn upsert(&self, entry: WalletSummary) -> Result<()> {
         let _lock = self.store().lock()?;
-        let mut names = self.load()?;
+        self.write_entry(self.load()?, entry)
+    }
+
+    fn write_entry(&self, mut names: Vec<WalletSummary>, entry: WalletSummary) -> Result<()> {
         names.retain(|old| old.name != entry.name);
         names.push(entry);
         self.write(names).map(|_| ())
+    }
+
+    /// Authenticate once without a lock. A cache failure or concurrent write
+    /// leaves the verified address and its fingerprinted summary usable in this window.
+    pub fn refresh_address(
+        catalog: Option<&Self>,
+        window: &WalletSummary,
+        authenticate: impl FnOnce(&[SavedAccount]) -> Result<(String, WalletSummary)>,
+    ) -> Result<AddressRefresh> {
+        let mut snapshot = catalog.and_then(|catalog| {
+            let store = catalog.store();
+            let _lock = store.lock().ok()?;
+            Some((catalog, store.revision().ok()?, catalog.load().ok()?))
+        });
+        let hints = snapshot
+            .as_mut()
+            .and_then(|(_, _, entries)| {
+                Self::add_window_hints(entries, std::slice::from_ref(window));
+                entries.iter().find(|row| row.name == window.name)
+            })
+            .unwrap_or(window);
+        let (address, summary) = authenticate(&hints.saved_accounts)?;
+        let saved = snapshot.is_some_and(|(catalog, revision, entries)| {
+            let store = catalog.store();
+            let Ok(_lock) = store.lock() else {
+                return false;
+            };
+            store.revision() == Ok(revision)
+                && catalog.write_entry(entries, summary.clone()).is_ok()
+        });
+        Ok(AddressRefresh {
+            address,
+            summary,
+            saved,
+        })
     }
 
     /// The cache is optional. Delete once without a lock, returning false
@@ -571,16 +616,88 @@ pub(crate) use tests::with_preferences_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{KeyRequest, StoredWallet, WalletSeed};
     use std::os::unix::fs::PermissionsExt;
     use tempfile::{TempDir, tempdir};
 
-    fn rederive_public_wallet(hints: &[WalletSummary]) -> Result<Vec<WalletSummary>> {
-        let wallet = crate::model::StoredWallet {
+    fn public_wallet() -> StoredWallet {
+        StoredWallet {
             version: 1,
             mnemonic: "test test test test test test test test test test test junk".into(),
             passphrase: String::new(),
-        };
+        }
+    }
+
+    fn rederive_public_wallet(hints: &[WalletSummary]) -> Result<Vec<WalletSummary>> {
+        let wallet = public_wallet();
         Ok(vec![WalletSummary::refresh("public-test", &wallet, hints)?])
+    }
+
+    fn ethereum_request(index: u32) -> KeyRequest {
+        use crate::model::{Curve::Secp256k1, account_path};
+
+        KeyRequest {
+            name: "public-test".into(),
+            curve: Secp256k1,
+            path: account_path(Secp256k1, index),
+        }
+    }
+
+    #[test]
+    fn address_refresh_preserves_accounts_saved_by_another_window() {
+        let (_dir, catalog) = fixture();
+        let window = rederive_public_wallet(&[]).unwrap().remove(0);
+        catalog.upsert(window.clone()).unwrap();
+        let seed = WalletSeed::new(&public_wallet()).unwrap();
+        let refresh = |request: &KeyRequest| {
+            Catalog::refresh_address(Some(&catalog), &window, |hints| {
+                seed.refresh_address(request, hints)
+            })
+            .unwrap()
+        };
+        let first = refresh(&ethereum_request(12));
+        let second = refresh(&ethereum_request(13));
+        assert!(first.saved && second.saved);
+
+        let saved = catalog.load().unwrap().remove(0);
+        assert_eq!(saved.saved_accounts.len(), 2);
+        let fingerprint = second.summary.fingerprint().unwrap();
+        for (index, address) in [(12, first.address), (13, second.address)] {
+            assert_eq!(
+                saved.verified_address(&ethereum_request(index), &fingerprint),
+                Some(address.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn address_refresh_keeps_the_verified_result_and_the_concurrent_write() {
+        let (_dir, catalog) = fixture();
+        let request = ethereum_request(13);
+        let window = WalletSummary::named(request.name.clone());
+        catalog.upsert(window.clone()).unwrap();
+        let newer = rederive_public_wallet(&[]).unwrap().remove(0);
+        let result = std::thread::scope(|scope| {
+            Catalog::refresh_address(Some(&catalog), &window, |hints| {
+                let (send, receive) = std::sync::mpsc::channel();
+                let catalog = &catalog;
+                let entry = newer.clone();
+                scope.spawn(move || {
+                    let _ = send.send(catalog.upsert(entry));
+                });
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("authentication must not block catalog writers")?;
+                WalletSeed::new(&public_wallet())?.refresh_address(&request, hints)
+            })
+        })
+        .unwrap();
+        assert_eq!(catalog.load().unwrap(), [newer]);
+        assert!(!result.saved);
+        assert_eq!(
+            result.summary.cached_account(request.curve, &request.path),
+            Some(result.address.as_str())
+        );
     }
 
     #[test]

@@ -370,14 +370,11 @@ impl AccountView {
 }
 
 impl WalletApp {
-    fn remember_summary(&mut self, summary: WalletSummary) -> Result<()> {
-        let stored = Catalog::for_group(&self.vault.group)
-            .and_then(|catalog| catalog.upsert(summary.clone()));
+    fn remember_summary(&mut self, summary: WalletSummary) {
         self.account_view.set_cached(summary.clone());
         if let Some(entry) = self.wallets.iter_mut().find(|e| e.name == summary.name) {
             *entry = summary;
         }
-        stored
     }
 
     pub(super) fn copy_wallet_address(
@@ -396,15 +393,16 @@ impl WalletApp {
                 request.name, request.curve, request.path
             );
             let context = macos::AuthContext::new(&reason, false);
-            match self
-                .vault
-                .refresh_address(request, &self.account_view.cached, &context)
-            {
-                Ok((address, summary)) => {
-                    if self.remember_summary(summary).is_err() {
+            let catalog = Catalog::for_group(&self.vault.group).ok();
+            match Catalog::refresh_address(catalog.as_ref(), &self.account_view.cached, |hints| {
+                self.vault.refresh_address(request, hints, &context)
+            }) {
+                Ok(refresh) => {
+                    self.remember_summary(refresh.summary);
+                    if !refresh.saved {
                         warning = "The verified address could not be cached for next time.".into();
                     }
-                    address
+                    refresh.address
                 }
                 Err(error) => return format!("Address not copied ({error})."),
             }

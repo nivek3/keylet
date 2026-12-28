@@ -1,7 +1,7 @@
 mod signers;
 use crate::model::{
-    KeyRequest, MAX_SECRET_BYTES, Result, SignerSummary, StoredWallet, WalletError, WalletSeed,
-    WalletSummary,
+    KeyRequest, MAX_SECRET_BYTES, Result, SavedAccount, SignerSummary, StoredWallet, WalletError,
+    WalletSeed, WalletSummary,
 };
 use core_foundation::{
     array::CFArray,
@@ -611,7 +611,7 @@ impl Vault {
     pub fn refresh_address(
         &self,
         request: &KeyRequest,
-        cached: &WalletSummary,
+        remembered: &[SavedAccount],
         context: &AuthContext,
     ) -> Result<(String, WalletSummary)> {
         let mut query = self.wallet_data_query(&request.name, context)?;
@@ -628,10 +628,7 @@ impl Vault {
             .find(unsafe { symbol(kSecValueData) })
             .ok_or(WalletError::Corrupt)?;
         let wallet = Self::decode_wallet(&data)?;
-        let seed = WalletSeed::new(&wallet)?;
-        let address = seed.derive(request, None)?.address;
-        let mut summary = WalletSummary::from_seed(&request.name, &seed, &cached.saved_accounts)?;
-        summary.remember(request.curve, &request.path, &address);
+        let (address, summary) = WalletSeed::new(&wallet)?.refresh_address(request, remembered)?;
         let target = Self::persistent_item_query(&item, context)?;
         let digest = CFData::from_buffer(&summary.fingerprint()?);
         // SAFETY: both dictionaries retain their values for the duration of SecItemUpdate.

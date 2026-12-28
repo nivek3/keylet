@@ -556,8 +556,7 @@ pub(crate) use tests::with_preferences_fixture;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    use tempfile::{TempDir, tempdir};
 
     fn rederive_public_wallet(hints: &[WalletSummary]) -> Result<Vec<WalletSummary>> {
         let wallet = crate::model::StoredWallet {
@@ -572,7 +571,7 @@ mod tests {
     fn sync_rederives_paths_saved_after_the_window_loaded() {
         use crate::model::Curve::Secp256k1;
 
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let mut wallet = rederive_public_wallet(&[]).unwrap().remove(0);
         catalog.upsert(wallet.clone()).unwrap();
         let window = catalog.load().unwrap();
@@ -590,14 +589,13 @@ mod tests {
             .expect("newly saved path");
         assert_ne!(address, stale);
         assert_eq!(catalog.load().unwrap(), synced);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn sync_preserves_writes_made_during_authentication() {
         use crate::model::Curve::Ed25519;
 
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let window = catalog.load().unwrap();
         let mut newer = rederive_public_wallet(&[]).unwrap().remove(0);
         let path = "m/44'/501'/12'/0'";
@@ -623,14 +621,17 @@ mod tests {
         let retried = catalog.sync(&window, rederive_public_wallet).unwrap();
         assert!(retried[0].cached_account(Ed25519, path).is_some());
         assert_eq!(catalog.load().unwrap(), retried);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn sync_recovers_window_paths_when_repairing_a_missing_or_invalid_catalog() {
         use crate::model::Curve::Secp256k1;
 
-        let catalog = fixture();
+        let dir = tempdir().unwrap();
+        let catalog = Catalog {
+            path: dir.path().join("group/wallets.json"),
+        };
+        assert_eq!(catalog.load().unwrap(), []);
         let mut window = rederive_public_wallet(&[]).unwrap();
         let path = "m/44'/60'/0'/0/15";
         let stale = "0x0000000000000000000000000000000000000000";
@@ -657,14 +658,11 @@ mod tests {
             restored
         );
         assert_eq!(catalog.load().unwrap(), restored);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn byte_limit_includes_json_quotes_and_preserves_the_last_good_file() {
-        let catalog = fixture();
-        let dir = catalog.path.parent().unwrap();
-        fs::create_dir(dir).unwrap();
+        let (_dir, catalog) = fixture();
         let store = catalog.store();
         let mut value = "é".repeat(524_287);
         store.write(&value).unwrap();
@@ -679,65 +677,48 @@ mod tests {
         assert_eq!(oversized.len(), 1_048_577);
         fs::write(&catalog.path, oversized).unwrap();
         assert_eq!(store.read::<String>(), Err(WalletError::Catalog));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn byte_limit_controls_which_wallet_hints_reach_sync() {
-        let catalog = fixture();
-        let dir = catalog.path.parent().unwrap();
-        fs::create_dir(dir).unwrap();
+    fn sync_uses_hints_up_to_one_mib_and_repairs_larger_catalogs() {
+        let (_dir, catalog) = fixture();
+        let hint = [WalletSummary::named("hint".into())];
+        let repaired = rederive_public_wallet(&[]).unwrap();
         let mut raw = br#"[{"name":"hint"}]"#.to_vec();
-        for (size, expected) in [(1_048_576, 1), (1_048_577, 0)] {
+        for (size, expected) in [
+            (1_048_576, hint.as_slice()),
+            (1_048_577, &[]),
+            (1_048_578, &[]),
+        ] {
             raw.resize(size, b' ');
             fs::write(&catalog.path, &raw).unwrap();
-            catalog
+            if expected.is_empty() {
+                assert_eq!(catalog.load(), Err(WalletError::Catalog), "size={size}");
+            }
+            let restored = catalog
                 .sync(&[], |hints| {
-                    assert_eq!(hints.len(), expected);
-                    Ok(Vec::new())
+                    assert_eq!(hints, expected, "size={size}");
+                    Ok(repaired.clone())
                 })
                 .unwrap();
+            assert_eq!(restored, repaired, "size={size}");
+            assert_eq!(catalog.load().unwrap(), repaired, "size={size}");
         }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn sync_can_repair_an_oversized_catalog_without_using_a_truncated_prefix() {
-        let catalog = fixture();
-        catalog
-            .upsert(WalletSummary::named("stale".into()))
-            .unwrap();
-        let mut raw = fs::read(&catalog.path).unwrap();
-        raw.resize(MAX_STORE_BYTES + 2, b' ');
-        fs::write(&catalog.path, raw).unwrap();
-        assert_eq!(catalog.load(), Err(WalletError::Catalog));
-        let restored = catalog
-            .sync(&[], |hints| {
-                assert_eq!(hints, []);
-                rederive_public_wallet(hints)
-            })
-            .unwrap();
-        assert_eq!(catalog.load().unwrap(), restored);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn sync_does_not_replace_a_catalog_that_cannot_be_read() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let target = catalog.path.with_file_name("other.json");
-        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
         fs::write(&target, br#"[{"name":"other"}]"#).unwrap();
         std::os::unix::fs::symlink(&target, &catalog.path).unwrap();
         assert_eq!(catalog.sync(&[], |_| Ok(vec![])), Err(WalletError::Catalog));
         assert_eq!(fs::read_link(&catalog.path).unwrap(), target);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn sync_rejects_a_fifo_without_waiting_for_a_writer() {
-        let catalog = fixture();
-        let dir = catalog.path.parent().unwrap().to_owned();
-        fs::create_dir(&dir).unwrap();
+        let (_dir, catalog) = fixture();
         let path = std::ffi::CString::new(catalog.path.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: path is a live, NUL-terminated path inside the test directory.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
@@ -747,7 +728,6 @@ mod tests {
             let _ = send.send(catalog.sync(&[], |_| Ok(Vec::new())));
         });
         let result = receive.recv_timeout(std::time::Duration::from_secs(2));
-        fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             result.expect("sync blocked on a FIFO"),
             Err(WalletError::Catalog)
@@ -758,7 +738,7 @@ mod tests {
     fn sync_fills_spare_capacity_with_distinct_window_paths_before_disk_paths() {
         use crate::model::{Curve::Secp256k1, MAX_SAVED_ACCOUNTS, account_path};
 
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let mut window = rederive_public_wallet(&[]).unwrap();
         let mut disk = window[0].clone();
         let stale = "0x0000000000000000000000000000000000000000";
@@ -784,44 +764,29 @@ mod tests {
             assert_eq!(account.path, account_path(Secp256k1, 100 + index as u32));
         }
         assert_eq!(catalog.load().unwrap(), synced);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     fn names(entries: Vec<WalletSummary>) -> Vec<String> {
         entries.into_iter().map(|e| e.name).collect()
     }
 
-    fn fixture_dir() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "wallet-catalog-test-{}-{nonce}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
+    fn fixture() -> (TempDir, Catalog) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallets.json");
+        (dir, Catalog { path })
     }
 
-    fn fixture() -> Catalog {
-        Catalog {
-            path: fixture_dir().join("wallets.json"),
-        }
-    }
-
-    fn signer_fixture() -> SignerCatalog {
-        SignerCatalog {
-            path: fixture_dir().join("signers.json"),
-        }
+    fn signer_fixture() -> (TempDir, SignerCatalog) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("signers.json");
+        (dir, SignerCatalog { path })
     }
 
     #[test]
     fn raw_entry_limit_precedes_wallet_deduplication_and_signer_selection() {
-        let wallets = fixture();
-        let dir = wallets.path.parent().unwrap();
-        fs::create_dir(dir).unwrap();
+        let (dir, wallets) = fixture();
         let signers = SignerCatalog {
-            path: dir.join("signers.json"),
+            path: dir.path().join("signers.json"),
         };
         let wallet = WalletSummary::named("repeat".into());
         let rows = vec![wallet.clone(); 10_001];
@@ -848,7 +813,6 @@ mod tests {
         assert_eq!(wallets.load(), Err(WalletError::Catalog));
         assert_eq!(signers.load(), Err(WalletError::Catalog));
         assert_eq!(signers.selection("entry0"), Err(WalletError::Catalog));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -886,8 +850,7 @@ mod tests {
     #[test]
     fn curveless_origin_path_limit_counts_stored_bytes() {
         use crate::model::SignerOrigin;
-        let catalog = signer_fixture();
-        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
+        let (_dir, catalog) = signer_fixture();
         let load = |path: &str| {
             catalog
                 .store()
@@ -911,12 +874,12 @@ mod tests {
         }
         assert_eq!(load(""), Err(WalletError::Catalog));
         assert_eq!(load(&format!("{max}a")), Err(WalletError::Catalog));
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn export_lock_is_exclusive_and_releases_on_drop() {
-        let path = fixture().path;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("group/signer-export.lock");
         let first = acquire_export_lock(&path).unwrap();
         assert_eq!(
             acquire_export_lock(&path).unwrap_err(),
@@ -924,12 +887,11 @@ mod tests {
         );
         drop(first);
         drop(acquire_export_lock(&path).unwrap());
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn wallet_deletion_preserves_concurrent_writes_even_an_identical_replacement() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let wallet = WalletSummary::named("same".into());
         let replacement = WalletSummary {
             ethereum_address: Some("0x0000000000000000000000000000000000000000".into()),
@@ -958,24 +920,22 @@ mod tests {
             assert_eq!(updated, Ok(false));
             assert_eq!(catalog.load().unwrap(), expected);
         }
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn wallet_deletion_warns_when_an_uncached_wallet_appears_during_authentication() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         catalog.upsert(WalletSummary::named("b".into())).unwrap();
         let updated = Catalog::remove_after(Some(&catalog), "a", |name| {
             catalog.upsert(WalletSummary::named(name.into()))
         });
         assert_eq!(names(catalog.load().unwrap()), ["a", "b"]);
         assert_eq!(updated, Ok(false));
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn wallet_deletion_invalidates_an_older_sync_even_without_a_cached_entry() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let mut deleted = Vec::new();
         let mut stale_sync = || {
             let result = catalog.sync(&[], |hints| {
@@ -996,12 +956,11 @@ mod tests {
         stale_sync();
         assert_eq!(names(catalog.load().unwrap()), ["b"]);
         assert_eq!(deleted, ["a", "a"]);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn wallet_deletion_warns_but_runs_once_even_when_the_cache_is_unavailable() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let mut deleted = Vec::new();
         let mut delete = |name: &str| {
             deleted.push(name.to_owned());
@@ -1014,7 +973,7 @@ mod tests {
             Ok(false)
         );
 
-        fs::create_dir_all(&catalog.path).unwrap();
+        fs::create_dir(&catalog.path).unwrap();
         assert_eq!(
             Catalog::remove_after(Some(&catalog), "b", &mut delete),
             Ok(false)
@@ -1032,12 +991,11 @@ mod tests {
             Catalog::remove_after(Some(&catalog), "c", |_| Err(WalletError::Authentication)),
             Err(WalletError::Authentication)
         );
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn wallet_deletion_warns_when_the_cache_becomes_unwritable() {
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         catalog.upsert(WalletSummary::named("a".into())).unwrap();
         let updated = Catalog::remove_after(Some(&catalog), "a", |_| {
             let lock = catalog.path.with_extension("lock");
@@ -1047,12 +1005,11 @@ mod tests {
         });
         assert_eq!(updated, Ok(false));
         assert_eq!(names(catalog.load().unwrap()), ["a"]);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn public_metadata_persistence_sync_and_failure_do_not_touch_keys() {
-        let c = fixture();
+        let (_dir, c) = fixture();
         assert_eq!(c.load().unwrap(), []);
         c.upsert(WalletSummary::named("second".into())).unwrap();
         c.upsert(WalletSummary::named("first".into())).unwrap();
@@ -1102,12 +1059,14 @@ mod tests {
             .is_err()
         );
         assert_eq!(names(c.load().unwrap()), ["restored"]);
-        fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn concurrent_updates_and_untrusted_files() {
-        let c = fixture();
+        let dir = tempdir().unwrap();
+        let c = Catalog {
+            path: dir.path().join("group/wallets.json"),
+        };
         std::thread::scope(|scope| {
             for i in 0..8 {
                 let c = &c;
@@ -1126,14 +1085,13 @@ mod tests {
         std::os::unix::fs::symlink(&c.path, &link).unwrap();
         assert_eq!(Catalog { path: link }.load(), Err(WalletError::Catalog));
         assert!(Catalog::for_group("../bad").is_err());
-        fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn legacy_path_aliases_merge_only_when_the_addresses_agree() {
         use crate::model::{Curve, SavedAccount};
 
-        let catalog = fixture();
+        let (_dir, catalog) = fixture();
         let mut summary = WalletSummary::named("legacy".into());
         let address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
         summary.ethereum_address = Some(address.into());
@@ -1165,12 +1123,11 @@ mod tests {
         summary.saved_accounts[1].address = "0x0000000000000000000000000000000000000000".into();
         write_legacy(&summary);
         assert_eq!(catalog.load(), Err(WalletError::Catalog));
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn public_addresses_persist_without_secret_fields() {
-        let c = fixture();
+        let (_dir, c) = fixture();
         let summary = rederive_public_wallet(&[]).unwrap().remove(0);
         c.upsert(summary.clone()).unwrap();
         assert_eq!(c.load().unwrap(), [summary]);
@@ -1196,7 +1153,6 @@ mod tests {
         malformed.solana_address = Some("not-a-solana-address".into());
         assert!(c.upsert(malformed).is_err());
         assert_eq!(c.load().unwrap().len(), 1);
-        fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
     }
 
     fn signer(name: &str, byte: u8) -> SignerSummary {
@@ -1222,7 +1178,7 @@ mod tests {
     #[test]
     fn signer_sync_preserves_bad_entry_merges_healthy_entries_and_aborts_without_partial_writes() {
         use crate::model::record::State;
-        let catalog = signer_fixture();
+        let (_dir, catalog) = signer_fixture();
         for name in ["a", "bad", "z"] {
             catalog.upsert(signer(name, 1)).unwrap();
         }
@@ -1266,12 +1222,11 @@ mod tests {
         let no_cache = catalog.sync(|_| Ok(staged())).unwrap();
         assert_eq!(no_cache.entries[1].state, State::Unavailable);
         assert_eq!(catalog.load().unwrap().len(), 2);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn signer_cache_removal_keeps_replacements_and_failed_deletions() {
-        let catalog = signer_fixture();
+        let (_dir, catalog) = signer_fixture();
         catalog.upsert(signer("a", 1)).unwrap();
         let before = fs::read(&catalog.path).unwrap();
         assert_eq!(
@@ -1287,12 +1242,11 @@ mod tests {
             catalog.load().unwrap()[0].public_key,
             signer("a", 2).public_key
         );
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn signer_malformed_neighbor_cannot_disable_healthy_selection_or_be_rewritten() {
-        let catalog = signer_fixture();
+        let (_dir, catalog) = signer_fixture();
         catalog.upsert(signer("ok", 1)).unwrap();
         let good = catalog.load().unwrap().remove(0);
         let raw = serde_json::to_vec(&serde_json::json!([good,{"name":"bad","policy":"export"}]))
@@ -1306,13 +1260,11 @@ mod tests {
         let duplicate = br#"[{"name":"ok"},{"name":"ok"}]"#;
         fs::write(&catalog.path, duplicate).unwrap();
         assert_eq!(catalog.selection("ok"), Err(WalletError::Catalog));
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn signer_cache_rejects_duplicate_names_and_preserves_unreadable_files() {
-        let catalog = signer_fixture();
-        fs::create_dir(catalog.path.parent().unwrap()).unwrap();
+        let (_dir, catalog) = signer_fixture();
         for bad in [
             b"invalid json".as_slice(),
             br#"[{"name":"bot"},{"name":"bot"}]"#,
@@ -1324,7 +1276,6 @@ mod tests {
             assert_eq!(outcome.entries[0].name, "healthy");
             assert_eq!(fs::read(&catalog.path).unwrap(), bad);
         }
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1332,7 +1283,10 @@ mod tests {
         use crate::model::{Curve, SignerKey, SignerOrigin};
         use zeroize::Zeroizing;
 
-        let catalog = signer_fixture();
+        let dir = tempdir().unwrap();
+        let catalog = SignerCatalog {
+            path: dir.path().join("group/signers.json"),
+        };
         assert_eq!(catalog.load().unwrap(), []);
         let key = SignerKey {
             curve: Curve::Ed25519,
@@ -1343,7 +1297,6 @@ mod tests {
         assert_eq!(catalog.load().unwrap(), [summary]);
         assert!(catalog.remove_after("sol-bot", |_| Ok(())).unwrap());
         assert_eq!(catalog.load().unwrap(), []);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1351,7 +1304,7 @@ mod tests {
         use crate::model::{Curve, SignerKey, SignerOrigin};
         use zeroize::Zeroizing;
 
-        let catalog = signer_fixture();
+        let (_dir, catalog) = signer_fixture();
         let key = SignerKey {
             curve: Curve::Ed25519,
             secret: Zeroizing::new([9; 32]),
@@ -1404,15 +1357,13 @@ mod tests {
         assert!(synced.saved);
         assert_eq!(synced.entries[0].origin, Some(cli_origin));
         assert_eq!(catalog.load().unwrap(), [cli_entry]);
-        fs::remove_dir_all(catalog.path.parent().unwrap()).unwrap();
     }
 
     pub(crate) fn with_preferences_fixture(test: impl FnOnce(&PreferencesStore)) {
-        let dir = fixture_dir();
+        let dir = tempdir().unwrap();
         test(&PreferencesStore {
-            path: dir.join("preferences.json"),
+            path: dir.path().join("group/preferences.json"),
         });
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

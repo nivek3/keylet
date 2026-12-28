@@ -15,6 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use wallet_client::{ClientError, key_pair_for_test};
 use wallet_crypto::error::WalletError;
 
@@ -50,7 +51,7 @@ fn request(helper: &Path, ttl: u64, cancelled: impl Fn() -> bool) -> Result<(), 
 
 // Each test needs uninterrupted use of the process-wide wallet session.
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     helper: PathBuf,
     _exclusive: MutexGuard<'static, ()>,
 }
@@ -59,13 +60,8 @@ impl Fixture {
     fn new() -> Self {
         static TESTS: Mutex<()> = Mutex::new(());
         let guard = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
-            "keylet-session-{}-{}",
-            std::process::id(),
-            thread::current().name().expect("named test thread")
-        ));
-        fs::create_dir(&root).expect("create fixture directory");
-        let helper = root.join("helper");
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let helper = root.path().join("helper");
         fs::write(&helper, HELPER).expect("write fixture helper");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))
             .expect("make fixture executable");
@@ -77,17 +73,11 @@ impl Fixture {
     }
 
     fn history(&self) -> String {
-        fs::read_to_string(self.root.join("history")).unwrap_or_default()
+        fs::read_to_string(self.root.path().join("history")).unwrap_or_default()
     }
 
     fn release(&self) {
-        fs::write(self.root.join("release"), "").expect("release active request");
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        fs::write(self.root.path().join("release"), "").expect("release active request");
     }
 }
 
@@ -210,10 +200,10 @@ fn only_a_new_request_can_restart_after_startup_invalid_reply_and_transport_fail
     let helper = &fixture.helper;
     let read = || request(helper, 300, || false);
     assert_eq!(
-        request(&fixture.root.join("missing"), 300, || false),
+        request(&fixture.root.path().join("missing"), 300, || false),
         Err(ClientError::HelperStartFailed)
     );
-    let invalid = fixture.root.join("invalid");
+    let invalid = fixture.root.path().join("invalid");
     fs::write(&invalid, "").unwrap();
     assert_eq!(read(), Err(ClientError::InvalidHelperResponse));
     assert_eq!(fixture.history(), "start helper 300\nrequest\n");
@@ -221,7 +211,7 @@ fn only_a_new_request_can_restart_after_startup_invalid_reply_and_transport_fail
 
     // Close stdin before the successful reply, keeping the helper alive.
     // The next write fails, so only an explicit third read may start a new helper.
-    let disconnect = fixture.root.join("disconnect");
+    let disconnect = fixture.root.path().join("disconnect");
     fs::write(&disconnect, "").unwrap();
     read().unwrap();
     assert_eq!(read(), Err(WalletError::Transport.into()));
@@ -238,7 +228,7 @@ fn only_a_new_request_can_restart_after_startup_invalid_reply_and_transport_fail
 fn switching_helper_or_duration_reaps_the_old_session_before_starting_another() {
     let fixture = Fixture::new();
     fixture.release();
-    let other = fixture.root.join("other");
+    let other = fixture.root.path().join("other");
     fs::copy(&fixture.helper, &other).unwrap();
     request(&fixture.helper, 300, || false).unwrap();
     request(&fixture.helper, 0, || false).unwrap();

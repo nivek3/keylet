@@ -3465,6 +3465,7 @@ dependencies = [
  "serde_json",
  "sha3",
  "solana-ed25519",
+ "tempfile",
  "wallet-crypto",
  "zeroize",
 ]
@@ -3492,6 +3493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-ed25519",
+ "tempfile",
  "thiserror 2.0.21",
  "wallet-crypto",
  "zeroize",

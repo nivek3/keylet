@@ -267,28 +267,12 @@ fn parse_response(
 mod tests {
     use super::*;
     use crate::{ClientError::InvalidWalletSelection, error::reported_error};
-    use std::{
-        cell::Cell,
-        fs,
-        os::unix::fs::PermissionsExt,
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Instant,
-    };
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, time::Instant};
+    use tempfile::TempDir;
 
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    pub(super) fn folder() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "keylet-bridge-{}-{}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    pub(super) fn fixture(script: &str) -> (PathBuf, PathBuf) {
-        let root = folder();
-        let helper = root.join("helper.sh");
+    pub(super) fn fixture(script: &str) -> (TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("helper.sh");
         fs::write(&helper, format!("#!/bin/sh\n{script}")).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         (root, helper)
@@ -479,7 +463,7 @@ mod tests {
             (16, 2048, false),
         ] {
             // Send the public line before the remaining private bytes.
-            let (root, helper) = fixture(&format!(
+            let (_root, helper) = fixture(&format!(
                 "read request\nprintf '%016d' 0 >&3\nprintf '%{width}s\\n' \"{}\"\n/bin/sleep 0.03\nprintf '%0{extra}d' 0 >&3\n",
                 reply.to_string().replace('"', "\\\"")
             ));
@@ -492,13 +476,12 @@ mod tests {
                 (!valid).then_some(InvalidHelperResponse),
                 "extra={extra} width={width}"
             );
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn stalled_helper_and_inherited_pipes_do_not_outlive_timeout() {
-        let (root, helper) = fixture("/bin/sleep 2\n");
+        let (_root, helper) = fixture("/bin/sleep 2\n");
         let selection = ed_selection();
         let start = Instant::now();
         let result = AppSession::start(&helper, selection.authentication_ttl, &|| false)
@@ -507,7 +490,6 @@ mod tests {
         // Report the actual code if this ever fails (seen once on CI).
         assert_eq!(result.err(), Some(ClientError::AuthenticationTimeout));
         assert!(start.elapsed() < Duration::from_secs(1));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -518,7 +500,7 @@ mod tests {
 
     #[test]
     fn wallet_never_sends_a_cancelled_frame() {
-        let (root, helper) = fixture(
+        let (_root, helper) = fixture(
             r#"read -r line
 case "$line" in
     *cancelled*) echo INVALID_INPUT >&2 ;;
@@ -538,13 +520,12 @@ exit 1
         );
         // The fixture reports which request reached it first.
         let result = session.read_key(&ed_selection(), timeout, || false);
-        fs::remove_dir_all(root).unwrap();
         assert_eq!(result.err(), Some(WalletError::Missing.into()));
     }
 
     #[test]
     fn failed_unlock_can_be_retried_explicitly() {
-        let (root, helper) = fixture("read request\nprintf 'CANCELLED\\n' >&2\nexit 1\n");
+        let (_root, helper) = fixture("read request\nprintf 'CANCELLED\\n' >&2\nexit 1\n");
         let selection = ed_selection();
         assert_eq!(
             unlock(&helper, &selection, || false).err(),
@@ -559,6 +540,5 @@ exit 1
             unlock(&helper, &selection, || false).err(),
             Some(WalletError::Missing.into())
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

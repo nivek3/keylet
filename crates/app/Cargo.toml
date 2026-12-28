@@ -45,3 +45,4 @@ harness = false
 [dev-dependencies]
 # Construct in-memory key events without sending input to the desktop.
 objc2-app-kit = { workspace = true, features = ["NSGraphicsContext"] }
+tempfile.workspace = true

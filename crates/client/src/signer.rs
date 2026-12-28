@@ -722,7 +722,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let response = ed_response("ready", &[1]);
-        let (root, helper) = fixture(&format!(
+        let (_root, helper) = fixture(&format!(
             r#"while read -r line; do
     if [ "$3" = waiting ]; then
         touch "$0.waiting"
@@ -764,7 +764,6 @@ done"#
                 "ready"
             );
         });
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -773,7 +772,7 @@ done"#
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let response = secp_response("bounded", &DIGEST);
-        let (root, helper) = fixture(&format!(
+        let (_root, helper) = fixture(&format!(
             "echo \"$*\" >> \"$0.starts\"\nwhile read line; do echo '{response}'; done\n"
         ));
         let sign = |ttl: u64| {
@@ -813,7 +812,6 @@ done"#
         sign(0).unwrap();
         assert!(!helper_sessions(&helper).contains(&Some(0)));
         assert!(helper_sessions(&helper).contains(&Some(1000)));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -822,7 +820,7 @@ done"#
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let response = secp_response("reuse", &DIGEST);
-        let (root, helper) = fixture(&format!(
+        let (_root, helper) = fixture(&format!(
             "echo \"$*\" >> \"$0.starts\"\nwhile read line; do\n  case \"$line\" in *0x0000*) echo CANCELLED >&2; exit 1;; esac\n  echo '{response}'\ndone\n"
         ));
         let request = |ttl: Option<u64>, payload: &[u8]| {
@@ -853,7 +851,6 @@ done"#
             request(Some(60), &[9; 32]).err(),
             Some(InvalidHelperResponse)
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn public_key_reply() -> Value {
@@ -878,9 +875,8 @@ done"#
                 WalletError::Input.into(),
             ),
         ] {
-            let (root, helper) = fixture(&format!("echo '{}'\n{trailer}\n", public_key_reply()));
+            let (_root, helper) = fixture(&format!("echo '{}'\n{trailer}\n", public_key_reply()));
             let result = public_key_with(&json!({"name": "sol"}), || Ok(helper), || false);
-            fs::remove_dir_all(root).unwrap();
             assert_eq!(result.err(), Some(expected), "{trailer}");
         }
     }
@@ -888,19 +884,18 @@ done"#
     #[test]
     fn public_key_rejects_a_second_line_from_an_inherited_pipe() {
         // Even an empty line would be accepted as whitespace by a JSON decoder.
-        let (root, helper) = fixture(&format!(
+        let (_root, helper) = fixture(&format!(
             "echo '{}'\n(/bin/sleep 0.05; echo) &\nexit 0\n",
             public_key_reply()
         ));
         let result = public_key_with(&json!({"name": "sol"}), || Ok(helper), || false);
-        fs::remove_dir_all(root).unwrap();
         assert_eq!(result.err(), Some(InvalidHelperResponse));
     }
 
     #[test]
     fn public_key_reads_one_response_and_reports_app_errors() {
         let public = public_key_reply();
-        let (root, helper) = fixture(&format!(
+        let (_root, helper) = fixture(&format!(
             "[ \"$*\" = 'signer public-key sol' ] || {{ echo INVALID_INPUT >&2; exit 1; }}\necho '{public}'\n"
         ));
         let read = |input: &Value| public_key_with(input, || Ok(helper.clone()), || false);
@@ -917,7 +912,6 @@ done"#
             read(&json!({"name": "sol", "x": 1})).err(),
             Some(InvalidSignerRequest)
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn shell(script: &str) -> HelperProcess {

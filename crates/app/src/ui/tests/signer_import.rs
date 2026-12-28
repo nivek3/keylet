@@ -716,7 +716,15 @@ fn signer_name_keeps_both_tab_directions_in_edit_order() {
         (Modifiers::NONE, Modifiers::SHIFT),
         (Modifiers::SHIFT, Modifiers::NONE),
     ] {
-        for split in [false, true] {
+        for (split, while_away) in [
+            (false, None),
+            (true, None),
+            (true, Some(Event::Text("out".into()))),
+            (
+                true,
+                Some(test_ui::key_event(Key::Backspace, Modifiers::NONE)),
+            ),
+        ] {
             let (mut app, ctx, name) = signer_edit_form();
             let mut raw = screen();
             test_ui::click(&mut raw, name);
@@ -725,6 +733,7 @@ fn signer_name_keeps_both_tab_directions_in_edit_order() {
             if split {
                 draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
             }
+            raw.events.extend(while_away);
             raw.events.extend([
                 test_ui::key_event(Key::Tab, back),
                 Event::Ime(Commit("文".into())),
@@ -760,4 +769,31 @@ fn leaving_name_and_clicking_key_keeps_focus_on_the_key() {
         test_ui::text_rect(&out, "••••••••");
         assert!(!labels(&out).any(|s| s.contains("fixture")));
     }
+}
+
+#[test]
+fn tabbing_back_then_clicking_key_finishes_the_name_first() {
+    use egui::{Key, Modifiers};
+    let (mut app, ctx, name) = signer_edit_form();
+    let mut raw = screen();
+    test_ui::click(&mut raw, name);
+    raw.events.push(Event::Text("x".into()));
+    test_ui::press(&mut raw, Key::Tab);
+    draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+    raw.events.extend([
+        Event::Text("out".into()),
+        test_ui::key_event(Key::Tab, Modifiers::SHIFT),
+        Event::Text("y".into()),
+    ]);
+    let key = ctx
+        .read_response(Id::new("signer-import"))
+        .unwrap()
+        .rect
+        .center();
+    test_ui::click(&mut raw, key);
+    raw.events.push(Event::Text("fixture".into()));
+    let out = draw_signer(&mut app, &ctx, raw.events);
+    test_ui::text_rect(&out, "demoxy");
+    test_ui::text_rect(&out, "•••••••");
+    assert!(!labels(&out).any(|s| s.contains("fixture")));
 }

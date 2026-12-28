@@ -165,21 +165,13 @@ impl TabField {
             return None;
         }
         ctx.input(|input| {
-            let (index, event) = input
+            let (index, change) = input
                 .raw
                 .events
                 .iter()
                 .enumerate()
-                .find(|(_, event)| press(event).is_some() || is_edit(event))?;
-            match event {
-                Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.shift == backwards => Some(index),
-                _ => None,
-            }
+                .find_map(|(index, event)| focus_change(event).map(|change| (index, change)))?;
+            matches!(change, FocusChange::Tab { shift } if shift == backwards).then_some(index)
         })
     }
 }
@@ -314,6 +306,39 @@ impl TextBuffer for PublicInput {
     }
 }
 
+// Typing and editing keys on an adjacent button leave keyboard focus
+// there. Both the guarded route and the editor follow the same moves.
+enum FocusChange {
+    Press(egui::Pos2),
+    Tab { shift: bool },
+    Leave,
+}
+
+fn focus_change(event: &Event) -> Option<FocusChange> {
+    if let Some(click) = press(event) {
+        return Some(FocusChange::Press(click.pos));
+    }
+    let Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        Key::Tab => Some(FocusChange::Tab {
+            shift: modifiers.shift,
+        }),
+        Key::Escape => Some(FocusChange::Leave),
+        Key::F | Key::N | Key::Comma if modifiers.matches_logically(egui::Modifiers::COMMAND) => {
+            Some(FocusChange::Leave)
+        }
+        _ => None,
+    }
+}
+
 pub(super) struct Tab {
     index: usize,
     target: Option<egui::Id>,
@@ -352,52 +377,44 @@ impl TabOrder {
             ui.memory(|m| (0..=N + 1).find(|&i| control(i).is_some_and(|id| m.has_focus(id))));
         ui.input(|input| {
             for (index, event) in input.events.iter().enumerate() {
-                if let Some(click) = press(event) {
-                    current = shown
-                        .iter()
-                        .position(|last| last.is_some_and(|last| last.rect.contains(click.pos)))
-                        .map(|i| i + 1);
-                    order.destination = None;
-                } else if let Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                    && let Some(i) = current
-                {
-                    current = i
-                        .checked_add_signed(if modifiers.shift { -1 } else { 1 })
-                        .filter(|&i| i <= N + 1);
-                    let target = current.and_then(editor);
-                    let destination = if let Some(target) = target {
-                        (target, FocusDirection::None)
-                    } else if let Some(source) = control(i) {
-                        (
-                            source,
-                            if modifiers.shift {
-                                FocusDirection::Previous
-                            } else {
-                                FocusDirection::Next
-                            },
-                        )
-                    } else {
-                        continue;
-                    };
-                    order.steps.push(Tab { index, target });
-                    order.destination = Some(destination);
-                } else if matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Escape,
-                        pressed: true,
-                        ..
+                match focus_change(event) {
+                    Some(FocusChange::Press(pos)) => {
+                        current = shown
+                            .iter()
+                            .position(|last| last.is_some_and(|last| last.rect.contains(pos)))
+                            .map(|i| i + 1);
+                        order.destination = None;
                     }
-                ) {
-                    // Escape surrenders focus. Text and editing keys on a
-                    // neighboring control leave its place in the Tab order intact.
-                    current = None;
-                    order.destination = None;
+                    Some(FocusChange::Leave) => {
+                        current = None;
+                        order.destination = None;
+                    }
+                    Some(FocusChange::Tab { shift }) => {
+                        let Some(i) = current else {
+                            continue;
+                        };
+                        current = i
+                            .checked_add_signed(if shift { -1 } else { 1 })
+                            .filter(|&i| i <= N + 1);
+                        let target = current.and_then(editor);
+                        let destination = if let Some(target) = target {
+                            (target, FocusDirection::None)
+                        } else if let Some(source) = control(i) {
+                            (
+                                source,
+                                if shift {
+                                    FocusDirection::Previous
+                                } else {
+                                    FocusDirection::Next
+                                },
+                            )
+                        } else {
+                            continue;
+                        };
+                        order.steps.push(Tab { index, target });
+                        order.destination = Some(destination);
+                    }
+                    None => {}
                 }
             }
         });

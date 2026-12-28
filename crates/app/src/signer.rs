@@ -501,7 +501,9 @@ mod tests {
 
     #[test]
     fn commands_without_options_reject_extra_arguments() {
-        let vault = Vault { group: "".into() };
+        let vault = Vault {
+            group: String::new(),
+        };
         for op in ["public-key", "sign", "delete"] {
             for line in ["extra", "--ttl 1"] {
                 let result = run(&vault, op, "bot", &args(line));

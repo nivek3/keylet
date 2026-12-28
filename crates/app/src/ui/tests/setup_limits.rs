@@ -9,15 +9,25 @@ fn draw(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) -> egui
 }
 
 fn paste(app: &mut WalletApp, ctx: &egui::Context, label: &str, value: &str) {
-    let out = draw(app, ctx, screen());
-    let mut click = screen();
+    replace_field(app, ctx, label, screen(), Event::Paste(value.into()));
+}
+
+fn replace_field(
+    app: &mut WalletApp,
+    ctx: &egui::Context,
+    label: &str,
+    mut input: egui::RawInput,
+    edit: Event,
+) {
+    let out = draw(app, ctx, input.clone());
+    let mut click = input.clone();
     test_ui::click(
         &mut click,
         test_ui::text_rect(&out, label).left_bottom() + egui::vec2(50.0, 20.0),
     );
     draw(app, ctx, click);
-    let mut input = select_all_input();
-    input.events.push(Event::Paste(value.into()));
+    input.events.extend(select_all_input().events);
+    input.events.push(edit);
     draw(app, ctx, input);
 }
 
@@ -29,6 +39,16 @@ fn backspace(app: &mut WalletApp, ctx: &egui::Context) {
     );
 }
 
+fn submit_details(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) {
+    let mut click = egui::RawInput {
+        screen_rect: input.screen_rect,
+        ..Default::default()
+    };
+    let out = draw(app, ctx, input);
+    test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
+    draw(app, ctx, click);
+}
+
 fn check_details(app: &mut WalletApp, ctx: &egui::Context, label: &str, valid: &str) {
     for (suffix, stage) in [
         ("xy", Stage::Details),
@@ -37,10 +57,7 @@ fn check_details(app: &mut WalletApp, ctx: &egui::Context, label: &str, valid: &
     ] {
         paste(app, ctx, label, &format!("{valid}{suffix}"));
         backspace(app, ctx);
-        let out = draw(app, ctx, screen());
-        let mut click = screen();
-        test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
-        draw(app, ctx, click);
+        submit_details(app, ctx, screen());
         assert_eq!(app.stage, stage, "{:?} {label}", app.setup);
         assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
     }
@@ -103,12 +120,48 @@ fn signer_rejects_pasted_suffixes_even_after_padding() {
     assert_eq!(app.signer_view.request().unwrap().name, name);
 }
 
+const IDENTIFIER_FIELDS: [(Curve, &str, usize); 2] = [
+    (Curve::Secp256k1, "Ethereum address (optional)", 20),
+    (Curve::Ed25519, "Ed25519 public key (hex, optional)", 32),
+];
+
+#[test]
+fn import_rejects_malformed_pasted_identifiers_until_cleared() {
+    let compact = || test_ui::screen(440.0, 480.0);
+    for (curve, label, bytes) in IDENTIFIER_FIELDS {
+        let identifier = format!("0x{}", "11".repeat(bytes));
+        for value in [
+            format!("{identifier}deadbeef"),
+            format!("{identifier}{}", " ".repeat(128)),
+            "0x123".into(),
+        ] {
+            let mut app = import_details(curve);
+            let ctx = test_ui::context();
+            replace_field(
+                &mut app,
+                &ctx,
+                label,
+                compact(),
+                Event::Paste(value.clone()),
+            );
+            assert_eq!(app.expected.complete(), Ok(value.as_str()), "{label}");
+            submit_details(&mut app, &ctx, compact());
+            assert_eq!(app.stage, Stage::Details, "{label}: {value:?}");
+            assert!(!app.message.is_empty(), "{label}: {value:?}");
+
+            let delete = test_ui::key_event(egui::Key::Backspace, egui::Modifiers::NONE);
+            replace_field(&mut app, &ctx, label, compact(), delete);
+            assert_eq!(app.expected.complete(), Ok(""), "{label}");
+            submit_details(&mut app, &ctx, compact());
+            assert_eq!(app.stage, Stage::Secrets, "{label}");
+            assert!(app.message.is_empty(), "{label}");
+        }
+    }
+}
+
 #[test]
 fn expected_identifier_cannot_drop_a_suffix_after_padding() {
-    for (curve, label, bytes) in [
-        (Curve::Secp256k1, "Ethereum address (optional)", 20),
-        (Curve::Ed25519, "Ed25519 public key (hex, optional)", 32),
-    ] {
+    for (curve, label, bytes) in IDENTIFIER_FIELDS {
         let mut app = import_details(curve);
         let ctx = test_ui::context();
         let identifier = format!("0x{}", "11".repeat(bytes));
@@ -135,10 +188,7 @@ fn expected_identifier_checks_the_commit_instead_of_the_ime_candidate() {
         Event::Ime(ImeEvent::Commit("12".into())),
         Event::Ime(ImeEvent::Disabled),
     ]);
-    let out = draw(&mut app, &ctx, commit);
-    let mut click = screen();
-    test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
-    draw(&mut app, &ctx, click);
+    submit_details(&mut app, &ctx, commit);
     assert_eq!(app.stage, Stage::Details);
     assert_eq!(app.expected.complete().unwrap(), format!("{identifier}2"));
 }

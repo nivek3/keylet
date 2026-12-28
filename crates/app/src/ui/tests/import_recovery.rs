@@ -75,6 +75,33 @@ fn filled_import() -> (WalletApp, egui::Context) {
 }
 
 #[test]
+fn import_checks_supplied_identifiers_before_saving() {
+    for (curve, expected, mismatch) in [
+        (
+            Curve::Secp256k1,
+            "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+            WalletError::Address,
+        ),
+        (
+            Curve::Ed25519,
+            "0x0bf32b9f0db09672038fea36139b18f98a5f0149ef4ce0332e44b9a77e83c22d",
+            WalletError::PublicKey,
+        ),
+    ] {
+        let mut app = import_details(curve);
+        app.stage = Stage::Secrets;
+        click_label(&mut app, &test_ui::context(), "No passphrase");
+        app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
+        app.prepare_wallet().unwrap();
+        assert_eq!(app.identifier, expected);
+        app.expected = expected.into();
+        app.prepare_wallet().unwrap();
+        app.expected = format!("0x{}", "0".repeat(expected.len() - 2)).into();
+        assert_eq!(app.prepare_wallet().err(), Some(mismatch));
+    }
+}
+
+#[test]
 fn expected_identifier_mismatch_allows_retry_without_reentering_secrets() {
     let (mut app, _ctx) = filled_import();
     app.expected = format!("0x{}", "00".repeat(20)).into();

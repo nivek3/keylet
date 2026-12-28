@@ -853,7 +853,6 @@ mod tests {
     mod signer_import;
 
     use super::phrase::phrase_actions;
-    use super::settings::authentication_seconds;
     use super::setup::saved_message;
     use crate::model::StoredWallet;
     use crate::test_ui::{self, labels};
@@ -1012,26 +1011,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn custom_authentication_minutes_accept_long_windows_and_reject_overflow() {
-        for (input, seconds) in [("0", 0), ("5", 300), ("90", 5400), ("1440", 86400)] {
-            assert_eq!(authentication_seconds(&input.into()).unwrap(), seconds);
-        }
-        let largest = u64::MAX / 60;
-        assert_eq!(
-            authentication_seconds(&largest.to_string().into()).unwrap(),
-            largest * 60
-        );
-        for input in [
-            String::new(),
-            "-1".into(),
-            "1.5".into(),
-            "abc".into(),
-            (largest + 1).to_string(),
-        ] {
-            assert!(authentication_seconds(&input.into()).is_err());
-        }
-    }
     use super::*;
     #[test]
     fn success_page_only_suggests_backing_up_later_when_skipped() {

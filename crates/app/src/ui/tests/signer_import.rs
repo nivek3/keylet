@@ -94,6 +94,19 @@ fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
     test_ui::text_rect(&draw(&mut app, screen(), true), empty);
 }
 
+#[track_caller]
+fn widget_rect(ctx: &egui::Context, id: impl Into<Id>) -> egui::Rect {
+    ctx.read_response(id.into()).unwrap().rect
+}
+
+fn search_icon(ctx: &egui::Context) -> egui::Pos2 {
+    widget_rect(ctx, "wallet-search-background").left_center() + egui::vec2(4., 0.)
+}
+
+fn name_start(out: &egui::FullOutput) -> egui::Pos2 {
+    test_ui::text_rect(out, "demo").left_center() + egui::vec2(1., 0.)
+}
+
 fn signer_edit_form() -> (WalletApp, egui::Context, egui::Pos2) {
     let ctx = test_ui::context();
     let mut app = test_app();
@@ -152,12 +165,7 @@ fn signer_edit_keeps_selection_and_corrections_before_pointer_down() {
     test_ui::text_rect(&out, "demob");
 
     draw_signer(&mut app, &ctx, vec![release]);
-    let key = ctx
-        .read_response(Id::new("signer-import"))
-        .unwrap()
-        .rect
-        .right_center()
-        - egui::vec2(1.0, 0.0);
+    let key = widget_rect(&ctx, "signer-import").right_center() - egui::vec2(1.0, 0.0);
     let mut input = egui::RawInput::default();
     input.events.push(Event::Text("c".into()));
     test_ui::click(&mut input, key);
@@ -225,11 +233,7 @@ fn signer_edit_tab_keeps_the_preceding_commit() {
 #[test]
 fn signer_edit_can_switch_twice_in_one_frame() {
     let (mut app, ctx, name) = signer_edit_form();
-    let key = ctx
-        .read_response(Id::new("signer-import"))
-        .unwrap()
-        .rect
-        .center();
+    let key = widget_rect(&ctx, "signer-import").center();
     let mut input = egui::RawInput::default();
     test_ui::click(&mut input, key);
     input
@@ -267,11 +271,7 @@ fn signer_window(ctx: &egui::Context) -> impl FnMut(egui::RawInput) -> egui::Ful
 fn signer_edit_search_receives_only_the_text_after_the_click() {
     let ctx = test_ui::context();
     let mut draw = signer_window(&ctx);
-    let search = ctx
-        .read_response(Id::new("wallet-search"))
-        .unwrap()
-        .rect
-        .center();
+    let search = widget_rect(&ctx, "wallet-search").center();
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut raw = screen();
     raw.events.push(Event::Text("fixture".into()));
@@ -289,12 +289,7 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     let cleared = draw(screen());
     test_ui::text_rect(&cleared, "Search");
 
-    let icon = ctx
-        .read_response(Id::new("wallet-search-background"))
-        .unwrap()
-        .rect
-        .left_center()
-        + egui::vec2(4., 0.);
+    let icon = search_icon(&ctx);
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut input = screen();
     test_ui::click(&mut input, icon);
@@ -388,16 +383,9 @@ fn signer_edit_late_commit_after_focus_loss_is_discarded() {
 fn signer_edit_uses_the_intermediate_click_position() {
     let (mut app, ctx, _) = signer_edit_form();
     let out = draw_signer(&mut app, &ctx, vec![]);
-    let key = ctx
-        .read_response(Id::new("signer-import"))
-        .unwrap()
-        .rect
-        .center();
+    let key = widget_rect(&ctx, "signer-import").center();
     let mut input = egui::RawInput::default();
-    test_ui::click(
-        &mut input,
-        test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
-    );
+    test_ui::click(&mut input, name_start(&out));
     input.events.push(Event::Text("x".into()));
     test_ui::click(&mut input, key);
     let out = draw_signer(&mut app, &ctx, input.events);
@@ -423,13 +411,7 @@ fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
         test_ui::click(&mut input, test_ui::text_rect(&out, change).center());
         draw(input);
         let mut input = screen();
-        test_ui::click(
-            &mut input,
-            ctx.read_response(Id::new("wallet-search"))
-                .unwrap()
-                .rect
-                .center(),
-        );
+        test_ui::click(&mut input, widget_rect(&ctx, "wallet-search").center());
         draw(input);
         let mut late = screen();
         late.events.extend([
@@ -503,10 +485,7 @@ fn signer_edit_clearing_search_ends_its_composition_before_a_new_key_commit() {
         if escape {
             test_ui::press(&mut clear, egui::Key::Escape);
         } else {
-            let bar = ctx
-                .read_response(Id::new("wallet-search-background"))
-                .unwrap()
-                .rect;
+            let bar = widget_rect(&ctx, "wallet-search-background");
             test_ui::click(&mut clear, bar.right_center() - egui::vec2(16., 0.));
         }
         draw(clear);
@@ -525,17 +504,8 @@ fn signer_edit_search_background_only_takes_its_own_release() {
     let ctx = test_ui::context();
     let mut draw = signer_window(&ctx);
     draw(screen());
-    let key = ctx
-        .read_response(Id::new("signer-import"))
-        .unwrap()
-        .rect
-        .center();
-    let search = ctx
-        .read_response(Id::new("wallet-search-background"))
-        .unwrap()
-        .rect
-        .left_center()
-        + egui::vec2(4., 0.);
+    let key = widget_rect(&ctx, "signer-import").center();
+    let search = search_icon(&ctx);
     let mut input = screen();
     test_ui::click(&mut input, key);
     input.events.push(Event::Text("alpha".into()));
@@ -556,31 +526,56 @@ fn signer_edit_search_background_only_takes_its_own_release() {
 
 #[test]
 fn signer_name_edits_follow_each_click_in_order() {
-    for visit_key in [true, false] {
+    #[derive(Debug)]
+    enum FirstClick {
+        OnOpen,
+        AfterIdleFrame,
+        WithTyping,
+    }
+    use FirstClick::{AfterIdleFrame, OnOpen, WithTyping};
+
+    for (first, visit_key, clicks, expected) in [
+        (OnOpen, true, 1, "ydemox"),
+        (OnOpen, false, 1, "ydemox"),
+        (AfterIdleFrame, false, 2, "y"),
+        (AfterIdleFrame, true, 2, "y"),
+        (WithTyping, false, 1, "ydemox"),
+    ] {
         let (mut app, ctx, name) = signer_edit_form();
         let mut raw = egui::RawInput::default();
-        test_ui::click(&mut raw, name);
-        let out = draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
-        let start = test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.);
+        let start = match first {
+            OnOpen => {
+                test_ui::click(&mut raw, name);
+                let out = draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+                name_start(&out)
+            }
+            AfterIdleFrame | WithTyping => {
+                let out = draw_signer(&mut app, &ctx, vec![]);
+                let start = name_start(&out);
+                test_ui::click(&mut raw, name);
+                if matches!(first, AfterIdleFrame) {
+                    draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+                }
+                start
+            }
+        };
+
         raw.events.push(Event::Text("x".into()));
         if visit_key {
-            let key = ctx
-                .read_response(Id::new("signer-import"))
-                .unwrap()
-                .rect
-                .center();
-            test_ui::click(&mut raw, key);
+            test_ui::click(&mut raw, widget_rect(&ctx, "signer-import").center());
             raw.events.push(Event::Text("fixture".into()));
         }
-        test_ui::click(&mut raw, start);
+        for _ in 0..clicks {
+            test_ui::click(&mut raw, start);
+        }
         raw.events.push(Event::Text("y".into()));
         let out = draw_signer(&mut app, &ctx, raw.events);
         assert_eq!(
             app.signer_view.name.complete(),
-            Ok("ydemox"),
-            "visit_key={visit_key}"
+            Ok(expected),
+            "first={first:?}, clicks={clicks}, visit_key={visit_key}"
         );
-        test_ui::text_rect(&out, "ydemox");
+        test_ui::text_rect(&out, expected);
         assert!(!labels(&out).any(|s| s.contains("fixture")));
         if visit_key {
             test_ui::text_rect(&out, "•••••••");
@@ -589,45 +584,11 @@ fn signer_name_edits_follow_each_click_in_order() {
 }
 
 #[test]
-fn signer_name_selection_keeps_distinct_clicks_separate() {
-    for (double, visit_key) in [(true, false), (true, true), (false, false)] {
-        let (mut app, ctx, name) = signer_edit_form();
-        let mut raw = egui::RawInput::default();
-        let out = draw_signer(&mut app, &ctx, vec![]);
-        let start = test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.);
-        test_ui::click(&mut raw, name);
-        if double {
-            draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
-        }
-        raw.events.push(Event::Text("x".into()));
-        if visit_key {
-            let key = ctx
-                .read_response(Id::new("signer-import"))
-                .unwrap()
-                .rect
-                .center();
-            test_ui::click(&mut raw, key);
-            raw.events.push(Event::Text("fixture".into()));
-        }
-        if double {
-            test_ui::click(&mut raw, start);
-        }
-        test_ui::click(&mut raw, start);
-        raw.events.push(Event::Text("y".into()));
-        draw_signer(&mut app, &ctx, raw.events);
-        assert_eq!(
-            app.signer_view.name.complete(),
-            Ok(if double { "y" } else { "ydemox" })
-        );
-    }
-}
-
-#[test]
 fn signer_private_click_uses_last_position_before_input() {
     let (mut app, ctx, name) = signer_edit_form();
     draw_signer(&mut app, &ctx, vec![Event::Text("fixture".into())]);
     let id = Id::new("signer-import");
-    let rect = ctx.read_response(id).unwrap().rect;
+    let rect = widget_rect(&ctx, id);
     let mut raw = screen();
     test_ui::click(&mut raw, rect.center());
     test_ui::click(&mut raw, name);
@@ -660,20 +621,11 @@ fn search_keeps_edits_before_the_first_caret_click() {
             raw.events
                 .push(test_ui::key_event(egui::Key::F, egui::Modifiers::COMMAND));
         } else {
-            let icon = ctx
-                .read_response(Id::new("wallet-search-background"))
-                .unwrap()
-                .rect
-                .left_center()
-                + egui::vec2(4., 0.);
+            let icon = search_icon(&ctx);
             test_ui::click(&mut raw, icon);
         }
         raw.events.push(Event::Text("x".into()));
-        let search = ctx
-            .read_response(Id::new("wallet-search"))
-            .unwrap()
-            .rect
-            .center();
+        let search = widget_rect(&ctx, "wallet-search").center();
         test_ui::click(&mut raw, search);
         raw.events.push(Event::Text("y".into()));
         test_ui::text_rect(&draw(raw), "xy");
@@ -694,7 +646,7 @@ fn only_nearby_consecutive_clicks_select_a_word() {
         let mut raw = screen();
         test_ui::click(&mut raw, rect.right_center());
         let caret = if visit_key {
-            let key = ctx.read_response(Id::new("signer-import")).unwrap().rect;
+            let key = widget_rect(&ctx, "signer-import");
             test_ui::click(&mut raw, key.center());
             rect.right_center()
         } else {
@@ -749,11 +701,7 @@ fn leaving_name_and_clicking_key_keeps_focus_on_the_key() {
     use egui::{Key, Modifiers};
     for shift in [Modifiers::SHIFT, Modifiers::NONE] {
         let (mut app, ctx, name) = signer_edit_form();
-        let key = ctx
-            .read_response(Id::new("signer-import"))
-            .unwrap()
-            .rect
-            .center();
+        let key = widget_rect(&ctx, "signer-import").center();
         let mut raw = screen();
         test_ui::click(&mut raw, name);
         raw.events.extend([
@@ -785,11 +733,7 @@ fn tabbing_back_then_clicking_key_finishes_the_name_first() {
         test_ui::key_event(Key::Tab, Modifiers::SHIFT),
         Event::Text("y".into()),
     ]);
-    let key = ctx
-        .read_response(Id::new("signer-import"))
-        .unwrap()
-        .rect
-        .center();
+    let key = widget_rect(&ctx, "signer-import").center();
     test_ui::click(&mut raw, key);
     raw.events.push(Event::Text("fixture".into()));
     let out = draw_signer(&mut app, &ctx, raw.events);

@@ -179,7 +179,9 @@ impl AuthenticationReuse {
     ) -> Option<std::result::Result<(), String>> {
         let p = theme::palette(ui);
         theme::section(ui, "Authentication reuse");
-        let clicks = self.tabs.show(ui, |ui, tabs| {
+        let mut group = std::mem::take(&mut self.tabs);
+        let mut result = None;
+        group.show(ui, |ui, tabs| {
             theme::group(ui, |ui| {
                 theme::form_row(ui, "Node.js", |ui| {
                     minute_field(ui, tabs, &mut self.node_minutes, &[0, 5, 15]);
@@ -209,9 +211,12 @@ impl AuthenticationReuse {
             }
 
             ui.add_space(12.0);
-            theme::button_bar(ui, None, None, theme::Action::primary("Save"))
+            if tabs.submit(ui, "Save") && !matches!(result, Some(Ok(()))) {
+                result = Some(self.save(store));
+            }
         });
-        clicks.default.then(|| self.save(store))
+        self.tabs = group;
+        result
     }
 }
 

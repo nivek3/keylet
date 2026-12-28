@@ -435,3 +435,26 @@ fn switching_curves_discards_the_previous_identifier_but_validates_later_edits()
         }
     }
 }
+
+#[test]
+fn correcting_the_identifier_after_continue_requires_another_submission() {
+    use egui::{Key, Modifiers};
+    let mut app = import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let valid = format!("0x{}", "1".repeat(40));
+    paste(
+        &mut app,
+        &ctx,
+        "Ethereum address (optional)",
+        &format!("{valid}1"),
+    );
+    let mut raw = key_input(Key::Tab, Modifiers::NONE);
+    test_ui::press(&mut raw, Key::Enter);
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Backspace);
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.stage, Stage::Details);
+    assert_ne!(app.message, "");
+    assert_eq!(app.expected.complete(), Ok(valid.as_str()));
+}

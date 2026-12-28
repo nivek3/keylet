@@ -258,7 +258,11 @@ impl WalletApp {
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
         theme::stepper(ui, self.setup_steps(), 0);
-        let proceed = self.details_tabs.show(ui, |ui, tabs| {
+        let mut group = std::mem::take(&mut self.details_tabs);
+        group.show(ui, |ui, tabs| {
+            if self.stage == Stage::Secrets {
+                return;
+            }
             if self.setup == WalletSetup::Create {
                 tabs.public_field(ui, "Wallet name", &mut self.name);
                 theme::hint(
@@ -306,9 +310,9 @@ impl WalletApp {
                 tabs.public_field(ui, identifier, &mut self.expected);
             }
             ui.add_space(12.0);
-            theme::button_bar(ui, None, None, Action::primary("Continue"))
-        });
-        if proceed.default {
+            if !tabs.submit(ui, "Continue") {
+                return;
+            }
             let request = match self.request() {
                 Ok(request) => request,
                 Err(error) => {
@@ -326,7 +330,8 @@ impl WalletApp {
                 self.message.clear();
                 self.stage = Stage::Secrets;
             }
-        }
+        });
+        self.details_tabs = group;
     }
 
     fn path_hint(&self, ui: &mut egui::Ui) {

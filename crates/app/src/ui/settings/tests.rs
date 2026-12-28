@@ -1031,3 +1031,73 @@ fn save_checks_edits_after_the_last_keyboard_preset() {
         }
     }
 }
+
+#[test]
+fn a_click_after_a_keyboard_preset_positions_the_new_caret() {
+    use egui::{Event, Key, Modifiers};
+    let store = Store::new();
+    let mut auth = AuthenticationReuse::default();
+    auth.open(&store);
+    let ctx = test_ui::context();
+    let draw = minute_form(&ctx, &store);
+    let out = draw(&mut auth, vec![]);
+    let field = test_ui::text_rect(&out, "88");
+    let mut raw = test_ui::screen(460., 440.);
+    test_ui::click(&mut raw, field.center());
+    draw(&mut auth, std::mem::take(&mut raw.events));
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Enter);
+    test_ui::click(&mut raw, field.left_center() + egui::vec2(1., 0.));
+    raw.events.push(Event::Text("1".into()));
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+    test_ui::padded_panel(&ctx, raw, 16, |ui| {
+        assert_eq!(auth.show(ui, &store), Some(Ok(())));
+    });
+    assert_eq!(store.writes.take(), [("node", 4620), ("signer", 900)]);
+}
+
+#[test]
+fn returning_to_the_field_after_save_edits_only_the_draft() {
+    use egui::{Event, Key, Modifiers};
+    for (mouse, invalid) in [(true, false), (false, false), (false, true)] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let field = test_ui::text_rect(&out, "88").center();
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, field);
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+        raw.events.extend([
+            select(),
+            Event::Paste(if invalid {
+                "x".repeat(2048)
+            } else {
+                "0".into()
+            }),
+        ]);
+        if mouse {
+            test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+            test_ui::click(&mut raw, field);
+        } else {
+            test_ui::press(&mut raw, Key::Tab);
+            test_ui::press(&mut raw, Key::Enter);
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+        }
+        raw.events.extend([select(), Event::Text("5".into())]);
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store).unwrap().is_err(), invalid);
+        });
+        if invalid {
+            assert_eq!(store.writes.take(), []);
+        } else {
+            assert_eq!(store.writes.take(), [("node", 4620), ("signer", 0)]);
+        }
+        assert_eq!(auth.signer_minutes.complete(), Ok("5"));
+    }
+}

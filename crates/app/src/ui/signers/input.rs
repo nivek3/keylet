@@ -19,7 +19,7 @@ impl WalletApp {
         );
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         let cursor = galley.cursor_from_pos(offset);
-        crate::ui::phrase::set_cursor(ui.ctx(), id, cursor.index);
+        crate::ui::secret_input::set_cursor(ui.ctx(), id, cursor.index);
     }
 
     pub(in crate::ui) fn prepare_signer_editor(&mut self, ui: &Ui, id: Option<Id>) {

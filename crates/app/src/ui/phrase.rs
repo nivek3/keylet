@@ -1,17 +1,16 @@
 use super::{
     WalletApp,
     editor_input::EditorInput,
-    secret_input::{SecretInput, secret_input_field},
+    secret_input::{
+        SecretInput, secret_input_field, set_cursor, show_secret_edit, track_secret_edit,
+    },
 };
 use crate::{
     macos::Clipboard,
     model::{MAX_SECRET_BYTES, Result, WalletError},
     theme,
 };
-use eframe::egui::{
-    self, Id, TextBuffer, TextEdit,
-    text::{CCursor, CCursorRange},
-};
+use eframe::egui::{self, Id, TextBuffer, TextEdit};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -156,14 +155,6 @@ pub(super) struct ImportPhrase {
 pub(super) struct WordRemoval {
     keep: usize,
     pub(super) filled: usize,
-}
-
-pub(super) fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
-    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    state
-        .cursor
-        .set_char_range(Some(CCursorRange::one(CCursor::new(index))));
-    state.store(ctx, id);
 }
 
 impl Default for ImportPhrase {
@@ -352,8 +343,17 @@ impl ImportPhrase {
     }
 
     pub(super) fn show_words(&mut self, ui: &mut egui::Ui, edits: &EditorInput) {
+        // Revealing a word only changes its paint. Clipboard and widget events stay masked.
+        let mut show_word = |ui: &egui::Ui, text: &dyn TextBuffer, _: f32| {
+            ui.painter().layout_no_wrap(
+                text.as_str().to_owned(),
+                egui::FontId::monospace(13.0),
+                theme::palette(ui).ink,
+            )
+        };
         let mut next = None;
         word_grid(ui, self.words.len(), 0.0, |ui, i, label, rect| {
+            let id = Self::id(i);
             let word = &mut self.words[i];
             // One TextEdit owns the whole cell. The number sits in its left
             // margin, so clicks there also set focus before keyboard input.
@@ -363,16 +363,17 @@ impl ImportPhrase {
                 ..CELL_PADDING
             };
             let (field, before) = track_secret_edit(word, self.paste_failed, |buffer| {
-                edits.show(&mut editor, Self::id(i), |ui| {
-                    secret_edit(
-                        ui,
-                        Self::id(i),
-                        buffer,
-                        WORD_INPUT_LIMIT,
-                        self.visible_until.is_some(),
-                        margin,
-                    )
-                    .labelled_by(label)
+                edits.show(&mut editor, id, |ui| {
+                    let mut edit = TextEdit::singleline(buffer)
+                        .id(id)
+                        .char_limit(WORD_INPUT_LIMIT)
+                        .margin(margin)
+                        .min_size(ui.max_rect().size())
+                        .vertical_align(egui::Align::Center);
+                    if self.visible_until.is_some() {
+                        edit = edit.layouter(&mut show_word);
+                    }
+                    show_secret_edit(ui, edit).labelled_by(label)
                 })
             });
             if field.changed() {
@@ -596,121 +597,6 @@ pub(super) fn phrase_actions(ui: &mut egui::Ui, shown: bool, copied: bool) -> Op
     }
 }
 
-// egui can report a change on a no-op Backspace or a replacement with the
-// original value. Snapshot only on the first mutation of a failed field and
-// compare after the entire edit, including any word splitting.
-struct TrackedSecretBuffer<T: Zeroize> {
-    value: Zeroizing<T>,
-    before: Option<Zeroizing<String>>,
-}
-
-impl<T: TextBuffer + Zeroize + 'static> TextBuffer for TrackedSecretBuffer<T> {
-    fn type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
-
-    fn is_mutable(&self) -> bool {
-        true
-    }
-
-    fn as_str(&self) -> &str {
-        self.value.as_str()
-    }
-
-    fn insert_text(&mut self, text: &str, char_index: usize) -> usize {
-        if !text.is_empty() {
-            self.before
-                .get_or_insert_with(|| Zeroizing::new(self.value.as_str().to_owned()));
-        }
-        self.value.insert_text(text, char_index)
-    }
-
-    fn delete_char_range(&mut self, range: std::ops::Range<usize>) {
-        if !range.is_empty() && range.start < self.value.as_str().chars().count() {
-            self.before
-                .get_or_insert_with(|| Zeroizing::new(self.value.as_str().to_owned()));
-        }
-        self.value.delete_char_range(range);
-    }
-}
-
-pub(super) fn track_secret_edit<T: TextBuffer + Zeroize + Default + 'static>(
-    value: &mut Zeroizing<T>,
-    failed: bool,
-    edit: impl FnOnce(&mut dyn TextBuffer) -> egui::Response,
-) -> (egui::Response, Option<Zeroizing<String>>) {
-    if !failed {
-        return (edit(&mut **value), None);
-    }
-    let mut buffer = TrackedSecretBuffer {
-        value: std::mem::take(value),
-        before: None,
-    };
-    let response = edit(&mut buffer);
-    *value = buffer.value;
-    (response, buffer.before)
-}
-
-pub(super) fn secret_field(
-    ui: &mut egui::Ui,
-    label: &str,
-    id: &str,
-    value: &mut dyn TextBuffer,
-    char_limit: usize,
-) -> egui::Response {
-    let label = theme::label(ui, label);
-    let field = theme::input_frame_ui(ui).show(ui, |ui| {
-        secret_edit(
-            ui,
-            Id::new(id),
-            value,
-            char_limit,
-            false,
-            egui::Margin::ZERO,
-        )
-    });
-    theme::focus_ring(ui, field.response.rect, field.inner.has_focus());
-    field.inner.labelled_by(label.id)
-}
-
-fn secret_edit(
-    ui: &mut egui::Ui,
-    id: Id,
-    value: &mut dyn TextBuffer,
-    char_limit: usize,
-    reveal: bool,
-    margin: egui::Margin,
-) -> egui::Response {
-    let mut editor = TextEdit::singleline(value)
-        .id(id)
-        .password(true)
-        .frame(false)
-        .margin(margin)
-        .desired_width(f32::INFINITY)
-        .char_limit(char_limit);
-    if margin != egui::Margin::ZERO {
-        editor = editor
-            .min_size(ui.max_rect().size())
-            .vertical_align(egui::Align::Center);
-    }
-    // Only change the painted text. Keep password mode for clipboard and widget events.
-    let mut show_word = |ui: &egui::Ui, text: &dyn TextBuffer, _: f32| {
-        ui.painter().layout_no_wrap(
-            text.as_str().to_owned(),
-            egui::FontId::monospace(13.0),
-            theme::palette(ui).ink,
-        )
-    };
-    if reveal {
-        editor = editor.layouter(&mut show_word);
-    }
-    let mut output = editor.show(ui);
-    // Undo history would otherwise retain additional plaintext copies of secrets.
-    output.state.clear_undoer();
-    output.state.store(ui.ctx(), output.response.id);
-    output.response
-}
-
 impl WalletApp {
     pub(super) fn finish_phrase_copy(&mut self, result: Result<()>, ctx: &egui::Context) {
         match result {
@@ -860,25 +746,6 @@ mod tests {
             *phrase.words[0] = word.into();
             assert_eq!(phrase.phrase().map(drop), expected);
         }
-    }
-
-    #[test]
-    fn failed_field_snapshots_only_the_first_real_mutation() {
-        let mut buffer = TrackedSecretBuffer {
-            value: Zeroizing::new(String::from("字a")),
-            before: None,
-        };
-        buffer.delete_previous_char(CCursor::new(0));
-        buffer.delete_char_range(1..1);
-        buffer.delete_next_char(CCursor::new(2));
-        buffer.insert_text("", 0);
-        assert!(buffer.before.is_none());
-        buffer.delete_char_range(0..1);
-        assert_eq!(buffer.as_str(), "a");
-        buffer.insert_text("字", 0);
-        assert_eq!(buffer.before.as_ref(), Some(&buffer.value));
-        buffer.insert_text("x", 2);
-        assert_ne!(buffer.before.as_ref(), Some(&buffer.value));
     }
 
     #[test]

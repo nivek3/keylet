@@ -34,16 +34,27 @@ pub(crate) fn padded_panel(
     })
 }
 
-pub(crate) fn click(input: &mut RawInput, pos: egui::Pos2) {
-    input.events.push(egui::Event::PointerMoved(pos));
-    for pressed in [true, false] {
-        input.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        });
+fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
     }
+}
+
+pub(crate) fn pointer_down(input: &mut RawInput, pos: egui::Pos2) {
+    input.events.push(egui::Event::PointerMoved(pos));
+    input.events.push(primary_button(pos, true));
+}
+
+pub(crate) fn pointer_up(input: &mut RawInput, pos: egui::Pos2) {
+    input.events.push(primary_button(pos, false));
+}
+
+pub(crate) fn click(input: &mut RawInput, pos: egui::Pos2) {
+    pointer_down(input, pos);
+    pointer_up(input, pos);
 }
 
 pub(crate) fn press(input: &mut RawInput, key: egui::Key) {

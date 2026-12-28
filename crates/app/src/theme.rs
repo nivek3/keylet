@@ -1962,8 +1962,7 @@ mod tests {
             let delete = test_ui::text_rect(&out, "Delete").center();
             let blank = egui::pos2(10., 100.);
             let mut down = screen();
-            test_ui::click(&mut down, if from_blank { blank } else { delete });
-            down.events.pop();
+            test_ui::pointer_down(&mut down, if from_blank { blank } else { delete });
             if gone {
                 down.events.push(Event::PointerGone);
                 down.events.push(Event::PointerMoved(delete));
@@ -1979,12 +1978,7 @@ mod tests {
             }
             draw(down);
             let mut up = screen();
-            up.events.push(Event::PointerButton {
-                pos: delete,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            });
+            test_ui::pointer_up(&mut up, delete);
             draw(up);
         }
     }
@@ -2006,11 +2000,11 @@ mod tests {
 
         // Delete takes the place of Cancel while the pointer is down.
         let mut down = screen(400.);
-        test_ui::click(&mut down, cancel);
-        let mut up = narrow();
-        up.events.push(down.events.pop().unwrap());
+        test_ui::pointer_down(&mut down, cancel);
         draw(down, None);
         draw(narrow(), None);
+        let mut up = narrow();
+        test_ui::pointer_up(&mut up, cancel);
         test_ui::click(&mut up, egui::pos2(10., 100.));
         up.events.push(Event::PointerMoved(cancel));
         draw(up, None);
@@ -2055,15 +2049,11 @@ mod tests {
             let delete = test_ui::text_rect(&out, "Delete").center();
             let edge = cancel - egui::vec2(39., 0.);
             let mut down = screen(400.);
-            test_ui::click(&mut down, edge);
-            let mut up = screen(400. + shift);
-            let mut release = down.events.pop().unwrap();
+            test_ui::pointer_down(&mut down, edge);
             draw(down, false, None);
             draw(screen(400. + shift), true, None);
-            if let Event::PointerButton { pos, .. } = &mut release {
-                pos.x += shift;
-            }
-            up.events.push(release);
+            let mut up = screen(400. + shift);
+            test_ui::pointer_up(&mut up, edge + egui::vec2(shift, 0.));
             test_ui::click(&mut up, delete);
             draw(up, false, Some(Confirmation::Cancel));
         }
@@ -2118,14 +2108,14 @@ mod tests {
                 if prefix {
                     test_ui::click(&mut input, pos("Blank"));
                 }
-                test_ui::click(&mut input, pos(first));
+                let origin = pos(first);
+                test_ui::pointer_down(&mut input, origin);
                 if split {
-                    let release = input.events.pop().unwrap();
                     draw(input, None);
                     draw(screen(), None);
                     input = screen();
-                    input.events.push(release);
                 }
+                test_ui::pointer_up(&mut input, origin);
                 match next {
                     Click(label) => test_ui::click(&mut input, pos(label)),
                     Hover(label) => input.events.push(Event::PointerMoved(pos(label))),

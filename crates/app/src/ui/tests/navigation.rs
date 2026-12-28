@@ -17,16 +17,22 @@ fn app_frame(
     })
 }
 
-fn discard_screen() -> egui::RawInput {
+fn screen() -> egui::RawInput {
     test_ui::screen(920., 640.)
+}
+
+fn click_label(out: &egui::FullOutput, label: &str) -> egui::RawInput {
+    let mut input = screen();
+    test_ui::click(&mut input, test_ui::text_rect(out, label).center());
+    input
 }
 
 fn import_discard_prompt() -> (WalletApp, egui::Context, egui::FullOutput) {
     let mut app = import_phrase::import_details(Curve::Secp256k1);
     let ctx = test_ui::context();
     app.request_navigation(PendingNavigation::AddWallet);
-    app_frame(&mut app, &ctx, discard_screen());
-    let prompt = app_frame(&mut app, &ctx, discard_screen());
+    app_frame(&mut app, &ctx, screen());
+    let prompt = app_frame(&mut app, &ctx, screen());
     (app, ctx, prompt)
 }
 
@@ -35,26 +41,19 @@ fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
     let (mut app, ctx, prompt) = import_discard_prompt();
     let discard = test_ui::text_rect(&prompt, "Discard").center();
     let keep = test_ui::text_rect(&prompt, "Keep editing").center();
-    let mut hover = discard_screen();
-    test_ui::click(
-        &mut hover,
-        test_ui::text_rect(&prompt, "Discard import?").center(),
-    );
+    let mut hover = click_label(&prompt, "Discard import?");
     hover.events.push(Event::PointerMoved(discard));
     app_frame(&mut app, &ctx, hover);
-    test_ui::text_rect(
-        &app_frame(&mut app, &ctx, discard_screen()),
-        "Discard import?",
-    );
+    test_ui::text_rect(&app_frame(&mut app, &ctx, screen()), "Discard import?");
 
-    let mut down = discard_screen();
-    test_ui::click(&mut down, keep);
-    let mut up = discard_screen();
-    up.events.push(down.events.pop().unwrap());
+    let mut down = screen();
+    test_ui::pointer_down(&mut down, keep);
     app_frame(&mut app, &ctx, down);
+    let mut up = screen();
+    test_ui::pointer_up(&mut up, keep);
     test_ui::click(&mut up, discard);
     app_frame(&mut app, &ctx, up);
-    let details = app_frame(&mut app, &ctx, discard_screen());
+    let details = app_frame(&mut app, &ctx, screen());
     assert!(!labels(&details).any(|s| s == "Discard import?"));
     test_ui::text_rect(&details, "demo");
     assert_eq!(app.stage, Stage::Details);
@@ -64,25 +63,18 @@ fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
 fn reopening_discard_ignores_clicks_from_before_it_appeared() {
     for split in [true, false] {
         let (mut app, ctx, prompt) = import_discard_prompt();
-        let mut keep = discard_screen();
-        test_ui::click(
-            &mut keep,
-            test_ui::text_rect(&prompt, "Keep editing").center(),
-        );
-        app_frame(&mut app, &ctx, keep);
+        app_frame(&mut app, &ctx, click_label(&prompt, "Keep editing"));
         assert!(app.pending_navigation.is_none());
         let discard = test_ui::text_rect(&prompt, "Discard").center();
-        let mut reopen = discard_screen();
-        test_ui::click(&mut reopen, discard);
-        let mut next = discard_screen();
-        if split {
-            next.events.push(reopen.events.pop().unwrap());
-        }
+        let mut reopen = screen();
+        let mut next = screen();
+        test_ui::pointer_down(&mut reopen, discard);
+        test_ui::pointer_up(if split { &mut next } else { &mut reopen }, discard);
         reopen.events.push(shortcut(egui::Key::N));
         app_frame(&mut app, &ctx, reopen);
         app_frame(&mut app, &ctx, next);
         assert_eq!(app.stage, Stage::Details);
-        let mut confirm = discard_screen();
+        let mut confirm = screen();
         test_ui::click(&mut confirm, discard);
         app_frame(&mut app, &ctx, confirm);
         assert_eq!(app.stage, Stage::Welcome);
@@ -92,20 +84,18 @@ fn reopening_discard_ignores_clicks_from_before_it_appeared() {
 #[test]
 fn releasing_discard_after_escape_cannot_confirm_the_next_destination() {
     let (mut app, ctx, out) = import_discard_prompt();
-    let mut down = discard_screen();
-    test_ui::click(&mut down, test_ui::text_rect(&out, "Discard").center());
-    let mut up = discard_screen();
-    up.events.push(down.events.pop().unwrap());
+    let discard = test_ui::text_rect(&out, "Discard").center();
+    let mut down = screen();
+    test_ui::pointer_down(&mut down, discard);
     test_ui::press(&mut down, egui::Key::Escape);
     app_frame(&mut app, &ctx, down);
     assert!(app.pending_navigation.is_none());
 
     app.request_navigation(PendingNavigation::NewSigner);
+    let mut up = screen();
+    test_ui::pointer_up(&mut up, discard);
     app_frame(&mut app, &ctx, up);
-    test_ui::text_rect(
-        &app_frame(&mut app, &ctx, discard_screen()),
-        "Discard import?",
-    );
+    test_ui::text_rect(&app_frame(&mut app, &ctx, screen()), "Discard import?");
     assert_eq!(app.stage, Stage::Details);
 }
 
@@ -127,7 +117,6 @@ fn escape_keeps_the_wallet_draft_and_discard_opens_the_original_target() {
         click_back(&mut app, &ctx);
         assert_eq!(app.import.passphrase.validated(), Ok(""));
 
-        let screen = || test_ui::screen(920., 640.);
         let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
         let prompt = |app: &mut WalletApp| {
             let target = Some(PendingNavigation::SelectWallet("other".into()));
@@ -163,9 +152,7 @@ fn escape_keeps_the_wallet_draft_and_discard_opens_the_original_target() {
 
         prompt(&mut app);
         let out = draw(&mut app, screen());
-        let mut discard = screen();
-        test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
-        draw(&mut app, discard);
+        draw(&mut app, click_label(&out, "Discard"));
         draw(&mut app, screen());
         assert_eq!(app.stage, Stage::Wallets);
         assert_eq!(app.selected_wallet.as_deref(), Some("other"));
@@ -201,7 +188,6 @@ fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
         let mut app = backup_app(import_phrase::WORDS);
         app.wallets.push(WalletSummary::named("other".into()));
         let ctx = test_ui::context();
-        let screen = || test_ui::screen(920., 640.);
         let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
             // Keep the synthetic backup window out of system secure input.
             input.focused = false;
@@ -217,18 +203,14 @@ fn sidebar_click_and_shortcut_leave_for_the_first_destination() {
                 ClickBlank => test_ui::click(&mut input, blank),
                 MoveToRow => input.events.push(Event::PointerMoved(row)),
                 MoveToBlank => input.events.push(Event::PointerMoved(blank)),
-                Add => input
-                    .events
-                    .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND)),
+                Add => input.events.push(shortcut(egui::Key::N)),
             }
         }
         draw(&mut app, input);
         let out = draw(&mut app, screen());
         test_ui::text_rect(&out, "Discard wallet setup?");
         assert!(app.pending.is_some());
-        let mut discard = screen();
-        test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
-        draw(&mut app, discard);
+        draw(&mut app, click_label(&out, "Discard"));
         assert!(app.pending.is_none());
         assert_eq!(app.stage, destination);
         if destination == Stage::Wallets {
@@ -248,7 +230,7 @@ fn first_navigation_shortcut_owns_the_prompt_across_frame_boundaries() {
             let mut app = import_phrase::import_details(Curve::Secp256k1);
             let ctx = test_ui::context();
             for batch in keys.chunks(per_frame) {
-                let mut input = test_ui::screen(920., 640.);
+                let mut input = screen();
                 test_ui::press(&mut input, Key::N);
                 input.events.extend(
                     batch
@@ -319,7 +301,7 @@ fn browser(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) -> e
 }
 
 pub(super) fn click_back(app: &mut WalletApp, ctx: &egui::Context) -> egui::FullOutput {
-    let mut click = test_ui::screen(920., 640.);
+    let mut click = screen();
     browser(app, ctx, click.clone());
     test_ui::click(&mut click, BACK);
     browser(app, ctx, click)
@@ -360,10 +342,9 @@ fn settings_returns_to_wallets_from_either_section_without_a_query() {
             app.stage = source;
             app.selected_signer = Some("bot".into());
             let ctx = test_ui::context();
-            let screen = test_ui::screen(920., 640.);
-            browser(&mut app, &ctx, screen.clone());
+            browser(&mut app, &ctx, screen());
             assert_eq!(app.stage, source);
-            return_from_settings(&mut app, &ctx, screen, via);
+            return_from_settings(&mut app, &ctx, screen(), via);
         }
     }
 }
@@ -379,7 +360,7 @@ fn leaving_settings_clears_signer_search_and_accepts_the_next_edit() {
                 "bot",
                 vec![Event::Text("bot".into())],
             ),
-            (test_ui::screen(920., 640.), "bo", compose("bo")),
+            (screen(), "bo", compose("bo")),
         ] {
             let mut app = app_with_signers();
             app.wallets.push(WalletSummary::named("trading".into()));
@@ -433,7 +414,7 @@ fn toolbar_steps_back_through_setup_while_escape_leaves_it_alone() {
             (Stage::Welcome, "Add to Keylet"),
         ] {
             let current = app.stage;
-            let mut input = test_ui::screen(920., 640.);
+            let mut input = screen();
             test_ui::press(&mut input, egui::Key::Escape);
             browser(&mut app, &ctx, input);
             assert_eq!(app.stage, current);
@@ -460,11 +441,9 @@ fn toolbar_steps_back_through_setup_while_escape_leaves_it_alone() {
 fn opening_discard_and_cancelling_backup_in_one_frame_keeps_the_backup() {
     let mut app = backup_app(import_phrase::WORDS);
     let ctx = test_ui::context();
-    let mut input = test_ui::screen(920., 640.);
+    let mut input = screen();
     let out = browser(&mut app, &ctx, input.clone());
-    input
-        .events
-        .push(test_ui::key_event(egui::Key::N, egui::Modifiers::COMMAND));
+    input.events.push(shortcut(egui::Key::N));
     test_ui::click(&mut input, test_ui::text_rect(&out, "Cancel").center());
     browser(&mut app, &ctx, input);
     assert_eq!(app.stage, Stage::Reveal);
@@ -516,7 +495,7 @@ fn toolbar_returns_from_auxiliary_pages_and_is_absent_on_top_level_pages() {
         }
         let ctx = test_ui::context();
         ctx.enable_accesskit();
-        let out = browser(&mut app, &ctx, test_ui::screen(920., 640.));
+        let out = browser(&mut app, &ctx, screen());
         let tree = out.platform_output.accesskit_update.unwrap();
         let visible = tree
             .nodes
@@ -527,7 +506,7 @@ fn toolbar_returns_from_auxiliary_pages_and_is_absent_on_top_level_pages() {
         } else {
             assert!(visible, "{stage:?}");
             if matches!(stage, Stage::Success(_)) {
-                let mut escape = test_ui::screen(920., 640.);
+                let mut escape = screen();
                 test_ui::press(&mut escape, egui::Key::Escape);
                 browser(&mut app, &ctx, escape);
                 assert_eq!(app.stage, stage);
@@ -554,13 +533,12 @@ fn command_line_import_names_the_wallet_above_the_secret_fields() {
 fn leaving_wallet_deletion_for_a_new_wallet_drops_the_checked_plan() {
     let mut app = test_app();
     let ctx = test_ui::context();
-    let screen = || test_ui::screen(920., 640.);
     app.confirm_delete(vec!["demo".into()]);
     let prompt = browser(&mut app, &ctx, screen());
     let label = "I have an offline backup and understand deletion is permanent.";
-    let mut check = screen();
-    test_ui::click(&mut check, test_ui::text_rect(&prompt, label).center());
-    browser(&mut app, &ctx, check);
+    browser(&mut app, &ctx, click_label(&prompt, label));
+    assert!(app.deletion.as_ref().unwrap().plan.confirmed);
+
     let mut leave = screen();
     leave.events.push(shortcut(egui::Key::N));
     browser(&mut app, &ctx, leave);
@@ -575,7 +553,6 @@ fn leaving_wallet_deletion_for_a_new_wallet_drops_the_checked_plan() {
 #[test]
 fn signer_deletion_discards_the_checked_prompt_on_exit() {
     use egui::accesskit::Toggled;
-    let screen = || test_ui::screen(920., 640.);
     let checkbox = "I have verified the public key and understand deletion is permanent.";
     let checked = |out: &egui::FullOutput| {
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
@@ -598,9 +575,7 @@ fn signer_deletion_discards_the_checked_prompt_on_exit() {
         click_signer_action(&mut app, &ctx, "Delete Signer…");
         let prompt = browser(&mut app, &ctx, screen());
         test_ui::text_rect(&prompt, "Delete signer “alpha”?");
-        let mut check = screen();
-        test_ui::click(&mut check, test_ui::text_rect(&prompt, checkbox).center());
-        let prompt = browser(&mut app, &ctx, check);
+        let prompt = browser(&mut app, &ctx, click_label(&prompt, checkbox));
         assert_eq!(checked(&prompt), Toggled::True);
 
         let mut exit = screen();

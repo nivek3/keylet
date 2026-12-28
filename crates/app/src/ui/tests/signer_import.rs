@@ -99,7 +99,7 @@ fn widget_rect(ctx: &egui::Context, id: impl Into<Id>) -> egui::Rect {
     ctx.read_response(id.into()).unwrap().rect
 }
 
-fn search_icon(ctx: &egui::Context) -> egui::Pos2 {
+fn search_left_padding(ctx: &egui::Context) -> egui::Pos2 {
     widget_rect(ctx, "wallet-search-background").left_center() + egui::vec2(4., 0.)
 }
 
@@ -289,10 +289,10 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     let cleared = draw(screen());
     test_ui::text_rect(&cleared, "Search");
 
-    let icon = search_icon(&ctx);
+    let left_padding = search_left_padding(&ctx);
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut input = screen();
-    test_ui::click(&mut input, icon);
+    test_ui::click(&mut input, left_padding);
     input.events.push(Event::Text("icon".into()));
     test_ui::text_rect(&draw(input), "icon");
     let mut compose = screen();
@@ -505,7 +505,7 @@ fn signer_edit_search_background_only_takes_its_own_release() {
     let mut draw = signer_window(&ctx);
     draw(screen());
     let key = widget_rect(&ctx, "signer-import").center();
-    let search = search_icon(&ctx);
+    let search = search_left_padding(&ctx);
     let mut input = screen();
     test_ui::click(&mut input, key);
     input.events.push(Event::Text("alpha".into()));
@@ -621,8 +621,7 @@ fn search_keeps_edits_before_the_first_caret_click() {
             raw.events
                 .push(test_ui::key_event(egui::Key::F, egui::Modifiers::COMMAND));
         } else {
-            let icon = search_icon(&ctx);
-            test_ui::click(&mut raw, icon);
+            test_ui::click(&mut raw, search_left_padding(&ctx));
         }
         raw.events.push(Event::Text("x".into()));
         let search = widget_rect(&ctx, "wallet-search").center();

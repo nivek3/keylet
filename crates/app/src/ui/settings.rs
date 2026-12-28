@@ -86,6 +86,10 @@ fn minute_field(
     presets: &[u64],
 ) {
     let p = theme::palette(ui);
+    tabs.choices(presets.len(), |i| {
+        *value = presets[i].to_string().into();
+        true
+    });
     let current = authentication_seconds(value)
         .ok()
         .map(|seconds| seconds / SECONDS_PER_MINUTE);
@@ -103,7 +107,7 @@ fn minute_field(
             .corner_radius(6)
             .min_size(egui::vec2(30.0, 24.0)),
         );
-        if tabs.button_clicked(&chip) {
+        if tabs.choice_clicked(&chip) {
             *value = minutes.to_string().into();
         }
     }

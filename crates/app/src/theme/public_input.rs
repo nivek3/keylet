@@ -204,10 +204,13 @@ impl PublicInput {
         Ok(text.trim())
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, tabs: &[Tab]) -> egui::Response {
+    pub(super) fn show(&mut self, ui: &mut Ui, tabs: FieldEvents<'_>) -> egui::Response {
         // A preset or mode change can replace the draft before this row
         // renders. Only finish earlier edits on the draft that received them.
         let id = ui.next_auto_id();
+        if tabs.start > 0 {
+            return self.ordered(ui, id, tabs);
+        }
         let Some(last) = self
             .last_shown
             .as_ref()
@@ -216,17 +219,19 @@ impl PublicInput {
         else {
             return super::with_ime_commits(ui, |ui| self.edit(ui, id));
         };
-        if !tabs.is_empty() {
+        if !tabs.steps.is_empty() {
             return self.ordered(ui, id, tabs);
         }
-        let (response, neighbor) = last.draw(ui, |ui, steps| self.ordered(ui, id, steps));
+        let (response, neighbor) = last.draw(ui, |ui, steps| {
+            self.ordered(ui, id, FieldEvents { steps, start: 0 })
+        });
         if let Some(last) = self.last_shown.as_mut() {
             last.tab.neighbor = neighbor;
         }
         response
     }
 
-    fn ordered(&mut self, ui: &mut Ui, id: egui::Id, tabs: &[Tab]) -> egui::Response {
+    fn ordered(&mut self, ui: &mut Ui, id: egui::Id, tabs: FieldEvents<'_>) -> egui::Response {
         ordered_editor(ui, id, egui::Rect::NOTHING, tabs, |ui, click| {
             if let (Some(click), Some(last)) = (click, &self.last_shown) {
                 click.apply(&mut self.editor, &last.galley, last.origin);
@@ -345,7 +350,13 @@ fn focus_change(event: &Event) -> Option<FocusChange> {
     }
 }
 
-pub(super) struct Tab {
+#[derive(Default, Clone, Copy)]
+pub(super) struct FieldEvents<'a> {
+    steps: &'a [Tab],
+    start: usize,
+}
+
+struct Tab {
     index: usize,
     target: Option<egui::Id>,
 }
@@ -376,31 +387,91 @@ pub(crate) struct TabGroup {
 pub(crate) struct TabControls<'a> {
     stops: &'a mut Vec<TabStop>,
     steps: &'a [Tab],
-    presses: Option<&'a [usize]>,
+    presses: Option<&'a [Activation]>,
+    choice: Option<usize>,
 }
 
-impl TabControls<'_> {
+impl<'a> TabControls<'a> {
     pub(crate) fn button_clicked(&mut self, button: &egui::Response) -> bool {
+        let slot = self.stops.len();
+        self.register_button(button)
+            || button.enabled()
+                && self
+                    .presses
+                    .is_some_and(|presses| presses.iter().any(|press| press.slot == slot))
+    }
+
+    // egui synthesizes a click on whichever button has final focus.
+    // With Tab and Enter/Space together, handle the keys separately.
+    fn register_button(&mut self, button: &egui::Response) -> bool {
         if !button.enabled() {
             return false;
         }
-        let index = self.stops.len();
         self.stops.push(TabStop::Button(button.id));
-        // A focused egui button sees every Enter/Space in this pass. In
-        // a Tab sequence only accept keys pressed while on this button.
-        if let Some(presses) = self.presses {
-            button.clicked_by(PointerButton::Primary) || presses.contains(&index)
+        if self.presses.is_some() {
+            button.clicked_by(PointerButton::Primary)
         } else {
             button.clicked()
         }
     }
 
+    // Apply the next row's keyboard choices in event order, not visual
+    // order. A true result starts a new draft for the dependent fields.
+    pub(crate) fn choices(&mut self, count: usize, mut choose: impl FnMut(usize) -> bool) {
+        self.choice = None;
+        let first = self.stops.len();
+        let range = first..first + count;
+        for press in self.presses.unwrap_or_default() {
+            if range.contains(&press.slot) && choose(press.slot - first) {
+                self.choice = Some(press.index);
+            }
+        }
+    }
+
+    pub(crate) fn choice_clicked(&mut self, button: &egui::Response) -> bool {
+        let clicked = self.register_button(button);
+        if clicked && self.presses.is_some() {
+            self.choice = button.ctx.input(|i| {
+                i.events.iter().rposition(|e| {
+                    matches!(
+                        e,
+                        Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                })
+            });
+        }
+        clicked
+    }
+
+    fn events(&self, value: &PublicInput) -> FieldEvents<'a> {
+        // Presets and curves replace only the dependent drafts. Surviving
+        // fields (e.g. the name) still receive their entire edit sequence.
+        let start = if value.last_shown.is_none() && self.presses.is_some() {
+            self.choice.map_or(0, |index| index + 1)
+        } else {
+            0
+        };
+        FieldEvents {
+            steps: self.steps,
+            start,
+        }
+    }
+
     pub(crate) fn text_field(&mut self, ui: &mut Ui, value: &mut PublicInput, width: f32) {
-        self.editor(&super::field_with_tabs(ui, value, width, self.steps));
+        self.editor(&super::field_with_tabs(
+            ui,
+            value,
+            width,
+            self.events(value),
+        ));
     }
 
     pub(crate) fn public_field(&mut self, ui: &mut Ui, title: &str, value: &mut PublicInput) {
-        self.editor(&super::labeled_field(ui, title, value, self.steps));
+        self.editor(&super::labeled_field(ui, title, value, self.events(value)));
     }
 
     fn editor(&mut self, response: &egui::Response) {
@@ -430,6 +501,7 @@ impl TabGroup {
                 stops: &mut self.stops,
                 steps,
                 presses: order.presses.as_deref().filter(|_| !steps.is_empty()),
+                choice: None,
             };
             let mut clicks = draw(ui, &mut controls);
             clicks.default = controls.button_clicked(&clicks.default_button);
@@ -456,11 +528,16 @@ struct Destination {
     offset: isize,
 }
 
+struct Activation {
+    slot: usize,
+    index: usize,
+}
+
 #[derive(Default)]
 struct TabOrder {
     steps: Vec<Tab>,
     destination: Option<Destination>,
-    presses: Option<Vec<usize>>,
+    presses: Option<Vec<Activation>>,
 }
 
 impl TabOrder {
@@ -504,7 +581,7 @@ impl TabOrder {
                     if let Some(slot) = current.and_then(|i| usize::try_from(i).ok())
                         && matches!(stops.get(slot), Some(TabStop::Button(_)))
                     {
-                        presses.push(slot);
+                        presses.push(Activation { slot, index });
                     }
                 }
                 match focus_change(event) {
@@ -705,7 +782,7 @@ fn segments(
     editor: Editor,
     mut focused: bool,
     tab_target: bool,
-    tabs: &[Tab],
+    tabs: FieldEvents<'_>,
 ) -> Vec<Segment> {
     let Editor {
         id,
@@ -716,15 +793,19 @@ fn segments(
     let events = &input.events;
     let mut presses = input.raw.events.iter().filter_map(press);
     let multiple_presses = presses.clone().nth(1).is_some();
-    let mut tabs = tabs.iter().peekable();
+    let mut start = tabs.start.min(events.len());
+    let mut tabs = tabs
+        .steps
+        .iter()
+        .skip_while(|tab| tab.index < tabs.start)
+        .peekable();
     let mut edits = Vec::new();
-    let mut start = 0;
     let mut click: Option<Click> = None;
     let mut editing = false;
-    let mut pending = false;
+    let mut pending = start > 0;
     let mut focus_frame = false;
 
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events.iter().enumerate().skip(start) {
         let (leave, hit) = match event {
             Event::PointerButton { .. } => {
                 let Some(mut next) = press(event) else {
@@ -835,9 +916,16 @@ pub(crate) fn search_editor(
         .filter(|last| last.pass + 1 == pass)
         .unwrap_or(field);
     let (response, neighbor) = last.draw(ui, |ui, tabs| {
-        ordered_editor(ui, id, frame, tabs, |ui, click| {
-            edit_search(ui, id, search, click)
-        })
+        ordered_editor(
+            ui,
+            id,
+            frame,
+            FieldEvents {
+                steps: tabs,
+                start: 0,
+            },
+            |ui, click| edit_search(ui, id, search, click),
+        )
     });
     field.neighbor = neighbor;
     ui.data_mut(|data| data.insert_temp(id, field));
@@ -897,7 +985,7 @@ fn ordered_editor(
     ui: &mut Ui,
     id: egui::Id,
     frame: egui::Rect,
-    tabs: &[Tab],
+    tabs: FieldEvents<'_>,
     mut draw: impl FnMut(&mut Ui, Option<Click>) -> egui::Response,
 ) -> egui::Response {
     if !ui.is_enabled() {
@@ -905,13 +993,14 @@ fn ordered_editor(
     }
     let (outgoing, focus) = ui.memory(|m| {
         (
-            m.had_focus_last_frame(id) || (tabs.is_empty() && m.has_focus(id)),
+            tabs.start == 0
+                && (m.had_focus_last_frame(id) || (tabs.steps.is_empty() && m.has_focus(id))),
             m.focused(),
         )
     });
     // Even reading a previous response can surrender focus on a later
     // click. Let egui resolve the preceding Tab first on both fields.
-    let tab_target = tabs.is_empty()
+    let tab_target = tabs.steps.is_empty()
         && ui.input(|i| i.key_pressed(Key::Tab) && i.pointer.primary_pressed())
         && ui.memory_mut(|m| {
             m.interested_in_focus(id, ui.layer_id());

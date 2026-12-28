@@ -438,6 +438,7 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
 ) -> egui::Response {
     let p = palette(ui);
     let previous = *current;
+    let mut switched = false;
     let thumb_fill = if ui.visuals().dark_mode {
         Color32::from_rgb(82, 82, 86)
     } else {
@@ -452,8 +453,18 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
             // Keep the row compact and preserve visual order in trailing toolbars.
             ui.horizontal(|ui| {
                 let rtl = ui.layout().prefer_right_to_left();
+                let item_at = |i| items[if rtl { items.len() - 1 - i } else { i }];
+                if let Some(tabs) = tabs.as_deref_mut() {
+                    tabs.choices(items.len(), |i| {
+                        let next = item_at(i).0;
+                        let change = next != *current;
+                        switched |= change;
+                        *current = next;
+                        change
+                    });
+                }
                 for i in 0..items.len() {
-                    let (value, label) = items[if rtl { items.len() - 1 - i } else { i }];
+                    let (value, label) = item_at(i);
                     let selected = *current == value;
                     let item = ui.add(
                         egui::Button::new(if selected {
@@ -490,7 +501,7 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
                     focus_ring(ui, item.rect, item.has_focus());
                     if tabs
                         .as_deref_mut()
-                        .map_or_else(|| item.clicked(), |tabs| tabs.button_clicked(&item))
+                        .map_or_else(|| item.clicked(), |tabs| tabs.choice_clicked(&item))
                     {
                         *current = value;
                     }
@@ -498,7 +509,7 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
             });
         })
         .response;
-    if *current != previous {
+    if switched || *current != previous {
         response.mark_changed();
     }
     response
@@ -1074,14 +1085,14 @@ pub(crate) fn with_ime_commits(
 }
 
 pub fn public_field(ui: &mut Ui, title: &str, text: &mut PublicInput) -> egui::Id {
-    labeled_field(ui, title, text, &[]).id
+    labeled_field(ui, title, text, public_input::FieldEvents::default()).id
 }
 
 fn labeled_field(
     ui: &mut Ui,
     title: &str,
     text: &mut PublicInput,
-    tabs: &[public_input::Tab],
+    tabs: public_input::FieldEvents<'_>,
 ) -> egui::Response {
     let label = label(ui, title);
     let field = field_with_tabs(ui, text, f32::INFINITY, tabs).labelled_by(label.id);
@@ -1183,14 +1194,14 @@ pub fn destructive_buttons(
 
 /// A bordered single-line field for use inside a `form_row`, at most `width` wide.
 pub fn text_field(ui: &mut Ui, value: &mut PublicInput, width: f32) -> egui::Response {
-    field_with_tabs(ui, value, width, &[])
+    field_with_tabs(ui, value, width, public_input::FieldEvents::default())
 }
 
 fn field_with_tabs(
     ui: &mut Ui,
     value: &mut PublicInput,
     width: f32,
-    tabs: &[public_input::Tab],
+    tabs: public_input::FieldEvents<'_>,
 ) -> egui::Response {
     let frame = input_frame_ui(ui);
     let chrome = frame.total_margin().sum().x;

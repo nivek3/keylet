@@ -398,3 +398,40 @@ fn tab_sequence_expands_advanced_without_continuing() {
     assert_eq!(app.stage, Stage::Details);
     assert!(app.advanced_details);
 }
+
+#[test]
+fn switching_curves_discards_the_previous_identifier_but_validates_later_edits() {
+    use egui::{Key, Modifiers};
+    for round_trip in [false, true] {
+        let mut app = import_details(Curve::Secp256k1);
+        app.expected = "stale".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+        let previous = || test_ui::key_event(Key::Tab, Modifiers::SHIFT);
+        raw.events.push(previous());
+        test_ui::press(&mut raw, Key::Enter); // Solana
+        if round_trip {
+            raw.events.push(previous());
+            test_ui::press(&mut raw, Key::Enter); // Ethereum
+        } else {
+            for _ in 0..3 {
+                test_ui::press(&mut raw, Key::Tab);
+            }
+            raw.events.push(Event::Text("0x123".into()));
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        if round_trip {
+            assert_eq!(app.curve, Curve::Secp256k1);
+            assert_eq!(app.expected.complete(), Ok(""));
+            assert_eq!(app.stage, Stage::Secrets);
+        } else {
+            assert_eq!(app.curve, Curve::Ed25519);
+            assert_eq!(app.expected.complete(), Ok("0x123"));
+            assert_eq!(app.stage, Stage::Details);
+        }
+    }
+}

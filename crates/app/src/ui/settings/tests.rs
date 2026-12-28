@@ -986,3 +986,48 @@ fn tab_sequence_activates_the_preset_instead_of_save() {
         assert_eq!(store.writes.take(), [("node", 4620), ("signer", 0)]);
     }
 }
+
+#[test]
+fn save_checks_edits_after_the_last_keyboard_preset() {
+    use egui::{Event, Key, Modifiers};
+    for (replacement, expected) in [
+        (None, Some(60)),
+        (Some("6x".into()), Some(360)),
+        (Some("x".repeat(2048)), None),
+    ] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").center());
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        // Select 5m, then 1m, in reverse display order.
+        for _ in 0..2 {
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+            test_ui::press(&mut raw, Key::Enter);
+        }
+        for _ in 0..2 {
+            test_ui::press(&mut raw, Key::Tab);
+        }
+        if let Some(text) = replacement {
+            raw.events
+                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            raw.events.push(Event::Paste(text));
+            test_ui::press(&mut raw, Key::Backspace);
+        }
+        test_ui::press(&mut raw, Key::Tab);
+        test_ui::press(&mut raw, Key::Enter);
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store).unwrap().is_ok(), expected.is_some());
+        });
+        if let Some(seconds) = expected {
+            assert_eq!(store.writes.take(), [("node", 4620), ("signer", seconds)]);
+        } else {
+            assert_eq!(store.writes.take(), []);
+        }
+    }
+}

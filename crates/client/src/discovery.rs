@@ -63,8 +63,8 @@ mod tests {
             ("My Wallet.app", BUNDLE_ID, true),
             ("Keylet.app", "com.example.other", false),
         ] {
-            let root = crate::tests::folder();
-            let app = root.join(name);
+            let root = tempfile::tempdir().unwrap();
+            let app = root.path().join(name);
             let executable = app.join("Contents/MacOS/custom-helper");
             fs::create_dir_all(executable.parent().unwrap()).unwrap();
             fs::write(&executable, "public fixture").unwrap();
@@ -86,7 +86,6 @@ mod tests {
             } else {
                 assert_eq!(result, Err(ClientError::HelperStartFailed));
             }
-            fs::remove_dir_all(root).unwrap();
         }
     }
 }

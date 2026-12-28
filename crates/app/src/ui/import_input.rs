@@ -4,7 +4,7 @@ use super::{
     passphrase::{PASSPHRASE_IDS, PassphraseDraft},
     phrase::WordRemoval,
 };
-use crate::editor_events::find_shortcut;
+use crate::editor_events::{find_shortcut, key_press, primary_press};
 use crate::model::{Result, WalletError, WalletSetup};
 use eframe::egui::{self, Event, Id, Key};
 use std::collections::VecDeque;
@@ -91,19 +91,8 @@ struct WalletInputQueue {
     after: Vec<Command>,
 }
 
-fn primary_press(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::PointerButton {
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            ..
-        }
-    )
-}
-
 fn is_press(event: &Event) -> bool {
-    matches!(event, Event::Key { pressed: true, .. }) || primary_press(event)
+    key_press(event).is_some() || primary_press(event).is_some()
 }
 
 // A single click can usually share a pass with edits in other fields.
@@ -112,26 +101,16 @@ fn is_press(event: &Event) -> bool {
 fn needs_ordering(ctx: &egui::Context, events: &[Event]) -> bool {
     let mut clicked = false;
     for (index, event) in events.iter().enumerate() {
-        if matches!(
-            event,
-            Event::Key {
-                key: Key::Tab,
-                pressed: true,
-                ..
-            }
-        ) || clicked && find_shortcut(event)
-        {
+        if matches!(key_press(event), Some((Key::Tab, _))) || clicked && find_shortcut(event) {
             return true;
         }
-        if let Event::PointerButton { pos, .. } = event
-            && primary_press(event)
-        {
+        if let Some((pos, _)) = primary_press(event) {
             if clicked
                 || (events[..index].iter().any(is_edit)
                     && ctx
                         .memory(egui::Memory::focused)
                         .and_then(|id| ctx.read_response(id))
-                        .is_some_and(|field| field.interact_rect.contains(*pos)))
+                        .is_some_and(|field| field.interact_rect.contains(pos)))
             {
                 return true;
             }
@@ -207,18 +186,19 @@ impl WalletInputQueue {
                 Input::Paste(revision) => Command::Paste(revision),
                 // A click can enter the grid from outside. Resolve all subsequent
                 // Tabs against the clicked field, not the old frame's focus.
-                Input::Widget(Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                }) if managed || editing => Command::Tab {
-                    backwards: modifiers.shift,
-                },
+                Input::Widget(event)
+                    if (managed || editing)
+                        && let Some((Key::Tab, modifiers)) = key_press(&event) =>
+                {
+                    Command::Tab {
+                        backwards: modifiers.shift,
+                    }
+                }
                 Input::Widget(event) => {
                     let edits = is_edit(&event);
-                    let click = primary_press(&event);
-                    let leave_click = find_shortcut(&event) && events.iter().any(primary_press);
+                    let click = primary_press(&event).is_some();
+                    let leave_click = find_shortcut(&event)
+                        && events.iter().any(|event| primary_press(event).is_some());
                     if (edits && !self.after.is_empty()) || (editing && click) || leave_click {
                         self.pending.push_front(Input::Widget(event));
                         // egui hit-tests against the last pointer position in a

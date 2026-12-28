@@ -185,7 +185,7 @@ mod tests {
             assert_eq!(calls, ["a", "b", "b", "c"]);
             assert_eq!(wallets, [row("z"), row("x"), row("a")]);
             assert_eq!(plan.deleted(), 3);
-            assert!(plan.remaining().is_empty());
+            assert_eq!(plan.remaining(), &[] as &[String]);
             assert!(!plan.confirmed);
             plan.confirmed = true;
             assert_rejected(Some(&mut plan));

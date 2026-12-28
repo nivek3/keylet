@@ -1250,7 +1250,7 @@ pub enum Confirmation {
 
 #[derive(Default)]
 pub struct ConfirmationButtons {
-    first_frame: Option<u64>,
+    last_layout: Option<(u64, egui::Rect, egui::Rect)>,
     press: Option<egui::Pos2>,
 }
 
@@ -1273,7 +1273,20 @@ impl ConfirmationButtons {
         // A reused dialog can still receive a click aimed at its previous
         // contents. Paint it before accepting input, including on extra passes.
         let frame = ui.ctx().cumulative_frame_nr();
-        if *self.first_frame.get_or_insert(frame) == frame {
+        let (last_frame, last_cancel, last_confirm) =
+            self.last_layout
+                .replace((frame, cancel.interact_rect, confirm.interact_rect))?;
+        // Input targets the last painted layout. A resize must not move
+        // another action under a press, including while the button is held.
+        let cancel_rect = cancel.interact_rect.intersect(last_cancel);
+        let confirm_rect = confirm.interact_rect.intersect(last_confirm);
+        let over_button = |&pos: &egui::Pos2| {
+            (cancel.enabled() && cancel_rect.contains(pos))
+                || (confirm.enabled() && confirm_rect.contains(pos))
+        };
+        if last_frame == frame {
+            // Layout can move again on an extra pass without new input.
+            self.press = self.press.filter(over_button);
             return None;
         }
         let previous = self.press.take();
@@ -1295,13 +1308,10 @@ impl ConfirmationButtons {
                     None => previous,
                     _ => None,
                 };
-                origin.filter(|&pos| {
+                origin.filter(over_button).filter(|_| {
                     pointer.primary_down()
                         && pointer.has_pointer()
                         && pointer.could_any_button_be_click()
-                        && [&cancel, &confirm]
-                            .iter()
-                            .any(|b| b.enabled() && b.interact_rect.contains(pos))
                 })
             })
             .filter(|&pos| {
@@ -1311,19 +1321,18 @@ impl ConfirmationButtons {
                 })
             });
 
-        // egui hit-tests at the final pointer position. Recover an earlier Cancel,
-        // but never turn raw pointer events alone into a destructive action.
-        let pointer_click =
-            |button: &egui::Response| primary_click(ui, button.interact_rect, previous).is_some();
+        // Honor Cancel where it was visible even if layout moved in this
+        // pass. Confirmation also needs egui activation and the current hit.
+        let pointer_click = |rect| primary_click(ui, rect, previous).is_some();
         if cancel.enabled()
             && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
-                || pointer_click(&cancel))
+                || pointer_click(last_cancel))
         {
             Some(Confirmation::Cancel)
         } else if enabled
             && confirm.clicked()
             && (!confirm.clicked_by(PointerButton::Primary)
-                || (confirm.contains_pointer() && pointer_click(&confirm)))
+                || (confirm.contains_pointer() && pointer_click(confirm_rect)))
         {
             Some(Confirmation::Confirm)
         } else {
@@ -1962,6 +1971,50 @@ mod tests {
             });
             draw(up);
         }
+    }
+
+    #[test]
+    fn resizing_cannot_move_delete_under_a_click() {
+        let ctx = test_ui::context();
+        let screen = |width| test_ui::screen(width, 120.);
+        let mut buttons = ConfirmationButtons::default();
+        let mut draw = |input, expected| {
+            test_ui::panel(&ctx, input, |ui| {
+                assert_eq!(buttons.show(ui, "Cancel", "Delete", true), expected);
+            })
+        };
+        let out = draw(screen(400.), None);
+        let cancel = test_ui::text_rect(&out, "Cancel").center();
+        let delete = test_ui::text_rect(&out, "Delete").center();
+        let narrow = || screen(400. - (delete.x - cancel.x));
+
+        // Delete takes the place of Cancel while the pointer is down.
+        let mut down = screen(400.);
+        test_ui::click(&mut down, cancel);
+        let mut up = narrow();
+        up.events.push(down.events.pop().unwrap());
+        draw(down, None);
+        draw(narrow(), None);
+        test_ui::click(&mut up, egui::pos2(10., 100.));
+        up.events.push(Event::PointerMoved(cancel));
+        draw(up, None);
+
+        // A click at the next position followed by hovering the old one
+        // must not combine into a click on Delete during the resize.
+        let mut expand = screen(400.);
+        test_ui::click(&mut expand, delete);
+        expand.events.push(Event::PointerMoved(cancel));
+        draw(expand, None);
+        let mut confirm = screen(400.);
+        test_ui::click(&mut confirm, delete);
+        draw(confirm, Some(Confirmation::Confirm));
+
+        // A real click near the visible Cancel edge still wins when the
+        // narrower layout no longer contains that edge.
+        let mut conflict = screen(380.);
+        test_ui::click(&mut conflict, cancel + egui::vec2(32., 0.));
+        test_ui::click(&mut conflict, delete);
+        draw(conflict, Some(Confirmation::Cancel));
     }
 
     #[test]

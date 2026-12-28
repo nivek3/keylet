@@ -17,34 +17,44 @@ fn app_frame(
     })
 }
 
-#[test]
-fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
+fn discard_screen() -> egui::RawInput {
+    test_ui::screen(920., 640.)
+}
+
+fn import_discard_prompt() -> (WalletApp, egui::Context, egui::FullOutput) {
     let mut app = import_phrase::import_details(Curve::Secp256k1);
     let ctx = test_ui::context();
-    let screen = || test_ui::screen(920., 640.);
-    let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
     app.request_navigation(PendingNavigation::AddWallet);
-    draw(&mut app, screen());
-    let prompt = draw(&mut app, screen());
+    app_frame(&mut app, &ctx, discard_screen());
+    let prompt = app_frame(&mut app, &ctx, discard_screen());
+    (app, ctx, prompt)
+}
+
+#[test]
+fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
+    let (mut app, ctx, prompt) = import_discard_prompt();
     let discard = test_ui::text_rect(&prompt, "Discard").center();
     let keep = test_ui::text_rect(&prompt, "Keep editing").center();
-    let mut hover = screen();
+    let mut hover = discard_screen();
     test_ui::click(
         &mut hover,
         test_ui::text_rect(&prompt, "Discard import?").center(),
     );
     hover.events.push(Event::PointerMoved(discard));
-    draw(&mut app, hover);
-    test_ui::text_rect(&draw(&mut app, screen()), "Discard import?");
+    app_frame(&mut app, &ctx, hover);
+    test_ui::text_rect(
+        &app_frame(&mut app, &ctx, discard_screen()),
+        "Discard import?",
+    );
 
-    let mut down = screen();
+    let mut down = discard_screen();
     test_ui::click(&mut down, keep);
-    let mut up = screen();
+    let mut up = discard_screen();
     up.events.push(down.events.pop().unwrap());
-    draw(&mut app, down);
+    app_frame(&mut app, &ctx, down);
     test_ui::click(&mut up, discard);
-    draw(&mut app, up);
-    let details = draw(&mut app, screen());
+    app_frame(&mut app, &ctx, up);
+    let details = app_frame(&mut app, &ctx, discard_screen());
     assert!(!labels(&details).any(|s| s == "Discard import?"));
     test_ui::text_rect(&details, "demo");
     assert_eq!(app.stage, Stage::Details);
@@ -53,58 +63,49 @@ fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
 #[test]
 fn reopening_discard_ignores_clicks_from_before_it_appeared() {
     for split in [true, false] {
-        let mut app = import_phrase::import_details(Curve::Secp256k1);
-        let ctx = test_ui::context();
-        let screen = || test_ui::screen(920., 640.);
-        let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
-        app.request_navigation(PendingNavigation::AddWallet);
-        draw(&mut app, screen());
-        let prompt = draw(&mut app, screen());
-        let mut keep = screen();
+        let (mut app, ctx, prompt) = import_discard_prompt();
+        let mut keep = discard_screen();
         test_ui::click(
             &mut keep,
             test_ui::text_rect(&prompt, "Keep editing").center(),
         );
-        draw(&mut app, keep);
+        app_frame(&mut app, &ctx, keep);
         assert!(app.pending_navigation.is_none());
         let discard = test_ui::text_rect(&prompt, "Discard").center();
-        let mut reopen = screen();
+        let mut reopen = discard_screen();
         test_ui::click(&mut reopen, discard);
-        let mut next = screen();
+        let mut next = discard_screen();
         if split {
             next.events.push(reopen.events.pop().unwrap());
         }
         reopen.events.push(shortcut(egui::Key::N));
-        draw(&mut app, reopen);
-        draw(&mut app, next);
+        app_frame(&mut app, &ctx, reopen);
+        app_frame(&mut app, &ctx, next);
         assert_eq!(app.stage, Stage::Details);
-        let mut confirm = screen();
+        let mut confirm = discard_screen();
         test_ui::click(&mut confirm, discard);
-        draw(&mut app, confirm);
+        app_frame(&mut app, &ctx, confirm);
         assert_eq!(app.stage, Stage::Welcome);
     }
 }
 
 #[test]
 fn releasing_discard_after_escape_cannot_confirm_the_next_destination() {
-    let mut app = import_phrase::import_details(Curve::Secp256k1);
-    let ctx = test_ui::context();
-    let screen = || test_ui::screen(920., 640.);
-    let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
-    app.request_navigation(PendingNavigation::AddWallet);
-    draw(&mut app, screen());
-    let out = draw(&mut app, screen());
-    let mut down = screen();
+    let (mut app, ctx, out) = import_discard_prompt();
+    let mut down = discard_screen();
     test_ui::click(&mut down, test_ui::text_rect(&out, "Discard").center());
-    let mut up = screen();
+    let mut up = discard_screen();
     up.events.push(down.events.pop().unwrap());
     test_ui::press(&mut down, egui::Key::Escape);
-    draw(&mut app, down);
+    app_frame(&mut app, &ctx, down);
     assert!(app.pending_navigation.is_none());
 
     app.request_navigation(PendingNavigation::NewSigner);
-    draw(&mut app, up);
-    test_ui::text_rect(&draw(&mut app, screen()), "Discard import?");
+    app_frame(&mut app, &ctx, up);
+    test_ui::text_rect(
+        &app_frame(&mut app, &ctx, discard_screen()),
+        "Discard import?",
+    );
     assert_eq!(app.stage, Stage::Details);
 }
 

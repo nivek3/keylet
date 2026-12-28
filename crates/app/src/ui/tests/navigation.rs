@@ -208,7 +208,8 @@ fn toolbar_steps_back_through_setup_while_escape_leaves_it_alone() {
         if start == Stage::Backup {
             app.backup_visible_until = Some(Instant::now() + Duration::from_secs(60));
         } else {
-            app.backup_confirmation.words[0].push_str("fixture");
+            app.backup_confirmation.words[0].insert_text(&"x".repeat(8192), 0);
+            assert!(app.backup_confirmation.words[0].complete().is_err());
         }
         app.clipboard.copy("draft fixture").unwrap();
         let ctx = test_ui::context();
@@ -227,7 +228,11 @@ fn toolbar_steps_back_through_setup_while_escape_leaves_it_alone() {
             let out = click_back(&mut app, &ctx);
             assert_eq!(app.stage, destination);
             assert_eq!(labels(&out).filter(|&s| s == title).count(), 1, "{title}");
-            assert!(app.backup_confirmation.words[0].is_empty());
+            assert!(
+                app.backup_confirmation.words[0]
+                    .complete()
+                    .is_ok_and(str::is_empty)
+            );
             assert!(app.backup_visible_until.is_none());
             assert!(app.clipboard.paste_text().is_err());
             assert_eq!(

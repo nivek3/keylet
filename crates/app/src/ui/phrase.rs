@@ -1,7 +1,11 @@
-use super::{WalletApp, editor_input::EditorInput};
+use super::{
+    WalletApp,
+    editor_input::EditorInput,
+    secret_input::{SecretInput, secret_input_field},
+};
 use crate::{
     macos::Clipboard,
-    model::{Result, WalletError},
+    model::{MAX_SECRET_BYTES, Result, WalletError},
     theme,
 };
 use eframe::egui::{
@@ -24,7 +28,7 @@ const WORD_INPUT_LIMIT: usize = 4096;
 const CELL_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 pub(super) struct BackupConfirmation {
-    pub(super) words: [Zeroizing<String>; 12],
+    pub(super) words: [Zeroizing<SecretInput>; 12],
     pub(super) order: [usize; 12],
 }
 
@@ -62,8 +66,17 @@ impl BackupConfirmation {
     }
 
     pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
+        // SecretInput retains one extra character for correction. Check the
+        // original byte length and any lost suffix before trimming spaces.
+        if self
+            .words
+            .iter()
+            .any(|word| word.complete().is_err() || word.as_str().len() > MAX_SECRET_BYTES)
+        {
+            return Err(WalletError::Input);
+        }
         assemble_phrase(
-            self.words.iter().map(|word| word.trim()),
+            self.words.iter().map(|word| word.as_str().trim()),
             WalletError::Input,
         )
     }
@@ -85,12 +98,11 @@ pub(super) fn backup_fields(
                     ui.set_width(width);
                     let id = BackupConfirmation::field_name(index);
                     edits.show(ui, Id::new(&id), |ui| {
-                        secret_field(
+                        secret_input_field(
                             ui,
                             &format!("{:02}", index + 1),
                             &id,
                             &mut *confirmation.words[index],
-                            WORD_INPUT_LIMIT,
                         )
                     });
                 });

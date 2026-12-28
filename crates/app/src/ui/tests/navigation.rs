@@ -17,6 +17,98 @@ fn app_frame(
     })
 }
 
+fn discard_screen() -> egui::RawInput {
+    test_ui::screen(920., 640.)
+}
+
+fn import_discard_prompt() -> (WalletApp, egui::Context, egui::FullOutput) {
+    let mut app = import_phrase::import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    app.request_navigation(PendingNavigation::AddWallet);
+    app_frame(&mut app, &ctx, discard_screen());
+    let prompt = app_frame(&mut app, &ctx, discard_screen());
+    (app, ctx, prompt)
+}
+
+#[test]
+fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
+    let (mut app, ctx, prompt) = import_discard_prompt();
+    let discard = test_ui::text_rect(&prompt, "Discard").center();
+    let keep = test_ui::text_rect(&prompt, "Keep editing").center();
+    let mut hover = discard_screen();
+    test_ui::click(
+        &mut hover,
+        test_ui::text_rect(&prompt, "Discard import?").center(),
+    );
+    hover.events.push(Event::PointerMoved(discard));
+    app_frame(&mut app, &ctx, hover);
+    test_ui::text_rect(
+        &app_frame(&mut app, &ctx, discard_screen()),
+        "Discard import?",
+    );
+
+    let mut down = discard_screen();
+    test_ui::click(&mut down, keep);
+    let mut up = discard_screen();
+    up.events.push(down.events.pop().unwrap());
+    app_frame(&mut app, &ctx, down);
+    test_ui::click(&mut up, discard);
+    app_frame(&mut app, &ctx, up);
+    let details = app_frame(&mut app, &ctx, discard_screen());
+    assert!(!labels(&details).any(|s| s == "Discard import?"));
+    test_ui::text_rect(&details, "demo");
+    assert_eq!(app.stage, Stage::Details);
+}
+
+#[test]
+fn reopening_discard_ignores_clicks_from_before_it_appeared() {
+    for split in [true, false] {
+        let (mut app, ctx, prompt) = import_discard_prompt();
+        let mut keep = discard_screen();
+        test_ui::click(
+            &mut keep,
+            test_ui::text_rect(&prompt, "Keep editing").center(),
+        );
+        app_frame(&mut app, &ctx, keep);
+        assert!(app.pending_navigation.is_none());
+        let discard = test_ui::text_rect(&prompt, "Discard").center();
+        let mut reopen = discard_screen();
+        test_ui::click(&mut reopen, discard);
+        let mut next = discard_screen();
+        if split {
+            next.events.push(reopen.events.pop().unwrap());
+        }
+        reopen.events.push(shortcut(egui::Key::N));
+        app_frame(&mut app, &ctx, reopen);
+        app_frame(&mut app, &ctx, next);
+        assert_eq!(app.stage, Stage::Details);
+        let mut confirm = discard_screen();
+        test_ui::click(&mut confirm, discard);
+        app_frame(&mut app, &ctx, confirm);
+        assert_eq!(app.stage, Stage::Welcome);
+    }
+}
+
+#[test]
+fn releasing_discard_after_escape_cannot_confirm_the_next_destination() {
+    let (mut app, ctx, out) = import_discard_prompt();
+    let mut down = discard_screen();
+    test_ui::click(&mut down, test_ui::text_rect(&out, "Discard").center());
+    let mut up = discard_screen();
+    up.events.push(down.events.pop().unwrap());
+    test_ui::press(&mut down, egui::Key::Escape);
+    app_frame(&mut app, &ctx, down);
+    assert!(app.pending_navigation.is_none());
+
+    app.request_navigation(PendingNavigation::NewSigner);
+    app_frame(&mut app, &ctx, up);
+    test_ui::text_rect(
+        &app_frame(&mut app, &ctx, discard_screen()),
+        "Discard import?",
+    );
+    assert_eq!(app.stage, Stage::Details);
+}
+
 #[test]
 fn escape_keeps_the_wallet_draft_and_discard_opens_the_original_target() {
     use egui::Key;
@@ -456,6 +548,28 @@ fn command_line_import_names_the_wallet_above_the_secret_fields() {
     let title = test_ui::text_rect(&out, "Import wallet");
     let wallet = test_ui::text_rect(&out, "demo");
     assert!(title.y_range().contains(wallet.center().y));
+}
+
+#[test]
+fn leaving_wallet_deletion_for_a_new_wallet_drops_the_checked_plan() {
+    let mut app = test_app();
+    let ctx = test_ui::context();
+    let screen = || test_ui::screen(920., 640.);
+    app.confirm_delete(vec!["demo".into()]);
+    let prompt = browser(&mut app, &ctx, screen());
+    let label = "I have an offline backup and understand deletion is permanent.";
+    let mut check = screen();
+    test_ui::click(&mut check, test_ui::text_rect(&prompt, label).center());
+    browser(&mut app, &ctx, check);
+    let mut leave = screen();
+    leave.events.push(shortcut(egui::Key::N));
+    browser(&mut app, &ctx, leave);
+    assert_eq!(app.stage, Stage::Welcome);
+
+    // A stale route alone must never resurrect the previous request.
+    app.stage = Stage::Delete;
+    let out = browser(&mut app, &ctx, screen());
+    assert!(!labels(&out).any(|s| s == label));
 }
 
 #[test]

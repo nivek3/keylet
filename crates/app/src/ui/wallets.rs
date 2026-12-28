@@ -828,12 +828,14 @@ impl WalletApp {
                 }
             });
         // Handle Esc-to-back and Up/Down list stepping after widgets (e.g. search) have consumed Escape.
-        if !ctx.wants_keyboard_input() && self.pending_navigation.is_none() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        if self.pending_navigation.is_none() {
+            if self.session.escape_back(ctx)
                 && let Some(destination) = self.stage.back_destination(Back::Escape)
             {
                 self.navigate_back(destination);
-            } else if matches!(self.stage, Stage::Wallets | Stage::Signers) {
+            } else if matches!(self.stage, Stage::Wallets | Stage::Signers)
+                && !ctx.wants_keyboard_input()
+            {
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     self.step_selection(true);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {

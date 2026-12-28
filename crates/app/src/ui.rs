@@ -122,6 +122,12 @@ impl Session {
     fn command_line(self) -> bool {
         matches!(self, Self::Import | Self::Delete)
     }
+
+    fn escape_back(self, ctx: &egui::Context) -> bool {
+        self == Self::Browse
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    }
 }
 
 /// Deferred navigation target held while confirming discard of an unfinished wallet draft.
@@ -181,7 +187,8 @@ struct WalletApp {
     copied: Option<&'static str>,
     status_toast: Option<(String, Instant)>,
     pending_navigation: Option<PendingNavigation>,
-    deletion: Option<DeletePlan>,
+    discard_buttons: theme::ConfirmationButtons,
+    deletion: Option<delete::WalletDeletion>,
     cli_result: Rc<Cell<Option<Result<()>>>>,
 }
 
@@ -248,6 +255,7 @@ impl WalletApp {
             copied: None,
             status_toast: None,
             pending_navigation: None,
+            discard_buttons: theme::ConfirmationButtons::default(),
             deletion: None,
             cli_result: Rc::default(),
         }
@@ -324,6 +332,8 @@ impl WalletApp {
         self.backup_visible_until = None;
         self.pending = None;
         self.pending_navigation = None;
+        self.discard_buttons = theme::ConfirmationButtons::default();
+        self.deletion = None;
     }
 
     fn reveal_wallet(&mut self) -> Result<()> {
@@ -368,7 +378,6 @@ impl WalletApp {
 
     fn return_to_wallets(&mut self) {
         self.wipe_draft();
-        self.deletion = None;
         self.message.clear();
         self.stage = Stage::Wallets;
     }
@@ -519,7 +528,10 @@ impl WalletApp {
         self.revealed.clear();
         match DeletePlan::new(names) {
             Ok(plan) => {
-                self.deletion = Some(plan);
+                self.deletion = Some(delete::WalletDeletion {
+                    plan,
+                    buttons: theme::ConfirmationButtons::default(),
+                });
                 self.message.clear();
                 self.stage = Stage::Delete;
             }
@@ -745,17 +757,14 @@ impl eframe::App for WalletApp {
                     self.wallet_browser(ui, ctx, focused);
                 }
             });
-        if self.pending_navigation.is_some() {
-            match discard_wallet_dialog(ctx, self.setup) {
-                Some(true) => {
-                    if let Some(target) = self.pending_navigation.take() {
-                        self.execute_navigation(target);
-                    }
-                }
-                Some(false) => {
-                    self.pending_navigation = None;
-                }
-                None => {}
+        if self.pending_navigation.is_some()
+            && let Some(action) = discard_wallet_dialog(ctx, self.setup, &mut self.discard_buttons)
+        {
+            self.discard_buttons = theme::ConfirmationButtons::default();
+            if let Some(target) = self.pending_navigation.take()
+                && action == theme::Confirmation::Confirm
+            {
+                self.execute_navigation(target);
             }
         }
         self.clipboard_gate.set_blocked(self.blocks_clipboard());
@@ -1053,14 +1062,15 @@ mod tests {
             let ctx = test_ui::context();
             ctx.style_mut(|style| style.animation_time = 0.0);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
-            let render = || {
+            let mut buttons = theme::ConfirmationButtons::default();
+            let mut render = || {
                 ctx.run(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
                     },
                     |ctx| {
-                        discard_wallet_dialog(ctx, setup);
+                        discard_wallet_dialog(ctx, setup, &mut buttons);
                     },
                 )
             };

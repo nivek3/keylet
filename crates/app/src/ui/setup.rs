@@ -66,7 +66,11 @@ pub(super) fn saved_message(indexed: bool, output: Result<()>) -> String {
     message
 }
 
-pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> Option<bool> {
+pub(super) fn discard_wallet_dialog(
+    ctx: &egui::Context,
+    setup: WalletSetup,
+    buttons: &mut theme::ConfirmationButtons,
+) -> Option<theme::Confirmation> {
     confirm_discard(
         ctx,
         setup,
@@ -76,6 +80,7 @@ pub(super) fn discard_wallet_dialog(ctx: &egui::Context, setup: WalletSetup) -> 
         },
         "The details you entered for this wallet won\u{2019}t be kept.",
         "Discard",
+        buttons,
     )
 }
 
@@ -85,7 +90,8 @@ fn confirm_discard(
     title: &str,
     body: &str,
     confirm: &str,
-) -> Option<bool> {
+    buttons: &mut theme::ConfirmationButtons,
+) -> Option<theme::Confirmation> {
     let response = egui::Modal::new(Id::new(title))
         .frame(
             egui::Frame::popup(&ctx.style())
@@ -107,15 +113,12 @@ fn confirm_discard(
                 },
                 title,
                 body,
-                |ui| {
-                    let clicks = theme::destructive_buttons(ui, "Keep editing", confirm, true);
-                    (clicks.default || clicks.secondary).then_some(clicks.default)
-                },
+                |ui| buttons.show(ui, "Keep editing", confirm, true),
             )
         });
     // Escape takes precedence even if a button release arrives in this pass.
     if response.should_close() {
-        Some(false)
+        Some(theme::Confirmation::Cancel)
     } else {
         response.inner
     }
@@ -370,20 +373,23 @@ impl WalletApp {
             Some("Cancel"),
             Action::primary(primary).enabled(can_submit),
         );
-        if let Some(n) = self.import.removal_count() {
+        if let Some(removal) = self.import.pending_removal() {
+            let n = removal.filled;
             let body = if n == 1 {
                 "This will clear 1 filled field.".to_owned()
             } else {
                 format!("This will clear {n} filled fields.")
             };
-            if let Some(confirmed) = confirm_discard(
+            if let Some(action) = confirm_discard(
                 ctx,
                 self.setup,
                 "Shorten seed phrase?",
                 &body,
                 "Remove words",
+                &mut removal.buttons,
             ) {
-                self.import.finish_removal(confirmed);
+                self.import
+                    .finish_removal(action == theme::Confirmation::Confirm);
             }
         } else if clicks.secondary {
             if self.session == Session::Import {

@@ -155,6 +155,7 @@ pub(super) struct ImportPhrase {
 pub(super) struct WordRemoval {
     keep: usize,
     pub(super) filled: usize,
+    pub(super) buttons: theme::ConfirmationButtons,
 }
 
 impl Default for ImportPhrase {
@@ -334,6 +335,7 @@ impl ImportPhrase {
             Some(WordRemoval {
                 keep: count,
                 filled,
+                buttons: theme::ConfirmationButtons::default(),
             })
         }
     }

@@ -60,7 +60,7 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
 struct PendingDeletion {
     target: SignerSummary,
     confirmed: bool,
-    button_press: Option<egui::Pos2>,
+    buttons: theme::ConfirmationButtons,
 }
 
 fn deletion_key(target: &SignerSummary) -> Option<&str> {
@@ -437,7 +437,7 @@ impl WalletApp {
                 self.signer_view.deletion = Some(PendingDeletion {
                     target: entry,
                     confirmed: false,
-                    button_press: None,
+                    buttons: theme::ConfirmationButtons::default(),
                 });
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
@@ -763,16 +763,13 @@ impl WalletApp {
             &body,
             |ui| {
                 ui.checkbox(&mut pending.confirmed, check_label);
-                theme::signer_delete_buttons(
-                    ui,
-                    focused && pending.confirmed,
-                    &mut pending.button_press,
-                )
+                self.session
+                    .delete_buttons(ui, focused && pending.confirmed, &mut pending.buttons)
             },
         ) else {
             return;
         };
-        if action == theme::DeleteAction::Cancel {
+        if action == theme::Confirmation::Cancel {
             self.signer_view.deletion = None;
             self.stage = Stage::Signers;
         } else if focused
@@ -837,7 +834,7 @@ mod tests {
             app.signer_view.deletion = Some(PendingDeletion {
                 target: app.signers.remove(0),
                 confirmed: true,
-                button_press: None,
+                buttons: theme::ConfirmationButtons::default(),
             });
             test_ui::panel(&ctx, test_ui::screen(560., 560.), |ui| {
                 app.show_delete_signer(ui, true);

@@ -886,7 +886,8 @@ fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Opt
     }
     let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
     let (index, origin, pos) = ui.input(|input| {
-        let mut down = previous.filter(|&pos| rect.contains(pos));
+        // A carried press was already hit-tested on this action when painted.
+        let mut down = previous;
         for (index, event) in input.events.iter().enumerate() {
             match event {
                 Event::PointerButton {
@@ -1242,79 +1243,117 @@ pub fn alert<R>(
     .inner
 }
 
-pub fn destructive_buttons(
-    ui: &mut Ui,
-    secondary: &str,
-    default: &str,
-    enabled: bool,
-) -> ButtonClicks {
-    ui.add_space(8.0);
-    button_bar(
-        ui,
-        None,
-        Some(secondary),
-        Action::danger(default).enabled(enabled),
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteAction {
+pub enum Confirmation {
     Cancel,
-    Delete,
+    Confirm,
 }
 
-pub fn signer_delete_buttons(
-    ui: &mut Ui,
-    enabled: bool,
-    press: &mut Option<egui::Pos2>,
-) -> Option<DeleteAction> {
-    ui.add_space(8.0);
-    let (_, delete, cancel) = button_responses(
-        ui,
-        None,
-        Some("Cancel"),
-        Action::danger("Delete").enabled(enabled),
-    );
-    let cancel = cancel?;
-    let previous = press.take();
-    // Any earlier release in the frame clears the button's down flag.
-    // Use the final press origin while egui still considers it a click.
-    *press = ui
-        .input(|input| {
-            let pointer = &input.pointer;
-            pointer.press_origin().filter(|&pos| {
-                (pointer.primary_pressed() || previous == Some(pos))
-                    && pointer.primary_down()
-                    && pointer.has_pointer()
-                    && pointer.could_any_button_be_click()
-                    && [&cancel, &delete]
-                        .iter()
-                        .any(|b| b.enabled() && b.interact_rect.contains(pos))
-            })
-        })
-        .filter(|&pos| {
-            ui.memory(|m| {
-                m.is_above_modal_layer(ui.layer_id()) && m.layer_id_at(pos) == Some(ui.layer_id())
-            })
-        });
+#[derive(Default)]
+pub struct ConfirmationButtons {
+    last_layout: Option<(u64, egui::Rect, egui::Rect)>,
+    press: Option<(Confirmation, egui::Pos2)>,
+}
 
-    // egui hit-tests at the final pointer position. Recover an earlier Cancel,
-    // but never turn raw pointer events alone into a destructive action.
-    let pointer_click =
-        |button: &egui::Response| primary_click(ui, button.interact_rect, previous).is_some();
-    if cancel.enabled()
-        && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
-            || pointer_click(&cancel))
-    {
-        Some(DeleteAction::Cancel)
-    } else if enabled
-        && delete.clicked()
-        && (!delete.clicked_by(PointerButton::Primary)
-            || (delete.contains_pointer() && pointer_click(&delete)))
-    {
-        Some(DeleteAction::Delete)
-    } else {
-        None
+impl ConfirmationButtons {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        cancel_label: &str,
+        confirm_label: &str,
+        enabled: bool,
+    ) -> Option<Confirmation> {
+        ui.add_space(8.0);
+        let (_, confirm, cancel) = button_responses(
+            ui,
+            None,
+            Some(cancel_label),
+            Action::danger(confirm_label).enabled(enabled),
+        );
+        let cancel = cancel?;
+        // A reused dialog can still receive a click aimed at its previous
+        // contents. Paint it before accepting input, including on extra passes.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let active = |button: &egui::Response| {
+            if button.enabled() {
+                button.interact_rect
+            } else {
+                egui::Rect::NOTHING
+            }
+        };
+        let (last_frame, last_cancel, last_confirm) =
+            self.last_layout
+                .replace((frame, active(&cancel), active(&confirm)))?;
+        if last_frame == frame {
+            return None;
+        }
+        // Only the last pass was painted. A resize cannot transfer a held
+        // press to another action or turn a disabled button into a target.
+        let previous = self
+            .press
+            .take()
+            .filter(|&(action, pos)| action == Confirmation::Cancel || last_confirm.contains(pos));
+        // egui shares the press origin and drag threshold across buttons. Only
+        // a new primary press can start (or restart) a click after interruption.
+        self.press = ui
+            .input(|input| {
+                let pointer = &input.pointer;
+                let last = input.events.iter().rev().find(|event| {
+                    matches!(event, Event::PointerButton { .. } | Event::PointerGone)
+                });
+                let origin = match last {
+                    Some(Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        pos,
+                        ..
+                    }) => {
+                        if last_cancel.contains(*pos) {
+                            Some((Confirmation::Cancel, *pos))
+                        } else {
+                            last_confirm
+                                .contains(*pos)
+                                .then_some((Confirmation::Confirm, *pos))
+                        }
+                    }
+                    None => previous,
+                    _ => None,
+                };
+                origin.filter(|_| {
+                    pointer.primary_down()
+                        && pointer.has_pointer()
+                        && pointer.could_any_button_be_click()
+                })
+            })
+            .filter(|&(_, pos)| {
+                ui.memory(|m| {
+                    m.is_above_modal_layer(ui.layer_id())
+                        && m.layer_id_at(pos) == Some(ui.layer_id())
+                })
+            });
+
+        // Honor Cancel where it was visible even if layout moved in this
+        // pass. Confirmation also needs egui activation and the current hit.
+        let pointer_click = |action, rect| {
+            let origin = previous.and_then(|(held, pos)| (held == action).then_some(pos));
+            primary_click(ui, rect, origin).is_some()
+        };
+        let confirm_rect = confirm.interact_rect.intersect(last_confirm);
+        if cancel.enabled()
+            && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
+                || pointer_click(Confirmation::Cancel, last_cancel))
+        {
+            Some(Confirmation::Cancel)
+        } else if enabled
+            && confirm.clicked()
+            && (!confirm.clicked_by(PointerButton::Primary)
+                || (confirm.contains_pointer()
+                    && pointer_click(Confirmation::Confirm, confirm_rect)))
+        {
+            Some(Confirmation::Confirm)
+        } else {
+            None
+        }
     }
 }
 
@@ -1909,8 +1948,130 @@ mod tests {
     use crate::test_ui;
 
     #[test]
-    fn signer_delete_buttons_follow_clicks_not_the_final_hover() {
-        use DeleteAction::{Cancel, Delete};
+    fn interrupted_presses_cannot_confirm_on_a_later_release() {
+        for (from_blank, gone) in [(true, false), (false, false), (false, true)] {
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(400., 120.);
+            let mut buttons = ConfirmationButtons::default();
+            let mut draw = |input| {
+                test_ui::panel(&ctx, input, |ui| {
+                    assert_eq!(buttons.show(ui, "Cancel", "Delete", true), None);
+                })
+            };
+            let out = draw(screen());
+            let delete = test_ui::text_rect(&out, "Delete").center();
+            let blank = egui::pos2(10., 100.);
+            let mut down = screen();
+            test_ui::click(&mut down, if from_blank { blank } else { delete });
+            down.events.pop();
+            if gone {
+                down.events.push(Event::PointerGone);
+                down.events.push(Event::PointerMoved(delete));
+            } else {
+                down.events.push(Event::PointerMoved(blank));
+                down.events.push(Event::PointerMoved(delete));
+                down.events.push(Event::PointerButton {
+                    pos: delete,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            draw(down);
+            let mut up = screen();
+            up.events.push(Event::PointerButton {
+                pos: delete,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            draw(up);
+        }
+    }
+
+    #[test]
+    fn resizing_cannot_move_delete_under_a_click() {
+        let ctx = test_ui::context();
+        let screen = |width| test_ui::screen(width, 120.);
+        let mut buttons = ConfirmationButtons::default();
+        let mut draw = |input, expected| {
+            test_ui::panel(&ctx, input, |ui| {
+                assert_eq!(buttons.show(ui, "Cancel", "Delete", true), expected);
+            })
+        };
+        let out = draw(screen(400.), None);
+        let cancel = test_ui::text_rect(&out, "Cancel").center();
+        let delete = test_ui::text_rect(&out, "Delete").center();
+        let narrow = || screen(400. - (delete.x - cancel.x));
+
+        // Delete takes the place of Cancel while the pointer is down.
+        let mut down = screen(400.);
+        test_ui::click(&mut down, cancel);
+        let mut up = narrow();
+        up.events.push(down.events.pop().unwrap());
+        draw(down, None);
+        draw(narrow(), None);
+        test_ui::click(&mut up, egui::pos2(10., 100.));
+        up.events.push(Event::PointerMoved(cancel));
+        draw(up, None);
+
+        // A click at the next position followed by hovering the old one
+        // must not combine into a click on Delete during the resize.
+        let mut expand = screen(400.);
+        test_ui::click(&mut expand, delete);
+        expand.events.push(Event::PointerMoved(cancel));
+        draw(expand, None);
+        let mut confirm = screen(400.);
+        test_ui::click(&mut confirm, delete);
+        draw(confirm, Some(Confirmation::Confirm));
+
+        // A real click near the visible Cancel edge still wins when the
+        // narrower layout no longer contains that edge.
+        let mut conflict = screen(380.);
+        test_ui::click(&mut conflict, cancel + egui::vec2(32., 0.));
+        test_ui::click(&mut conflict, delete);
+        draw(conflict, Some(Confirmation::Cancel));
+    }
+
+    #[test]
+    fn cancel_follows_the_painted_button_across_layout_passes() {
+        for shift in [0., 2.] {
+            let ctx = test_ui::context();
+            let screen = |width| test_ui::screen(width, 120.);
+            let mut buttons = ConfirmationButtons::default();
+            let mut draw = |input, resize, expected| {
+                test_ui::panel(&ctx, input, |ui| {
+                    ui.vertical(|ui| {
+                        if resize && ctx.current_pass_index() == 0 {
+                            ui.set_width(270.);
+                            ctx.request_discard("measure narrow layout");
+                        }
+                        assert_eq!(buttons.show(ui, "Cancel", "Delete", true), expected);
+                    });
+                })
+            };
+            let out = draw(screen(400.), false, None);
+            let cancel = test_ui::text_rect(&out, "Cancel").center();
+            let delete = test_ui::text_rect(&out, "Delete").center();
+            let edge = cancel - egui::vec2(39., 0.);
+            let mut down = screen(400.);
+            test_ui::click(&mut down, edge);
+            let mut up = screen(400. + shift);
+            let mut release = down.events.pop().unwrap();
+            draw(down, false, None);
+            draw(screen(400. + shift), true, None);
+            if let Event::PointerButton { pos, .. } = &mut release {
+                pos.x += shift;
+            }
+            up.events.push(release);
+            test_ui::click(&mut up, delete);
+            draw(up, false, Some(Confirmation::Cancel));
+        }
+    }
+
+    #[test]
+    fn confirmation_buttons_follow_clicks_not_the_final_hover() {
+        use Confirmation::{Cancel, Confirm};
         #[derive(Debug)]
         enum Then {
             Click(&'static str),
@@ -1921,13 +2082,13 @@ mod tests {
 
         for (first, next, enabled, expected) in [
             ("Cancel", Release, true, Some(Cancel)),
-            ("Delete", Release, true, Some(Delete)),
+            ("Delete", Release, true, Some(Confirm)),
             ("Delete", Release, false, None),
-            ("Blank", Click("Delete"), true, Some(Delete)),
+            ("Blank", Click("Delete"), true, Some(Confirm)),
             ("Cancel", Click("Delete"), true, Some(Cancel)),
             ("Cancel", Click("Delete"), false, Some(Cancel)),
             ("Delete", Click("Cancel"), true, Some(Cancel)),
-            ("Delete", Click("Delete"), true, Some(Delete)),
+            ("Delete", Click("Delete"), true, Some(Confirm)),
             ("Blank", Hover("Delete"), true, None),
             ("Blank", Hover("Cancel"), true, None),
             ("Cancel", Hover("Delete"), true, Some(Cancel)),
@@ -1938,10 +2099,10 @@ mod tests {
             for (split, prefix) in [(false, false), (true, false), (true, true)] {
                 let ctx = test_ui::context();
                 let screen = || test_ui::screen(400., 120.);
-                let mut press = None;
+                let mut buttons = ConfirmationButtons::default();
                 let mut draw = |input, expected| {
                     test_ui::panel(&ctx, input, |ui| {
-                        let action = signer_delete_buttons(ui, enabled, &mut press);
+                        let action = buttons.show(ui, "Cancel", "Delete", enabled);
                         assert_eq!(
                             action, expected,
                             "{first} then {next:?}, split={split}, prefix={prefix}, enabled={enabled}"

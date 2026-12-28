@@ -632,6 +632,25 @@ fn search_keeps_edits_before_the_first_caret_click() {
 }
 
 #[test]
+fn double_click_in_search_after_visiting_the_key_field_selects_one_word() {
+    let ctx = test_ui::context();
+    let mut draw = signer_window(&ctx);
+    let mut query = screen();
+    test_ui::click(&mut query, widget_rect(&ctx, "wallet-search").center());
+    query.events.push(Event::Text("alpha beta".into()));
+    let out = draw(query);
+    let word = test_ui::text_rect(&out, "alpha beta").left_center() + egui::vec2(4., 0.);
+    for pos in [widget_rect(&ctx, "signer-import").center(), word, word] {
+        let mut raw = screen();
+        test_ui::click(&mut raw, pos);
+        draw(raw);
+    }
+    let mut edit = screen();
+    edit.events.push(Event::Text("x".into()));
+    test_ui::text_rect(&draw(edit), "x beta");
+}
+
+#[test]
 fn only_nearby_consecutive_clicks_select_a_word() {
     for (visit_key, clicks, expected) in [
         (true, 1, "alpha betax"),

@@ -125,6 +125,7 @@ export async function signWithSigner(request: SignRequest): Promise<SignerSignat
   // Spread omits class getters and non-enumerable properties.
   const payload = Object.hasOwn(snapshot, 'payload') ? snapshot.payload : request.payload;
   const input = { ...snapshot, payload: payloadHex(payload) };
+  if (!Object.hasOwn(input, 'authTTL') && 'authTTL' in request) input.authTTL = request.authTTL;
   return call('Invalid signer request', () => native.signWithSigner(input));
 }
 

@@ -183,6 +183,28 @@ test('signWithSigner signs the first and only payload read, including class and 
   assert.deepEqual(await signWithSigner(hidden), expected);
 });
 
+test('signWithSigner distinguishes omitted authTTL from zero and reads each getter once', macOnly, async (t) => {
+  mockSigner(t);
+  const name = 'sol-ttl';
+  const payload = '0x2a';
+  let inheritedReads = 0;
+  let ownReads = 0;
+  class Request {
+    name = name;
+    payload = payload;
+    get authTTL() { inheritedReads++; return 0; }
+  }
+  await signWithSigner({ name, payload });
+  await signWithSigner(new Request());
+  await signWithSigner(Object.defineProperty({ name, payload }, 'authTTL', { value: 60 }));
+  await signWithSigner({ name, payload, get authTTL() { ownReads++; return 30; } });
+  assert.deepEqual(starts(name), [
+    'session sol-ttl', 'session sol-ttl --ttl 0', 'session sol-ttl --ttl 60', 'session sol-ttl --ttl 30',
+  ]);
+  assert.equal(inheritedReads, 1);
+  assert.equal(ownReads, 1);
+});
+
 test('signWithSigner preserves caller exceptions and forwards unknown fields for validation', macOnly, async (t) => {
   mockSigner(t);
   const request = { name: 'sol-extra', payload: '0xff' };
@@ -191,6 +213,10 @@ test('signWithSigner preserves caller exceptions and forwards unknown fields for
     const throwing = Object.defineProperty({ ...request }, field, { enumerable: true, get() { throw error; } });
     await assert.rejects(signWithSigner(throwing), (e) => e === error);
   }
+  const throwingTTL = Object.defineProperty({ ...request }, 'authTTL', { get() { throw error; } });
+  await assert.rejects(signWithSigner(throwingTTL), (e) => e === error);
+  const invalidTTL = Object.defineProperty({ ...request }, 'authTTL', { value: -1 });
+  await assert.rejects(signWithSigner(invalidTTL), { message: 'Invalid signer request' });
   const extra = { ...request, helperPath: 'extra' };
   await assert.rejects(signWithSigner(extra), { message: 'Invalid signer request' });
 });

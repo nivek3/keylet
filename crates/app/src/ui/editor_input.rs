@@ -1,5 +1,5 @@
 use super::wallets::{FOCUS_SEARCH, SEARCH_BACKGROUND, SEARCH_ID};
-use crate::editor_events::{Composition, find_shortcut};
+use crate::editor_events::{Composition, find_shortcut, key_press, primary_press, primary_release};
 use eframe::egui::{self, Event, Id, ImeEvent, Key, Ui};
 
 struct Edit {
@@ -82,14 +82,8 @@ impl EditorInput {
         let search_frame = background.as_ref().map(|bg| bg.interact_rect);
         let search_release = background.filter(egui::Response::clicked).and_then(|bg| {
             ctx.input(|input| {
-                input.raw.events.iter().rposition(|event| match event {
-                    Event::PointerButton {
-                        pressed: false,
-                        button: egui::PointerButton::Primary,
-                        pos,
-                        ..
-                    } => bg.interact_rect.contains(*pos),
-                    _ => false,
+                input.raw.events.iter().rposition(|event| {
+                    primary_release(event).is_some_and(|pos| bg.interact_rect.contains(pos))
                 })
             })
         });
@@ -108,20 +102,16 @@ impl EditorInput {
                 if let Some((_, id)) = entry {
                     target = Some(id);
                 }
+                let key = key_press(event);
                 let owner = match event {
-                    Event::PointerButton {
-                        pressed: true,
-                        button: egui::PointerButton::Primary,
-                        pos,
-                        ..
-                    } => {
+                    _ if let Some((pos, _)) = primary_press(event) => {
                         self.route = true;
-                        let hit = rects.iter().find(|(_, rect)| rect.contains(*pos));
+                        let hit = rects.iter().find(|(_, rect)| rect.contains(pos));
                         // The search frame focuses the editor without moving its caret.
                         let field = hit.map(|&(id, _)| id);
                         target = field.or_else(|| {
                             search_frame
-                                .filter(|rect| rect.contains(*pos))
+                                .filter(|rect| rect.contains(pos))
                                 .map(|_| search)
                         });
                         // The later press cancels a pending focus move. Give
@@ -135,7 +125,7 @@ impl EditorInput {
                                 returning_tab: false,
                             });
                         }
-                        click = hit.map(|&(_, rect)| *pos - rect.min);
+                        click = hit.map(|&(_, rect)| pos - rect.min);
                         field
                     }
                     Event::Ime(ime) => {
@@ -148,11 +138,7 @@ impl EditorInput {
                         target = Some(search);
                         None
                     }
-                    Event::Key {
-                        key: Key::Escape,
-                        pressed: true,
-                        ..
-                    } => {
+                    _ if let Some((Key::Escape, _)) = key => {
                         if target == Some(search) {
                             self.search_escape = true;
                             self.edits.retain(|edit| edit.owner != search);
@@ -166,29 +152,22 @@ impl EditorInput {
                     }
                     // PublicInput resolves both directions and same-pass
                     // returns. Leave its Tabs in the original event sequence.
-                    Event::Key {
-                        key: Key::Tab,
-                        pressed: true,
-                        ..
-                    } if target == Some(search) || (target == public && public.is_some()) => {
+                    _ if let Some((Key::Tab, _)) = key
+                        && (target == Some(search) || (target == public && public.is_some())) =>
+                    {
                         public_tab = target.filter(|_| !returning_tab);
                         target
                     }
-                    Event::Key {
-                        key: Key::Tab,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.shift && self.edits.iter().any(|edit| edit.click.is_none()) => {
+                    _ if let Some((Key::Tab, modifiers)) = key
+                        && !modifiers.shift
+                        && self.edits.iter().any(|edit| edit.click.is_none()) =>
+                    {
                         self.route = true;
                         self.tab = target;
                         None
                     }
-                    Event::Text(_)
-                    | Event::Paste(_)
-                    | Event::Copy
-                    | Event::Cut
-                    | Event::Key { pressed: true, .. } => target,
+                    Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => target,
+                    _ if key.is_some() => target,
                     _ => None,
                 };
                 if let Some(owner) = owner {

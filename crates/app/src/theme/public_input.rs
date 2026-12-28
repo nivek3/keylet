@@ -1,9 +1,9 @@
 mod tab_order;
 
-use crate::editor_events::{Composition, find_shortcut};
+use crate::editor_events::{Composition, find_shortcut, key_press, primary_press};
 use crate::model::{Result, WalletError};
 use eframe::egui::{
-    self, Event, FocusDirection, Id, ImeEvent, Key, PointerButton, TextBuffer, TextEdit, Ui,
+    self, Event, FocusDirection, Id, ImeEvent, Key, TextBuffer, TextEdit, Ui,
     text_edit::TextEditState,
 };
 use tab_order::Neighbor;
@@ -270,22 +270,6 @@ impl Click {
     }
 }
 
-fn press(event: &Event) -> Option<Click> {
-    match event {
-        Event::PointerButton {
-            pressed: true,
-            button: PointerButton::Primary,
-            pos,
-            modifiers,
-        } => Some(Click {
-            pos: *pos,
-            shift: modifiers.shift,
-            double: false,
-        }),
-        _ => None,
-    }
-}
-
 fn is_edit(event: &Event) -> bool {
     matches!(
         event,
@@ -395,7 +379,7 @@ fn segments(
             .iter()
             .chain(tabs.after_submit.unwrap_or_default())
     };
-    let mut presses = input.raw.events.iter().filter_map(press);
+    let mut presses = input.raw.events.iter().filter_map(primary_press);
     let multiple_presses = presses.clone().nth(1).is_some();
     let mut start = tabs.start.min(events.len());
     let mut tabs = tabs
@@ -419,31 +403,29 @@ fn segments(
         }
     }
     for (index, event) in events.iter().enumerate().skip(start) {
+        let press = primary_press(event);
+        let find = find_shortcut(event);
         let (leave, hit) = match event {
-            Event::PointerButton { .. } => {
-                let Some(mut next) = press(event) else {
-                    continue;
-                };
+            _ if let Some((pos, modifiers)) = press => {
                 // Match this press to its raw copy. Guarded forms omit
                 // clicks on other fields, which break a double click.
-                let adjacent = presses.position(|raw| raw.pos == next.pos) == Some(0);
-                next.double = adjacent
+                let adjacent = presses.position(|(raw, _)| raw == pos) == Some(0);
+                let shift = modifiers.shift;
+                let double = adjacent
                     && !editing
-                    && !next.shift
+                    && !shift
                     && click.is_some_and(|previous| {
-                        !previous.shift && next.pos.distance(previous.pos) <= editor.max_click_dist
+                        !previous.shift && pos.distance(previous.pos) <= editor.max_click_dist
                     });
                 (
                     Departure::Restore,
-                    editor.rect.contains(next.pos).then_some(next),
+                    editor
+                        .rect
+                        .contains(pos)
+                        .then_some(Click { pos, shift, double }),
                 )
             }
-            Event::Key {
-                key: Key::Tab,
-                pressed: true,
-                modifiers,
-                ..
-            } => (
+            _ if let Some((Key::Tab, modifiers)) = key_press(event) => (
                 if modifiers.shift {
                     Departure::Backtab
                 } else {
@@ -451,7 +433,7 @@ fn segments(
                 },
                 None,
             ),
-            event if find_shortcut(event) => (Departure::Restore, None),
+            _ if find => (Departure::Restore, None),
             // Without a marked range a commit follows ordinary text. A
             // forward Tab can still grant focus as the TextEdit renders.
             Event::Ime(ImeEvent::Commit(_)) if matches!(editor.composition, Composition::Idle) => {
@@ -501,7 +483,7 @@ fn segments(
         // composing editor must also preserve its marked selection.
         keep_cursor = match editor.kind {
             EditorKind::Search(frame) if hit.is_none() => {
-                find_shortcut(event) || press(event).is_some_and(|click| frame.contains(click.pos))
+                find || press.is_some_and(|(pos, _)| frame.contains(pos))
             }
             _ => hit.is_some() && matches!(editor.composition, Composition::Editing(_)),
         };

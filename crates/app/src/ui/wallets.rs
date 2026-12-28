@@ -4,7 +4,7 @@ use super::{
     signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
-    editor_events::Composition,
+    editor_events::{Composition, command_key},
     model::{
         Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, SignerSummary, WalletSummary,
     },
@@ -17,18 +17,6 @@ pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
-
-fn command_key(event: &Event) -> Option<Key> {
-    match event {
-        Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } if modifiers.matches_logically(egui::Modifiers::COMMAND) => Some(*key),
-        _ => None,
-    }
-}
 
 fn primary_button_released(event: &Event) -> Option<bool> {
     match event {

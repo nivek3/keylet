@@ -1,6 +1,7 @@
 //! Keyboard traversal and activation for single editors and public forms.
 //! Only widget identities, hit rectangles and focus position survive a pass.
-use super::{FieldEvents, PublicInput, Tab, TabField, press};
+use super::{FieldEvents, PublicInput, Tab, TabField};
+use crate::editor_events::{key_press, primary_press, primary_release};
 use crate::theme;
 use eframe::egui::{self, Event, FocusDirection, Key, PointerButton, Ui};
 
@@ -151,18 +152,10 @@ enum FocusChange {
 }
 
 fn focus_change(event: &Event) -> Option<FocusChange> {
-    if let Some(click) = press(event) {
-        return Some(FocusChange::Press(click.pos));
+    if let Some((pos, _)) = primary_press(event) {
+        return Some(FocusChange::Press(pos));
     }
-    let Event::Key {
-        key,
-        pressed: true,
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
+    let (key, modifiers) = key_press(event)?;
     match key {
         Key::Tab => Some(FocusChange::Tab {
             shift: modifiers.shift,
@@ -254,16 +247,9 @@ impl<'a> TabControls<'a> {
         let clicked = self.register_button(button);
         if clicked && self.presses.is_some() {
             self.choice = button.ctx.input(|i| {
-                i.events.iter().rposition(|e| {
-                    matches!(
-                        e,
-                        Event::PointerButton {
-                            button: PointerButton::Primary,
-                            pressed: false,
-                            ..
-                        }
-                    )
-                })
+                i.events
+                    .iter()
+                    .rposition(|event| primary_release(event).is_some())
             });
         }
         clicked
@@ -459,14 +445,7 @@ impl TabOrder {
                 if click == Some(index) {
                     submitted = Some(index + 1);
                 }
-                if matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Space | Key::Enter,
-                        pressed: true,
-                        ..
-                    }
-                ) {
+                if matches!(key_press(event), Some((Key::Space | Key::Enter, _))) {
                     let presses = order.presses.get_or_insert_default();
                     if let Some(slot) = current.and_then(|i| usize::try_from(i).ok())
                         && matches!(stops.get(slot), Some(TabStop::Button(..)))

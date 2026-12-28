@@ -1,8 +1,51 @@
-use eframe::egui::{self, Event, Id, ImeEvent, Key};
+use eframe::egui::{self, Event, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2};
+
+// Decode one event at a time. A single pass can contain multiple focus changes.
+pub(crate) fn key_press(event: &Event) -> Option<(Key, Modifiers)> {
+    match *event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => Some((key, modifiers)),
+        _ => None,
+    }
+}
+
+pub(crate) fn command_key(event: &Event) -> Option<Key> {
+    let (key, modifiers) = key_press(event)?;
+    modifiers
+        .matches_logically(Modifiers::COMMAND)
+        .then_some(key)
+}
 
 pub(crate) fn find_shortcut(event: &Event) -> bool {
-    matches!(event, Event::Key { key: Key::F, pressed: true, modifiers, .. }
-        if modifiers.matches_logically(egui::Modifiers::COMMAND))
+    command_key(event) == Some(Key::F)
+}
+
+pub(crate) fn primary_press(event: &Event) -> Option<(Pos2, Modifiers)> {
+    match *event {
+        Event::PointerButton {
+            button: PointerButton::Primary,
+            pressed: true,
+            pos,
+            modifiers,
+        } => Some((pos, modifiers)),
+        _ => None,
+    }
+}
+
+pub(crate) fn primary_release(event: &Event) -> Option<Pos2> {
+    match *event {
+        Event::PointerButton {
+            button: PointerButton::Primary,
+            pressed: false,
+            pos,
+            ..
+        } => Some(pos),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Default)]

@@ -1242,38 +1242,25 @@ pub fn alert<R>(
     .inner
 }
 
-pub fn destructive_buttons(
-    ui: &mut Ui,
-    secondary: &str,
-    default: &str,
-    enabled: bool,
-) -> ButtonClicks {
-    ui.add_space(8.0);
-    button_bar(
-        ui,
-        None,
-        Some(secondary),
-        Action::danger(default).enabled(enabled),
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteAction {
+pub enum Confirmation {
     Cancel,
-    Delete,
+    Confirm,
 }
 
-pub fn signer_delete_buttons(
+pub fn confirmation_buttons(
     ui: &mut Ui,
+    cancel_label: &str,
+    confirm_label: &str,
     enabled: bool,
     press: &mut Option<egui::Pos2>,
-) -> Option<DeleteAction> {
+) -> Option<Confirmation> {
     ui.add_space(8.0);
-    let (_, delete, cancel) = button_responses(
+    let (_, confirm, cancel) = button_responses(
         ui,
         None,
-        Some("Cancel"),
-        Action::danger("Delete").enabled(enabled),
+        Some(cancel_label),
+        Action::danger(confirm_label).enabled(enabled),
     );
     let cancel = cancel?;
     let previous = press.take();
@@ -1287,7 +1274,7 @@ pub fn signer_delete_buttons(
                     && pointer.primary_down()
                     && pointer.has_pointer()
                     && pointer.could_any_button_be_click()
-                    && [&cancel, &delete]
+                    && [&cancel, &confirm]
                         .iter()
                         .any(|b| b.enabled() && b.interact_rect.contains(pos))
             })
@@ -1306,13 +1293,13 @@ pub fn signer_delete_buttons(
         && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
             || pointer_click(&cancel))
     {
-        Some(DeleteAction::Cancel)
+        Some(Confirmation::Cancel)
     } else if enabled
-        && delete.clicked()
-        && (!delete.clicked_by(PointerButton::Primary)
-            || (delete.contains_pointer() && pointer_click(&delete)))
+        && confirm.clicked()
+        && (!confirm.clicked_by(PointerButton::Primary)
+            || (confirm.contains_pointer() && pointer_click(&confirm)))
     {
-        Some(DeleteAction::Delete)
+        Some(Confirmation::Confirm)
     } else {
         None
     }
@@ -1909,8 +1896,8 @@ mod tests {
     use crate::test_ui;
 
     #[test]
-    fn signer_delete_buttons_follow_clicks_not_the_final_hover() {
-        use DeleteAction::{Cancel, Delete};
+    fn confirmation_buttons_follow_clicks_not_the_final_hover() {
+        use Confirmation::{Cancel, Confirm};
         #[derive(Debug)]
         enum Then {
             Click(&'static str),
@@ -1921,13 +1908,13 @@ mod tests {
 
         for (first, next, enabled, expected) in [
             ("Cancel", Release, true, Some(Cancel)),
-            ("Delete", Release, true, Some(Delete)),
+            ("Delete", Release, true, Some(Confirm)),
             ("Delete", Release, false, None),
-            ("Blank", Click("Delete"), true, Some(Delete)),
+            ("Blank", Click("Delete"), true, Some(Confirm)),
             ("Cancel", Click("Delete"), true, Some(Cancel)),
             ("Cancel", Click("Delete"), false, Some(Cancel)),
             ("Delete", Click("Cancel"), true, Some(Cancel)),
-            ("Delete", Click("Delete"), true, Some(Delete)),
+            ("Delete", Click("Delete"), true, Some(Confirm)),
             ("Blank", Hover("Delete"), true, None),
             ("Blank", Hover("Cancel"), true, None),
             ("Cancel", Hover("Delete"), true, Some(Cancel)),
@@ -1941,7 +1928,8 @@ mod tests {
                 let mut press = None;
                 let mut draw = |input, expected| {
                     test_ui::panel(&ctx, input, |ui| {
-                        let action = signer_delete_buttons(ui, enabled, &mut press);
+                        let action =
+                            confirmation_buttons(ui, "Cancel", "Delete", enabled, &mut press);
                         assert_eq!(
                             action, expected,
                             "{first} then {next:?}, split={split}, prefix={prefix}, enabled={enabled}"

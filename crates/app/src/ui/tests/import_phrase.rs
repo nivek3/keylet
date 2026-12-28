@@ -91,6 +91,26 @@ fn resize(app: &mut WalletApp, ctx: &egui::Context, count: usize) {
 }
 
 #[test]
+fn keep_editing_overrides_remove_words_in_either_order() {
+    let full = format!("{WORDS} {WORDS}");
+    for buttons in [
+        ["Keep editing", "Remove words"],
+        ["Remove words", "Keep editing"],
+    ] {
+        let (mut app, ctx) = import_app();
+        app.import.mnemonic.paste(0, Some(&full)).unwrap();
+        resize(&mut app, &ctx, 12);
+        let prompt = import_frame(&mut app, &ctx, screen());
+        let mut input = screen();
+        for label in buttons {
+            test_ui::click(&mut input, test_ui::text_rect(&prompt, label).center());
+        }
+        import_frame(&mut app, &ctx, input);
+        assert_eq!(app.import.phrase().unwrap().as_str(), full);
+    }
+}
+
+#[test]
 fn shortening_waits_for_confirmation_before_import() {
     let (mut app, ctx) = import_app();
     click_label(&mut app, &ctx, "No passphrase");

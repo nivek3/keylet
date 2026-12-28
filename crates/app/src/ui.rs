@@ -122,6 +122,12 @@ impl Session {
     fn command_line(self) -> bool {
         matches!(self, Self::Import | Self::Delete)
     }
+
+    fn escape_back(self, ctx: &egui::Context) -> bool {
+        self == Self::Browse
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    }
 }
 
 /// Deferred navigation target held while confirming discard of an unfinished wallet draft.
@@ -181,7 +187,8 @@ struct WalletApp {
     copied: Option<&'static str>,
     status_toast: Option<(String, Instant)>,
     pending_navigation: Option<PendingNavigation>,
-    deletion: Option<DeletePlan>,
+    discard_press: Option<egui::Pos2>,
+    deletion: Option<delete::WalletDeletion>,
     cli_result: Rc<Cell<Option<Result<()>>>>,
 }
 
@@ -248,6 +255,7 @@ impl WalletApp {
             copied: None,
             status_toast: None,
             pending_navigation: None,
+            discard_press: None,
             deletion: None,
             cli_result: Rc::default(),
         }
@@ -324,6 +332,8 @@ impl WalletApp {
         self.backup_visible_until = None;
         self.pending = None;
         self.pending_navigation = None;
+        self.discard_press = None;
+        self.deletion = None;
     }
 
     fn reveal_wallet(&mut self) -> Result<()> {
@@ -368,7 +378,6 @@ impl WalletApp {
 
     fn return_to_wallets(&mut self) {
         self.wipe_draft();
-        self.deletion = None;
         self.message.clear();
         self.stage = Stage::Wallets;
     }
@@ -519,7 +528,10 @@ impl WalletApp {
         self.revealed.clear();
         match DeletePlan::new(names) {
             Ok(plan) => {
-                self.deletion = Some(plan);
+                self.deletion = Some(delete::WalletDeletion {
+                    plan,
+                    button_press: None,
+                });
                 self.message.clear();
                 self.stage = Stage::Delete;
             }
@@ -745,17 +757,14 @@ impl eframe::App for WalletApp {
                     self.wallet_browser(ui, ctx, focused);
                 }
             });
-        if self.pending_navigation.is_some() {
-            match discard_wallet_dialog(ctx, self.setup) {
-                Some(true) => {
-                    if let Some(target) = self.pending_navigation.take() {
-                        self.execute_navigation(target);
-                    }
-                }
-                Some(false) => {
-                    self.pending_navigation = None;
-                }
-                None => {}
+        if self.pending_navigation.is_some()
+            && let Some(action) = discard_wallet_dialog(ctx, self.setup, &mut self.discard_press)
+        {
+            self.discard_press = None;
+            if let Some(target) = self.pending_navigation.take()
+                && action == theme::Confirmation::Confirm
+            {
+                self.execute_navigation(target);
             }
         }
         self.clipboard_gate.set_blocked(self.blocks_clipboard());
@@ -1060,7 +1069,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        discard_wallet_dialog(ctx, setup);
+                        discard_wallet_dialog(ctx, setup, &mut None);
                     },
                 )
             };

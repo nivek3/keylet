@@ -54,8 +54,8 @@ impl ImportDraft {
         self.mnemonic.show_words(ui, edits);
     }
 
-    pub(super) fn removal_count(&self) -> Option<usize> {
-        self.removal.as_ref().map(|removal| removal.filled)
+    pub(super) fn pending_removal(&mut self) -> Option<&mut WordRemoval> {
+        self.removal.as_mut()
     }
 
     pub(super) fn finish_removal(&mut self, confirmed: bool) {

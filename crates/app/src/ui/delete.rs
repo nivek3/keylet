@@ -5,11 +5,33 @@ use std::io::Write;
 
 const DELETE_INDEX_WARNING: &str = "A wallet was deleted from Keychain, but the wallet list could not be updated. Use Sync from Keychain to repair it.";
 
-impl WalletApp {
-    pub(super) fn show_delete(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
-        let Some(plan) = &mut self.deletion else {
-            return;
-        };
+pub(super) struct WalletDeletion {
+    pub(super) plan: DeletePlan,
+    pub(super) button_press: Option<egui::Pos2>,
+}
+
+impl Session {
+    pub(super) fn delete_buttons(
+        self,
+        ui: &mut egui::Ui,
+        enabled: bool,
+        press: &mut Option<egui::Pos2>,
+    ) -> Option<theme::Confirmation> {
+        // The browser handles Back after rendering. Don't start authentication
+        // first if Escape is still pending after the search field ran.
+        theme::confirmation_buttons(ui, "Cancel", "Delete", enabled, press)
+            .filter(|_| !self.escape_back(ui.ctx()))
+    }
+}
+
+impl WalletDeletion {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: Session,
+        focused: bool,
+    ) -> Option<theme::Confirmation> {
+        let plan = &mut self.plan;
         let remaining = plan.remaining();
         let deleted = plan.deleted();
         let mut confirmed = plan.confirmed;
@@ -26,7 +48,7 @@ impl WalletApp {
              Each wallet asks for authentication; if you stop, earlier deletions still apply."
         };
         let p = theme::palette(ui);
-        let clicks = theme::alert(
+        let action = theme::alert(
             ui,
             |ui| {
                 if let [name] = remaining {
@@ -50,19 +72,31 @@ impl WalletApp {
                     &mut confirmed,
                     "I have an offline backup and understand deletion is permanent.",
                 );
-                theme::destructive_buttons(ui, "Cancel", "Delete", focused && confirmed)
+                session.delete_buttons(ui, focused && confirmed, &mut self.button_press)
             },
         );
         plan.confirmed = confirmed;
-        if clicks.secondary {
-            if self.session == Session::Delete {
+        action
+    }
+}
+
+impl WalletApp {
+    pub(super) fn show_delete(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let Some(prompt) = &mut self.deletion else {
+            return;
+        };
+        match prompt.show(ui, self.session, focused) {
+            Some(theme::Confirmation::Cancel) if self.session == Session::Delete => {
+                self.deletion = None;
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else {
-                self.return_to_wallets();
             }
-        } else if clicks.default && focused {
-            self.finish_delete(ctx);
+            Some(theme::Confirmation::Cancel) => self.return_to_wallets(),
+            Some(theme::Confirmation::Confirm) if focused && prompt.plan.confirmed => {
+                prompt.button_press = None;
+                self.finish_delete(ctx);
+            }
+            _ => {}
         }
     }
 
@@ -70,13 +104,14 @@ impl WalletApp {
         self.prepare_authentication();
         let catalog = Catalog::for_group(&self.vault.group).ok();
         let (result, index_failed) = delete_wallets(
-            self.deletion.as_mut(),
+            self.deletion.as_mut().map(|prompt| &mut prompt.plan),
             catalog.as_ref(),
             &mut self.wallets,
             |name| self.vault.delete_authenticated(name),
         );
         match result {
             Ok(()) if self.session == Session::Delete => {
+                self.deletion = None;
                 if index_failed {
                     let _ = writeln!(std::io::stderr(), "{DELETE_INDEX_WARNING}");
                 }
@@ -127,6 +162,51 @@ fn delete_wallets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ui;
+
+    #[test]
+    fn wallet_deletion_requires_an_explicit_click_after_checking() {
+        use theme::Confirmation::{Cancel, Confirm};
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(540., 400.);
+        let mut prompt = WalletDeletion {
+            plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
+            button_press: None,
+        };
+        // Observe the prompt's decision without invoking the deletion handler.
+        let mut render = |input, session, expected| {
+            test_ui::panel(&ctx, input, |ui| {
+                assert_eq!(prompt.show(ui, session, true), expected);
+            })
+        };
+        let out = render(screen(), Session::Browse, None);
+        let pos = |label| test_ui::text_rect(&out, label).center();
+        let click = |label| {
+            let mut input = screen();
+            test_ui::click(&mut input, pos(label));
+            input
+        };
+        render(click("Delete"), Session::Browse, None);
+        let label = "I have an offline backup and understand deletion is permanent.";
+        render(click(label), Session::Browse, None);
+        let mut hover = click("Delete “demo”?");
+        hover.events.push(egui::Event::PointerMoved(pos("Delete")));
+        render(hover, Session::Browse, None);
+        let mut drag = click("Delete");
+        drag.events
+            .insert(2, egui::Event::PointerMoved(pos("Cancel")));
+        render(drag, Session::Browse, None);
+        let mut conflict = click("Cancel");
+        test_ui::click(&mut conflict, pos("Delete"));
+        render(conflict, Session::Browse, Some(Cancel));
+        render(click("Delete"), Session::Browse, Some(Confirm));
+
+        // Only the browser has an Escape-to-Back shortcut.
+        let mut escape = click("Delete");
+        test_ui::press(&mut escape, egui::Key::Escape);
+        render(escape.clone(), Session::Browse, None);
+        render(escape, Session::Delete, Some(Confirm));
+    }
 
     fn row(name: &str) -> WalletSummary {
         WalletSummary::named(name.into())

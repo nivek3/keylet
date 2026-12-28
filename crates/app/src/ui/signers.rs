@@ -763,7 +763,7 @@ impl WalletApp {
             &body,
             |ui| {
                 ui.checkbox(&mut pending.confirmed, check_label);
-                theme::signer_delete_buttons(
+                self.session.delete_buttons(
                     ui,
                     focused && pending.confirmed,
                     &mut pending.button_press,
@@ -772,7 +772,7 @@ impl WalletApp {
         ) else {
             return;
         };
-        if action == theme::DeleteAction::Cancel {
+        if action == theme::Confirmation::Cancel {
             self.signer_view.deletion = None;
             self.stage = Stage::Signers;
         } else if focused

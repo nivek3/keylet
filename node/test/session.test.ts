@@ -25,6 +25,7 @@ const secondAddress = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
 const thirdKey = HDNodeWallet.fromPhrase('test test test test test test test test test test test junk', '', "m/44'/60'/0'/0/2").privateKey;
 const thirdAddress = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc';
 const secondKey = HDNodeWallet.fromPhrase('test test test test test test test test test test test junk', '', "m/44'/60'/0'/0/1").privateKey;
+const followAppTTL = '18446744073709551615'; // u64::MAX
 const { helper, log } = helperFixture(`
 import { appendFileSync, writeSync } from 'node:fs';
 import { createECDH, createPrivateKey, createPublicKey } from 'node:crypto';
@@ -110,31 +111,33 @@ test('index selects a different key pair from the same wallet', macOnly, async (
   assertCalls('index-pairs', 4);
 });
 
-test('getKeyPair forwards a class-selected account and zero authTTL', macOnly, async (t) => {
+test('getKeyPair forwards a class index with zero authTTL and a hidden path with omitted authTTL', macOnly, async (t) => {
   t.mock.method(require('../dist/keylet.node'), 'getKeyPair', getKeyPair);
-  let reads = 0;
+  let indexReads = 0;
   class Selection {
     name = 'class-account';
     curve = 'secp256k1' as const;
-    get index() { reads++; return 2; }
+    get index() { indexReads++; return 2; }
     get authTTL() { return 0; }
   }
-  const pair = await publicGetKeyPair(new Selection());
-  assert.equal(new Wallet6(pair.privateKey).address.toLowerCase(), thirdAddress);
-  assert.equal(reads, 1);
-  assert.deepEqual(JSON.parse(log('starts').at(-1)!).argv, ['--bridge', '0']);
-});
-
-test('getKeyPair reads a non-enumerable explicit path and follows the app when authTTL is omitted', macOnly, async (t) => {
-  t.mock.method(require('../dist/keylet.node'), 'getKeyPair', getKeyPair);
-  const selection = Object.defineProperties(options('hidden-account'), {
+  const hidden = Object.defineProperties(options('hidden-account'), {
     name: { enumerable: false },
     curve: { get() { return 'secp256k1'; }, enumerable: false },
     path: { value: "m/44'/60'/0'/0/1", enumerable: false },
   });
-  const pair = await publicGetKeyPair(selection);
-  assert.equal(new Wallet6(pair.privateKey).address.toLowerCase(), secondAddress);
-  assert.deepEqual(JSON.parse(log('starts').at(-1)!).argv, ['--bridge', '18446744073709551615']);
+  for (const [selection, expectedAddress, seconds] of [
+    [new Selection(), thirdAddress, '0'],
+    [hidden, secondAddress, followAppTTL],
+  ] as const) {
+    const { name } = selection;
+    const callCount = log('calls').length;
+    const pair = await publicGetKeyPair(selection);
+    const { pid, argv } = JSON.parse(log('starts').at(-1)!);
+    assert.deepEqual(argv, ['--bridge', seconds], name);
+    assert.deepEqual(log('calls').slice(callCount), [`${pid} ${name}`], name);
+    assert.equal(new Wallet6(pair.privateKey).address.toLowerCase(), expectedAddress, name);
+  }
+  assert.equal(indexReads, 1);
 });
 
 test('getKeyPair rejects hidden conflicts and inherited extras before contacting a helper', macOnly, async (t) => {
@@ -245,7 +248,7 @@ test('authTTL is forwarded exactly and every read uses the same helper until it 
   for (const [overrides, seconds] of [
     [{ authTTL: 1 }, '1'],
     [{ authTTL: 0 }, '0'],
-    [{}, '18446744073709551615'], // Follow the app (u64::MAX).
+    [{}, followAppTTL],
     [{ authTTL: 5400 }, '5400'],
     [{ authTTL: 86400 }, '86400'],
     [{ authTTL: Number.MAX_SAFE_INTEGER }, '9007199254740991'],

@@ -214,7 +214,9 @@ fn passphrase_paste_checks_the_byte_count_after_replacing_the_selection() {
 #[test]
 fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     let (mut app, ctx) = import_app();
-    app.import.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
+    app.import
+        .mnemonic
+        .reveal_until(Instant::now() + Duration::from_secs(60));
     let out = import_frame(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
     let mut click = screen();
@@ -225,7 +227,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     queue_paste(&mut app, "coffee");
     let out = import_frame(&mut app, &ctx, click);
     assert_eq!(app.import.passphrase.values()[0], "coffee");
-    assert!(app.import.mnemonic.words[0].is_empty());
+    assert!(app.import.mnemonic.words()[0].is_empty());
     assert!(!labels(&out).any(|s| s.contains("coffee")));
     let mut click = screen();
     test_ui::click(
@@ -237,7 +239,7 @@ fn import_click_then_paste_uses_the_new_field_and_keeps_password_masked() {
     let mut space = screen();
     space.events.push(Event::Text(" ".into()));
     import_frame(&mut app, &ctx, space);
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "test");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "test");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
     assert_eq!(app.import.passphrase.values()[0], "coffee");
 }
@@ -331,9 +333,9 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     app.clipboard.copy("fixture").unwrap();
     paste(&mut app, Id::new("wallet-search"), true);
     paste(&mut app, ImportPhrase::id(0), false);
-    assert!(app.import.mnemonic.words[0].is_empty());
+    assert!(app.import.mnemonic.words()[0].is_empty());
     paste(&mut app, ImportPhrase::id(0), true);
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "fixture");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "fixture");
     let passphrase = "  测试 passphrase  ";
     app.clipboard.copy(passphrase).unwrap();
     paste(&mut app, Id::new("passphrase"), true);
@@ -364,7 +366,7 @@ fn import_command_v_only_pastes_into_the_focused_secret() {
     assert_eq!(passphrase_errors(&out), [true, false]);
     app.clipboard.copy(&"a".repeat(4096)).unwrap();
     paste(&mut app, ImportPhrase::id(0), true);
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "fixture");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "fixture");
     app.setup = WalletSetup::Create;
     app.clipboard.copy("blocked").unwrap();
     paste(&mut app, Id::new("passphrase"), true);
@@ -378,19 +380,19 @@ fn fast_typing_splits_words_and_paste_replaces_only_the_focused_word() {
     let mut input = screen();
     input.events = ["test", " ", "j"].map(|s| Event::Text(s.into())).into();
     import_frame(&mut app, &ctx, input);
-    assert_eq!(app.import.mnemonic.words[1].as_str(), "j");
+    assert_eq!(app.import.mnemonic.words()[1].as_str(), "j");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
 
     let mut more = screen();
     more.events.push(Event::Text("unk test ".into()));
     import_frame(&mut app, &ctx, more);
-    assert_eq!(app.import.mnemonic.words[1].as_str(), "junk");
+    assert_eq!(app.import.mnemonic.words()[1].as_str(), "junk");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(3)));
 
     click_label(&mut app, &ctx, "02");
     queue_paste(&mut app, "coffee");
     import_frame(&mut app, &ctx, screen());
-    let words = &app.import.mnemonic.words;
+    let words = app.import.mnemonic.words();
     assert_eq!(words[0].as_str(), "test");
     assert_eq!(words[1].as_str(), "coffee");
     assert_eq!(words[2].as_str(), "test");

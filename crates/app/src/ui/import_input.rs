@@ -2,7 +2,7 @@ use super::{
     ImportPhrase, Stage, WalletApp,
     editor_input::EditorInput,
     passphrase::{PASSPHRASE_IDS, PassphraseDraft},
-    phrase::set_cursor,
+    phrase::WordRemoval,
 };
 use crate::editor_events::find_shortcut;
 use crate::model::{Result, WalletError, WalletSetup};
@@ -10,18 +10,12 @@ use eframe::egui::{self, Event, Id, Key};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 
-struct WordRemoval {
-    keep: usize,
-    filled: usize,
-}
-
 /// All setup pages order Tab with edits. Only imports accept native pastes.
 #[derive(Default)]
 pub(super) struct ImportDraft {
     pub(super) mnemonic: ImportPhrase,
     input: WalletInputQueue,
     removal: Option<WordRemoval>,
-    phrase_failed: bool,
     pub(super) passphrase: PassphraseDraft,
 }
 
@@ -38,7 +32,7 @@ impl ImportDraft {
         {
             return Err(WalletError::Input);
         }
-        if self.phrase_failed {
+        if self.mnemonic.has_failed_paste() {
             return Err(WalletError::Mnemonic);
         }
         Ok(())
@@ -49,38 +43,15 @@ impl ImportDraft {
         self.mnemonic.phrase()
     }
 
-    pub(super) fn paste_phrase(&mut self, index: usize, text: Option<&str>) -> Result<()> {
-        let result = text
-            .ok_or(WalletError::Input)
-            .and_then(|text| self.mnemonic.paste(index, text, self.phrase_failed));
-        self.phrase_failed = result.is_err();
-        result
-    }
-
     pub(super) fn show_phrase(&mut self, ui: &mut egui::Ui, edits: &mut EditorInput) {
-        let keep = self.mnemonic.header(ui);
-        if keep != self.mnemonic.words.len() {
-            // Only a manual change can discard part of a phrase. A complete
-            // paste validates its replacement before changing any cells.
-            let filled = self
-                .mnemonic
-                .words
-                .iter()
-                .skip(keep)
-                .filter(|w| !w.is_empty())
-                .count();
-            if filled == 0 {
-                self.mnemonic.words.resize_with(keep, Zeroizing::default);
-            } else {
-                self.input.clear_events(edits);
-                self.mnemonic.visible_until = None;
-                self.removal = Some(WordRemoval { keep, filled });
-            }
+        if let Some(removal) = self.mnemonic.header(ui) {
+            self.input.clear_events(edits);
+            self.removal = Some(removal);
         }
         if self.removal.is_some() {
             ui.disable();
         }
-        self.mnemonic.show_words(ui, &mut self.phrase_failed, edits);
+        self.mnemonic.show_words(ui, edits);
     }
 
     pub(super) fn removal_count(&self) -> Option<usize> {
@@ -91,13 +62,13 @@ impl ImportDraft {
         if let Some(removal) = self.removal.take()
             && confirmed
         {
-            self.mnemonic.words.truncate(removal.keep);
+            self.mnemonic.remove_words(removal);
         }
     }
 
     pub(super) fn lose_focus(&mut self, edits: &mut EditorInput) {
         self.removal = None;
-        self.mnemonic.visible_until = None;
+        self.mnemonic.hide();
         self.input.clear_events(edits);
     }
 }
@@ -310,7 +281,7 @@ impl WalletApp {
         match self.stage {
             Stage::Confirm => self.backup_confirmation.order.map(Field::Backup).into(),
             Stage::Secrets => Field::setup(match self.setup {
-                WalletSetup::Import => self.import.mnemonic.words.len(),
+                WalletSetup::Import => self.import.mnemonic.word_count(),
                 WalletSetup::Create => 0,
             }),
             _ => Vec::new(),
@@ -435,15 +406,8 @@ impl WalletApp {
         let text = text.as_ref().map(|value| value.as_str());
         match field {
             Field::Word(index) => {
-                if self.import.paste_phrase(index, text).is_err() {
-                    return;
-                }
-                // Replacing the entire phrase can remove the focused cell.
-                let index = index.min(self.import.mnemonic.words.len() - 1);
-                let id = ImportPhrase::id(index);
-                set_cursor(ctx, id, self.import.mnemonic.words[index].chars().count());
-                if id != field.id() {
-                    ctx.memory_mut(|m| m.request_focus(id));
+                if self.import.mnemonic.paste(index, text).is_ok() {
+                    self.import.mnemonic.focus_word(ctx, index);
                 }
             }
             Field::Password(index) => self.import.passphrase.paste(ctx, index, text),

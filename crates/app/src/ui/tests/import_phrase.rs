@@ -85,7 +85,7 @@ pub(super) fn click_label(
 }
 
 fn resize(app: &mut WalletApp, ctx: &egui::Context, count: usize) {
-    let current = app.import.mnemonic.words.len();
+    let current = app.import.mnemonic.word_count();
     click_label(app, ctx, &format!("{current} words"));
     click_label(app, ctx, &format!("{count} words"));
 }
@@ -95,7 +95,7 @@ fn shortening_waits_for_confirmation_before_import() {
     let (mut app, ctx) = import_app();
     click_label(&mut app, &ctx, "No passphrase");
     let full = format!("{WORDS}{}", " abstract".repeat(12));
-    app.import.paste_phrase(0, Some(&full)).unwrap();
+    app.import.mnemonic.paste(0, Some(&full)).unwrap();
 
     resize(&mut app, &ctx, 12);
     assert!(app.import_blocked());
@@ -111,21 +111,21 @@ fn shortening_waits_for_confirmation_before_import() {
 #[test]
 fn resizing_counts_only_filled_cells_and_preserves_paste_errors() {
     let (mut app, ctx) = import_app();
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     resize(&mut app, &ctx, 24);
     resize(&mut app, &ctx, 15);
-    assert_eq!(app.import.mnemonic.words.len(), 15);
+    assert_eq!(app.import.mnemonic.word_count(), 15);
     assert!(!app.import_blocked());
 
-    app.import.paste_phrase(14, Some("abstract")).unwrap();
-    app.import.paste_phrase(0, Some("bad paste")).unwrap_err();
+    app.import.mnemonic.paste(14, Some("abstract")).unwrap();
+    app.import.mnemonic.paste(0, Some("bad paste")).unwrap_err();
     resize(&mut app, &ctx, 12);
     let out = import_frame(&mut app, &ctx, screen());
     test_ui::text_rect(&out, "This will clear 1 filled field.");
     click_label(&mut app, &ctx, "Remove words");
     assert_eq!(app.import.mnemonic.phrase().unwrap().as_str(), WORDS);
     assert_eq!(app.import.ready().err(), Some(WalletError::Mnemonic));
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     assert!(!app.import_blocked());
 }
 
@@ -159,13 +159,13 @@ fn only_seed_words_can_be_revealed_and_focus_loss_masks_them() {
     let toggle = |app: &mut WalletApp, label| check(click_label(app, &ctx, label), label == "Show");
     let start = Instant::now();
     toggle(&mut app, "Show");
-    let deadline = app.import.mnemonic.visible_until.unwrap();
+    let deadline = app.import.mnemonic.visible_until().unwrap();
     assert!(
         (start + Duration::from_secs(60)..=Instant::now() + Duration::from_secs(60))
             .contains(&deadline)
     );
     toggle(&mut app, "Hide");
-    assert!(app.import.mnemonic.visible_until.is_none());
+    assert!(app.import.mnemonic.visible_until().is_none());
     let mut blur = screen();
     blur.focused = false;
     let mut bounce = screen();
@@ -176,13 +176,13 @@ fn only_seed_words_can_be_revealed_and_focus_loss_masks_them() {
         check(import_frame(&mut app, &ctx, screen()), false);
     }
     toggle(&mut app, "Show");
-    app.import.mnemonic.visible_until = Some(Instant::now());
+    app.import.mnemonic.reveal_until(Instant::now());
     check(import_frame(&mut app, &ctx, screen()), false);
     assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
     assert_eq!(app.clipboard.paste_text().unwrap().as_str(), pasted);
     toggle(&mut app, "Show");
     app.navigate_back(Stage::Details);
-    assert!(app.import.mnemonic.visible_until.is_none());
+    assert!(app.import.mnemonic.visible_until().is_none());
 }
 
 #[test]
@@ -190,10 +190,11 @@ fn every_phrase_length_fits_and_survives_an_invalid_paste() {
     let (mut app, ctx) = import_app();
     for count in [12, 15, 18, 21, 24] {
         let words = "abstract ".repeat(count);
-        app.import.paste_phrase(0, Some(&words)).unwrap();
+        app.import.mnemonic.paste(0, Some(&words)).unwrap();
         assert_eq!(app.import.phrase().unwrap().as_str(), words.trim());
         app.import
-            .paste_phrase(0, Some("too few words"))
+            .mnemonic
+            .paste(0, Some("too few words"))
             .unwrap_err();
         assert_eq!(app.import.mnemonic.phrase().unwrap().as_str(), words.trim());
         assert!(app.import_blocked());

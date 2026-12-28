@@ -6,9 +6,10 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     let (mut app, ctx) = import_app();
     click_label(&mut app, &ctx, "No passphrase");
     app.import
-        .paste_phrase(0, Some(&"abstract ".repeat(24)))
+        .mnemonic
+        .paste(0, Some(&"abstract ".repeat(24)))
         .unwrap();
-    app.import.paste_phrase(0, None).unwrap_err();
+    app.import.mnemonic.paste(0, None).unwrap_err();
     type_passphrases(&mut app, &ctx, ["fixture"; 2]);
     queue_paste(&mut app, "invalid\n");
     import_frame(&mut app, &ctx, screen());
@@ -21,15 +22,15 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     assert_eq!(app.name.complete().unwrap(), "demo");
     assert_eq!(app.import.passphrase.validated(), Ok(""));
     assert_eq!(app.import.passphrase.values(), ["", ""]);
-    assert_eq!(app.import.mnemonic.words.len(), 12);
-    assert!(app.import.mnemonic.words.iter().all(|word| word.is_empty()));
+    assert_eq!(app.import.mnemonic.word_count(), 12);
+    assert!(app.import.mnemonic.words().iter().all(|w| w.is_empty()));
     assert!(!app.import_blocked());
     let mut input = test_ui::screen(460., 670.);
     let out = test_ui::panel(&ctx, input.clone(), |ui| app.show_details(ui));
     test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
     test_ui::panel(&ctx, input, |ui| app.show_details(ui));
     assert_eq!(app.stage, Stage::Secrets);
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     assert_eq!(app.prepare_wallet().unwrap().passphrase, "");
     app.start_wallet_setup(WalletSetup::Import);
     assert_eq!(app.import.passphrase.validated(), Err(WalletError::Input));
@@ -68,7 +69,7 @@ fn failed_phrase_replacement_blocks_import_even_after_pasting_passphrases() {
 
 fn filled_import() -> (WalletApp, egui::Context) {
     let (mut app, ctx) = import_app();
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     type_passphrases(&mut app, &ctx, ["old"; 2]);
     (app, ctx)
 }
@@ -176,7 +177,7 @@ fn no_passphrase_only_clears_password_failures_when_both_fields_are_empty() {
         let (mut app, ctx) = import_app();
         type_passphrases(&mut app, &ctx, [first, second]);
         fail_both_pastes(&mut app, &ctx);
-        app.import.paste_phrase(0, None).unwrap_err();
+        app.import.mnemonic.paste(0, None).unwrap_err();
         click_label(&mut app, &ctx, "No passphrase");
         let out = import_frame(&mut app, &ctx, screen());
         let blocked = !first.is_empty() || !second.is_empty();
@@ -210,7 +211,7 @@ fn fail_both_pastes(app: &mut WalletApp, ctx: &egui::Context) {
 fn pending_input_blocks_prepare_at_every_stage_only_for_import() {
     let (mut app, ctx) = import_app();
     click_label(&mut app, &ctx, "No passphrase");
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(0)));
 
     let mut before = egui::RawInput::default();
@@ -233,7 +234,7 @@ fn pending_input_blocks_prepare_at_every_stage_only_for_import() {
         assert!(!app.import_blocked());
     }
     app.prepare_wallet().unwrap();
-    app.import.paste_phrase(0, None).unwrap_err();
+    app.import.mnemonic.paste(0, None).unwrap_err();
     click_label(&mut app, &ctx, "No passphrase");
     assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
     click_label(&mut app, &ctx, "No passphrase");

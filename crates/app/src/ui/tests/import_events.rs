@@ -19,8 +19,10 @@ fn draw(app: &mut WalletApp, ctx: &egui::Context, mut raw: egui::RawInput) -> eg
 
 fn form(id: Id) -> (WalletApp, egui::Context) {
     let (mut app, ctx) = import_app();
-    app.import.paste_phrase(0, Some(WORDS)).unwrap();
-    app.import.mnemonic.visible_until = Some(Instant::now() + Duration::from_secs(60));
+    app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
+    app.import
+        .mnemonic
+        .reveal_until(Instant::now() + Duration::from_secs(60));
     draw(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(id));
     draw(&mut app, &ctx, screen());
@@ -31,8 +33,8 @@ fn form(id: Id) -> (WalletApp, egui::Context) {
 fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
     let full = format!("{WORDS} {WORDS}");
-    app.import.paste_phrase(0, Some(&full)).unwrap();
-    app.import.paste_phrase(0, Some("bad paste")).unwrap_err();
+    app.import.mnemonic.paste(0, Some(&full)).unwrap();
+    app.import.mnemonic.paste(0, Some("bad paste")).unwrap_err();
     type_passphrases(&mut app, &ctx, ["fixture"; 2]);
     for blur in [false, true] {
         for label in ["24 words", "12 words"] {
@@ -45,7 +47,7 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
         test_ui::text_rect(&out, "This will clear 12 filled fields.");
         assert!(!labels(&out).any(|s| matches!(s, "test" | "junk" | "fixture")));
         assert_eq!(app.prepare_wallet().err(), Some(WalletError::Input));
-        assert!(app.import.mnemonic.visible_until.is_none());
+        assert!(app.import.mnemonic.visible_until().is_none());
         queue_paste(&mut app, WORDS);
         let mut edit = screen();
         edit.events.push(Event::Text("x".into()));
@@ -84,7 +86,7 @@ fn changed_board_never_displays_or_submits_an_unrequested_value() {
     let out = draw(&mut app, &ctx, screen());
     assert!(!labels(&out).any(|s| s == "coffee"));
     assert_eq!(app.import.phrase().err(), Some(WalletError::Mnemonic));
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "test");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "test");
 
     let (mut app, ctx) = form(Id::new("passphrase"));
     let mut raw = screen();
@@ -162,14 +164,15 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
     click_label(&mut app, &ctx, "No passphrase");
     app.import
-        .paste_phrase(0, Some(&"abstract ".repeat(24)))
+        .mnemonic
+        .paste(0, Some(&"abstract ".repeat(24)))
         .unwrap();
     draw(&mut app, &ctx, screen());
     ctx.memory_mut(|m| m.request_focus(ImportPhrase::id(23)));
     draw(&mut app, &ctx, screen());
     queue_paste(&mut app, "invalid length");
     draw(&mut app, &ctx, screen());
-    assert_eq!(app.import.mnemonic.words.len(), 24);
+    assert_eq!(app.import.mnemonic.word_count(), 24);
     assert_eq!(app.prepare_wallet().err(), Some(WalletError::Mnemonic));
     queue_paste(&mut app, WORDS);
     draw(&mut app, &ctx, screen());
@@ -190,7 +193,7 @@ fn shrinking_grid_keeps_a_target_for_the_next_replacement() {
 #[test]
 fn click_and_first_character_repair_a_failed_word_in_one_frame() {
     let (mut app, ctx) = form(ImportPhrase::id(0));
-    *app.import.mnemonic.words[11] = "jun".into();
+    app.import.mnemonic.paste(11, Some("jun")).unwrap();
     queue_paste(&mut app, "two words");
     draw(&mut app, &ctx, screen());
     assert!(app.import_blocked());
@@ -204,7 +207,7 @@ fn click_and_first_character_repair_a_failed_word_in_one_frame() {
     raw.events.push(Event::Text("k".into()));
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
-    assert_eq!(app.import.mnemonic.words[11].as_str(), "junk");
+    assert_eq!(app.import.mnemonic.words()[11].as_str(), "junk");
     assert_eq!(app.import.phrase().unwrap().as_str(), WORDS);
 }
 
@@ -236,7 +239,7 @@ fn text_on_either_side_of_a_click_stays_in_its_own_field() {
     draw(&mut app, &ctx, raw);
     draw(&mut app, &ctx, screen());
     assert_eq!(app.import.passphrase.values()[0], "coffee");
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "atest");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "atest");
 }
 
 #[test]
@@ -249,7 +252,7 @@ fn unmatched_native_key_cannot_shift_paste_across_tab() {
     // Only AppKit sees this key-down, as when the input method consumes it.
     assert!(!app.clipboard_gate.simulate_key("", 0, false));
     draw(&mut app, &ctx, raw);
-    assert_eq!(app.import.mnemonic.words[11].as_str(), "junk");
+    assert_eq!(app.import.mnemonic.words()[11].as_str(), "junk");
     assert_eq!(app.import.passphrase.values()[0], "");
     assert!(app.import_blocked());
     queue_paste(&mut app, "coffee");
@@ -261,7 +264,7 @@ fn unmatched_native_key_cannot_shift_paste_across_tab() {
 #[test]
 fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     let (mut app, ctx) = form(Id::new("passphrase"));
-    app.import.paste_phrase(0, None).unwrap_err();
+    app.import.mnemonic.paste(0, None).unwrap_err();
     queue_paste(&mut app, "invalid\n");
     draw(&mut app, &ctx, screen());
     queue_paste(&mut app, "queued");
@@ -275,7 +278,7 @@ fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
     draw(&mut app, &ctx, bounce);
     assert!(!app.import.has_pending_input());
     assert!(app.clipboard_gate.take_pastes(0).next().is_none());
-    assert!(app.import.mnemonic.visible_until.is_none());
+    assert!(app.import.mnemonic.visible_until().is_none());
     let out = draw(&mut app, &ctx, screen());
     assert_eq!(app.import.passphrase.values()[0], "");
     assert_eq!(passphrase_errors(&out), [true, false]);
@@ -358,7 +361,7 @@ fn wallet_editor_keeps_private_edits_out_of_search_and_undo() {
         for (field, value) in [
             (first, pass),
             (second, repeat),
-            (word, app.import.mnemonic.words[11].as_str()),
+            (word, app.import.mnemonic.words()[11].as_str()),
             (backup, app.backup_confirmation.words[0].as_str()),
         ] {
             assert_eq!(value, if owner == field { "alpha" } else { "" });
@@ -409,7 +412,7 @@ fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
         draw(&mut app, &ctx, late);
         assert_eq!(app.search, "");
         assert_eq!(
-            app.import.mnemonic.words[0].as_str(),
+            app.import.mnemonic.words()[0].as_str(),
             if queued && !leave { "x" } else { "" }
         );
         let mut fresh = begin_composition();
@@ -510,8 +513,8 @@ fn wallet_focus_split_word_does_not_reclaim_focus_after_find() {
         more.events.push(Event::Text("gamma".into()));
         draw(&mut app, &ctx, more);
         assert_eq!(app.search, "betagamma");
-        assert_eq!(app.import.mnemonic.words[0].as_str(), "alpha");
-        assert_eq!(app.import.mnemonic.words[1].as_str(), "");
+        assert_eq!(app.import.mnemonic.words()[0].as_str(), "alpha");
+        assert_eq!(app.import.mnemonic.words()[1].as_str(), "");
     }
 }
 
@@ -593,8 +596,8 @@ fn wallet_focus_only_the_active_word_can_advance_after_a_delayed_commit() {
         Event::Text("beta ".into()),
     ]);
     draw(&mut app, &ctx, input);
-    assert_eq!(app.import.mnemonic.words[7].as_str(), "alpha");
-    assert_eq!(app.import.mnemonic.words[0].as_str(), "beta");
+    assert_eq!(app.import.mnemonic.words()[7].as_str(), "alpha");
+    assert_eq!(app.import.mnemonic.words()[0].as_str(), "beta");
     assert_eq!(ctx.memory(egui::Memory::focused), Some(ImportPhrase::id(1)));
 }
 

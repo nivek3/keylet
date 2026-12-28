@@ -148,8 +148,14 @@ impl PhraseReveal {
 const WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
 
 pub(super) struct ImportPhrase {
-    pub(super) words: Vec<Zeroizing<String>>,
-    pub(super) visible_until: Option<Instant>,
+    words: Vec<Zeroizing<String>>,
+    visible_until: Option<Instant>,
+    paste_failed: bool,
+}
+
+pub(super) struct WordRemoval {
+    keep: usize,
+    pub(super) filled: usize,
 }
 
 pub(super) fn set_cursor(ctx: &egui::Context, id: Id, index: usize) {
@@ -165,6 +171,7 @@ impl Default for ImportPhrase {
         Self {
             words: vec![Zeroizing::default(); 12],
             visible_until: None,
+            paste_failed: false,
         }
     }
 }
@@ -203,13 +210,29 @@ impl ImportPhrase {
         Id::new(("import-word", index))
     }
 
-    pub(super) fn paste(&mut self, index: usize, text: &str, previous_failure: bool) -> Result<()> {
+    pub(super) fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    pub(super) fn has_failed_paste(&self) -> bool {
+        self.paste_failed
+    }
+
+    pub(super) fn paste(&mut self, index: usize, text: Option<&str>) -> Result<()> {
+        let result = text
+            .ok_or(WalletError::Input)
+            .and_then(|text| self.replace(index, text));
+        self.paste_failed = result.is_err();
+        result
+    }
+
+    fn replace(&mut self, index: usize, text: &str) -> Result<()> {
         let words: Vec<_> = text.split_whitespace().collect();
         if words.iter().any(|w| !is_valid_word_shape(w)) {
             return Err(WalletError::Mnemonic);
         }
         if let [word] = words.as_slice() {
-            if previous_failure && self.words[index].as_str() == *word {
+            if self.paste_failed && self.words[index].as_str() == *word {
                 return Err(WalletError::Mnemonic);
             }
             self.words[index] = Zeroizing::new((*word).into());
@@ -253,10 +276,24 @@ impl ImportPhrase {
         (next > index && next < self.words.len()).then_some(next)
     }
 
-    pub(super) fn header(&mut self, ui: &mut egui::Ui) -> usize {
+    pub(super) fn focus_word(&self, ctx: &egui::Context, index: usize) {
+        // A full paste can remove the previously focused cell.
+        let index = index.min(self.words.len() - 1);
+        let id = Self::id(index);
+        set_cursor(ctx, id, self.words[index].chars().count());
+        if !ctx.memory(|m| m.has_focus(id)) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.visible_until = None;
+    }
+
+    pub(super) fn header(&mut self, ui: &mut egui::Ui) -> Option<WordRemoval> {
         let now = Instant::now();
         if self.visible_until.is_some_and(|deadline| now >= deadline) {
-            self.visible_until = None;
+            self.hide();
         }
         let mut count = self.words.len();
         ui.horizontal(|ui| {
@@ -287,15 +324,34 @@ impl ImportPhrase {
                 }
             });
         });
-        count
+        // Only a manual change can discard part of a phrase. A complete
+        // paste validates its replacement before changing any cells.
+        if count == self.words.len() {
+            return None;
+        }
+        let filled = self
+            .words
+            .iter()
+            .skip(count)
+            .filter(|w| !w.is_empty())
+            .count();
+        if filled == 0 {
+            self.words.resize_with(count, Zeroizing::default);
+            None
+        } else {
+            self.hide();
+            Some(WordRemoval {
+                keep: count,
+                filled,
+            })
+        }
     }
 
-    pub(super) fn show_words(
-        &mut self,
-        ui: &mut egui::Ui,
-        paste_failed: &mut bool,
-        edits: &EditorInput,
-    ) {
+    pub(super) fn remove_words(&mut self, removal: WordRemoval) {
+        self.words.truncate(removal.keep);
+    }
+
+    pub(super) fn show_words(&mut self, ui: &mut egui::Ui, edits: &EditorInput) {
         let mut next = None;
         word_grid(ui, self.words.len(), 0.0, |ui, i, label, rect| {
             let word = &mut self.words[i];
@@ -306,7 +362,7 @@ impl ImportPhrase {
                 left: (ui.next_widget_position().x - rect.left()).round() as i8,
                 ..CELL_PADDING
             };
-            let (field, before) = track_secret_edit(word, *paste_failed, |buffer| {
+            let (field, before) = track_secret_edit(word, self.paste_failed, |buffer| {
                 edits.show(&mut editor, Self::id(i), |ui| {
                     secret_edit(
                         ui,
@@ -329,18 +385,16 @@ impl ImportPhrase {
                     next = Some(index);
                 }
                 if before.is_some_and(|old| old != self.words[i]) {
-                    *paste_failed = false;
+                    self.paste_failed = false;
                 }
             }
             Some(field)
         });
         // Move focus after drawing all cells so the next one cannot replay this frame's text.
         if let Some(index) = next {
-            let id = Self::id(index);
-            set_cursor(ui.ctx(), id, self.words[index].chars().count());
-            ui.memory_mut(|m| m.request_focus(id));
+            self.focus_word(ui.ctx(), index);
         }
-        if *paste_failed {
+        if self.paste_failed {
             theme::footnote_tinted(
                 ui,
                 "Paste failed. Paste the full phrase again or edit a word to continue.",
@@ -359,6 +413,21 @@ impl ImportPhrase {
         } else {
             theme::hint(ui, "Press ⌘V in any cell to paste the full phrase.");
         }
+    }
+}
+
+#[cfg(test)]
+impl ImportPhrase {
+    pub(super) fn words(&self) -> &[Zeroizing<String>] {
+        &self.words
+    }
+
+    pub(super) fn visible_until(&self) -> Option<Instant> {
+        self.visible_until
+    }
+
+    pub(super) fn reveal_until(&mut self, deadline: Instant) {
+        self.visible_until = Some(deadline);
     }
 }
 
@@ -771,7 +840,7 @@ mod tests {
     #[test]
     fn paste_and_assembly_share_word_shape_limits() {
         let mut phrase = ImportPhrase::default();
-        phrase.paste(0, &"test ".repeat(12), false).unwrap();
+        phrase.paste(0, Some(&"test ".repeat(12))).unwrap();
         for (word, valid) in [
             ("", false),
             ("a", true),
@@ -781,10 +850,15 @@ mod tests {
             ("t3st", false),
             ("a-b", false),
         ] {
-            assert_eq!(is_valid_word_shape(word), valid);
-            assert_eq!(phrase.paste(0, word, false).is_ok(), valid);
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err(WalletError::Mnemonic)
+            };
+            assert_eq!(phrase.paste(0, Some(word)), expected);
+            // Typed words reach assembly without passing through paste.
             *phrase.words[0] = word.into();
-            assert_eq!(phrase.phrase().is_ok(), valid);
+            assert_eq!(phrase.phrase().map(drop), expected);
         }
     }
 
@@ -812,32 +886,34 @@ mod tests {
         for original in ["", "junk"] {
             let ctx = test_ui::context();
             let mut phrase = ImportPhrase::default();
-            *phrase.words[11] = original.into();
-            let mut failed = true;
+            if !original.is_empty() {
+                phrase.paste(11, Some(original)).unwrap();
+            }
+            assert_eq!(phrase.paste(11, None), Err(WalletError::Input));
             let edits = EditorInput::default();
             let id = ImportPhrase::id(11);
             let screen = || test_ui::screen(460., 670.);
             test_ui::panel(&ctx, screen(), |ui| {
-                phrase.show_words(ui, &mut failed, &edits);
+                phrase.show_words(ui, &edits);
             });
             ctx.memory_mut(|m| m.request_focus(id));
             set_cursor(&ctx, id, original.len());
             let mut space = screen();
             space.events.push(egui::Event::Text(" ".into()));
-            test_ui::panel(&ctx, space, |ui| phrase.show_words(ui, &mut failed, &edits));
+            test_ui::panel(&ctx, space, |ui| phrase.show_words(ui, &edits));
             assert_eq!(phrase.words[11].as_str(), original);
-            assert!(failed);
+            assert!(phrase.has_failed_paste());
 
             let mut undo = screen();
             undo.events.push(egui::Event::Text("x".into()));
             test_ui::press(&mut undo, egui::Key::Backspace);
-            test_ui::panel(&ctx, undo, |ui| phrase.show_words(ui, &mut failed, &edits));
+            test_ui::panel(&ctx, undo, |ui| phrase.show_words(ui, &edits));
             assert_eq!(phrase.words[11].as_str(), original);
-            assert!(failed);
+            assert!(phrase.has_failed_paste());
             let mut edit = screen();
             edit.events.push(egui::Event::Text("x".into()));
-            test_ui::panel(&ctx, edit, |ui| phrase.show_words(ui, &mut failed, &edits));
-            assert!(!failed);
+            test_ui::panel(&ctx, edit, |ui| phrase.show_words(ui, &edits));
+            assert!(!phrase.has_failed_paste());
         }
     }
 }

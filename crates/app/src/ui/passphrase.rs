@@ -1,5 +1,5 @@
 use super::editor_input::EditorInput;
-use super::secret_input::{SecretInput, secret_input_field, set_cursor, track_secret_edit};
+use super::secret_input::{SecretInput, set_cursor, track_secret_edit};
 use crate::{
     model::{MAX_SECRET_BYTES, Result, WalletError, WalletSetup, check_passphrase},
     theme,
@@ -53,14 +53,11 @@ impl PassphraseDraft {
         let importing = setup == WalletSetup::Import;
         let labels = ["Passphrase (optional)", "Confirm passphrase"];
         for (index, field) in self.fields.iter_mut().enumerate() {
+            let id = Id::new(PASSPHRASE_IDS[index]);
             let (_, before) = track_secret_edit(
                 &mut field.value,
                 importing && field.paste_failed,
-                |buffer| {
-                    edits.show(ui, Id::new(PASSPHRASE_IDS[index]), |ui| {
-                        secret_input_field(ui, labels[index], PASSPHRASE_IDS[index], buffer)
-                    })
-                },
+                |buffer| edits.secret_field(ui, id, labels[index], buffer),
             );
             if before.is_some_and(|old| old.as_str() != field.value.as_str()) {
                 field.paste_failed = false;

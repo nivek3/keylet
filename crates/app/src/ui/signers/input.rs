@@ -5,7 +5,14 @@ impl WalletApp {
     // egui's pointer snapshot only describes the last click. For a field
     // entered and left in this pass, use TextEdit's single-line layout to
     // recover the earlier cursor. Only masked glyphs go into the font cache.
-    fn position_intermediate_click(&mut self, ui: &Ui, id: Id, offset: egui::Vec2) {
+    pub(super) fn position_intermediate_click(&self, ui: &Ui, id: Id) {
+        let edits = &self.signer_view.edits;
+        if !self.importing_signer() || !edits.prepared(ui.ctx()) {
+            return;
+        }
+        let Some(offset) = edits.intermediate_click(id) else {
+            return;
+        };
         let text = std::iter::repeat_n(
             egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
             self.signer_view.private_key.as_str().chars().count(),
@@ -22,28 +29,17 @@ impl WalletApp {
         crate::ui::secret_input::set_cursor(ui.ctx(), id, cursor.index);
     }
 
-    pub(in crate::ui) fn prepare_signer_editor(&mut self, ui: &Ui, id: Option<Id>) {
-        let ctx = ui.ctx();
-        let name = self.signer_view.name_id;
+    pub(in crate::ui) fn prepare_signer_editor(&mut self, ctx: &egui::Context) {
         // A public composition may outlive the selected signer source.
-        if self.stage != Stage::NewSigner
-            || (!self.importing_signer()
-                && !self.signer_view.edits.composing()
-                && !self.signer_view.edits.prepared(ctx))
+        if self.importing_signer()
+            || (self.stage == Stage::NewSigner && self.signer_view.edits.composing())
         {
-            return;
-        }
-        let edits = &mut self.signer_view.edits;
-        edits.prepare(
-            ctx,
-            std::iter::once(Id::new(IMPORT_ID)),
-            name.map(|id| (id, &self.signer_view.name)),
-        );
-        if let Some(id) = id
-            && id == Id::new(IMPORT_ID)
-            && let Some(offset) = edits.intermediate_click(id)
-        {
-            self.position_intermediate_click(ui, id, offset);
+            let view = &mut self.signer_view;
+            view.edits.prepare(
+                ctx,
+                std::iter::once(Id::new(IMPORT_ID)),
+                view.name_id.map(|id| (id, &view.name)),
+            );
         }
     }
 }

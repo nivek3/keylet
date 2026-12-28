@@ -2,7 +2,7 @@
 mod creation_tests;
 mod input;
 use super::editor_input::EditorInput;
-use super::secret_input::{SecretInput, secret_input_field};
+use super::secret_input::SecretInput;
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
     catalog::SignerCatalog,
@@ -522,16 +522,11 @@ impl WalletApp {
             return;
         }
         let id = egui::Id::new(IMPORT_ID);
-        self.prepare_signer_editor(ui, Some(id));
-        let field = self.signer_view.edits.show(ui, id, |ui| {
-            secret_input_field(
-                ui,
-                "Private Key",
-                IMPORT_ID,
-                &mut *self.signer_view.private_key,
-            )
-        });
+        self.position_intermediate_click(ui, id);
         let view = &mut self.signer_view;
+        let field = view
+            .edits
+            .secret_field(ui, id, "Private Key", &mut *view.private_key);
         if field.changed() {
             view.import_changed();
             self.message.clear();
@@ -591,7 +586,7 @@ impl WalletApp {
         .changed();
         ui.add_space(10.0);
 
-        self.prepare_signer_editor(ui, self.signer_view.name_id);
+        self.prepare_signer_editor(ui.ctx());
         let mut name =
             |ui: &mut egui::Ui| theme::public_field(ui, "Signer Name", &mut self.signer_view.name);
         self.signer_view.name_id = Some(if let Some(id) = self.signer_view.name_id {

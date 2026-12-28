@@ -2,6 +2,10 @@ use super::*;
 
 const BACK: egui::Pos2 = egui::pos2(239., 19.);
 
+fn shortcut(key: egui::Key) -> Event {
+    test_ui::key_event(key, egui::Modifiers::COMMAND)
+}
+
 fn app_frame(
     app: &mut WalletApp,
     ctx: &egui::Context,
@@ -14,44 +18,73 @@ fn app_frame(
 }
 
 #[test]
-fn discard_prompt_keeps_its_target_until_cancelled_or_confirmed() {
-    let mut app = import_phrase::import_details(Curve::Secp256k1);
-    app.wallets.push(WalletSummary::named("other".into()));
-    let ctx = test_ui::context();
-    let screen = || test_ui::screen(920., 640.);
-    let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
-    draw(&mut app, screen());
-    app.select_wallet("other".into());
-    // The toolbar may still receive a click before the modal's first frame.
-    let mut back = screen();
-    test_ui::click(&mut back, BACK);
-    draw(&mut app, back);
-    assert_eq!(app.stage, Stage::Details);
-    for key in [egui::Key::N, egui::Key::Comma] {
-        let mut input = screen();
-        input
-            .events
-            .push(test_ui::key_event(key, egui::Modifiers::COMMAND));
-        let out = draw(&mut app, input);
-        test_ui::text_rect(&out, "Discard import?");
-        assert!(app.pending_navigation == Some(PendingNavigation::SelectWallet("other".into())));
-    }
-    let mut cancel = screen();
-    test_ui::press(&mut cancel, egui::Key::Escape);
-    draw(&mut app, cancel);
-    assert!(app.pending_navigation.is_none());
-    assert_eq!(app.stage, Stage::Details);
-    assert_eq!(app.name.complete(), Ok("demo"));
+fn escape_keeps_the_wallet_draft_and_discard_opens_the_original_target() {
+    use egui::Key;
+    for (setup, title) in [
+        (WalletSetup::Create, "Discard wallet setup?"),
+        (WalletSetup::Import, "Discard import?"),
+    ] {
+        let mut app = test_app();
+        app.wallets.push(WalletSummary::named("other".into()));
+        app.start_wallet_setup(setup);
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        // This choice survives Back to Details, but belongs to this draft only.
+        app.stage = Stage::Secrets;
+        import_phrase::click_label(&mut app, &ctx, "No passphrase");
+        click_back(&mut app, &ctx);
+        assert_eq!(app.import.passphrase.validated(), Ok(""));
 
-    app.select_wallet("other".into());
-    draw(&mut app, screen());
-    let out = draw(&mut app, screen());
-    let mut discard = screen();
-    test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
-    draw(&mut app, discard);
-    assert_eq!(app.stage, Stage::Wallets);
-    assert_eq!(app.selected_wallet.as_deref(), Some("other"));
-    assert!(app.pending_navigation.is_none());
+        let screen = || test_ui::screen(920., 640.);
+        let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
+        let prompt = |app: &mut WalletApp| {
+            let target = Some(PendingNavigation::SelectWallet("other".into()));
+            app.select_wallet("other".into());
+            // The toolbar may still receive a click before the modal's first frame.
+            let mut back = screen();
+            test_ui::click(&mut back, BACK);
+            draw(app, back);
+            assert_eq!(app.stage, Stage::Details);
+            assert!(app.pending_navigation == target);
+            for key in [Key::N, Key::Comma] {
+                let mut input = screen();
+                input.events.push(shortcut(key));
+                test_ui::text_rect(&draw(app, input), title);
+                assert!(app.pending_navigation == target);
+            }
+        };
+
+        draw(&mut app, screen());
+        prompt(&mut app);
+        let mut cancel = screen();
+        test_ui::press(&mut cancel, Key::Escape);
+        draw(&mut app, cancel);
+        let details = draw(&mut app, screen());
+        assert!(!labels(&details).any(|s| s == title));
+        test_ui::text_rect(&details, "demo");
+        assert!(app.pending_navigation.is_none());
+        assert!(app.selected_wallet.is_none());
+        assert_eq!(app.stage, Stage::Details);
+        assert_eq!(app.setup, setup);
+        assert_eq!(app.name.complete(), Ok("demo"));
+        assert_eq!(app.import.passphrase.validated(), Ok(""));
+
+        prompt(&mut app);
+        let out = draw(&mut app, screen());
+        let mut discard = screen();
+        test_ui::click(&mut discard, test_ui::text_rect(&out, "Discard").center());
+        draw(&mut app, discard);
+        draw(&mut app, screen());
+        assert_eq!(app.stage, Stage::Wallets);
+        assert_eq!(app.selected_wallet.as_deref(), Some("other"));
+        assert!(app.pending_navigation.is_none());
+        assert_eq!(app.import.passphrase.validated(), Err(WalletError::Input));
+
+        app.start_wallet_setup(setup);
+        let fresh = draw(&mut app, screen());
+        test_ui::text_rect(&fresh, "Wallet name");
+        assert_eq!(app.name.complete(), Ok(""));
+    }
 }
 
 #[test]
@@ -198,6 +231,94 @@ pub(super) fn click_back(app: &mut WalletApp, ctx: &egui::Context) -> egui::Full
     browser(app, ctx, click.clone());
     test_ui::click(&mut click, BACK);
     browser(app, ctx, click)
+}
+
+fn return_from_settings(
+    app: &mut WalletApp,
+    ctx: &egui::Context,
+    screen: egui::RawInput,
+    via: Back,
+) {
+    let query = app.search.clone();
+    let mut open = screen.clone();
+    open.events.push(shortcut(egui::Key::Comma));
+    let settings = browser(app, ctx, open);
+    assert_eq!(app.stage, Stage::Settings);
+    assert_eq!(app.search, query);
+    test_ui::text_rect(&settings, "Settings");
+
+    let mut back = screen.clone();
+    match via {
+        Back::Toolbar => test_ui::click(&mut back, BACK),
+        Back::Escape => test_ui::press(&mut back, egui::Key::Escape),
+    }
+    browser(app, ctx, back);
+    // A lingering signer-only filter can redirect the next frame to Signers.
+    let home = browser(app, ctx, screen);
+    assert_eq!(app.stage, Stage::Wallets);
+    assert_eq!(app.search, "");
+    test_ui::text_rect(&home, "bot");
+}
+
+#[test]
+fn settings_returns_to_wallets_from_either_section_without_a_query() {
+    for source in [Stage::Wallets, Stage::Signers] {
+        for via in [Back::Toolbar, Back::Escape] {
+            let mut app = app_with_signers();
+            app.stage = source;
+            app.selected_signer = Some("bot".into());
+            let ctx = test_ui::context();
+            let screen = test_ui::screen(920., 640.);
+            browser(&mut app, &ctx, screen.clone());
+            assert_eq!(app.stage, source);
+            return_from_settings(&mut app, &ctx, screen, via);
+        }
+    }
+}
+
+#[test]
+fn leaving_settings_clears_signer_search_and_accepts_the_next_edit() {
+    use egui::ImeEvent::{Enabled, Preedit};
+    let compose = |text: &str| vec![Event::Ime(Enabled), Event::Ime(Preedit(text.into()))];
+    for via in [Back::Toolbar, Back::Escape] {
+        for (screen, query, events) in [
+            (
+                test_ui::screen(660., 440.),
+                "bot",
+                vec![Event::Text("bot".into())],
+            ),
+            (test_ui::screen(920., 640.), "bo", compose("bo")),
+        ] {
+            let mut app = app_with_signers();
+            app.wallets.push(WalletSummary::named("trading".into()));
+            let ctx = test_ui::context();
+            let search = Id::new("wallet-search");
+            let find = |app: &mut WalletApp, events| {
+                let mut focus = screen.clone();
+                focus.events.push(shortcut(egui::Key::F));
+                browser(app, &ctx, focus);
+                let mut input = screen.clone();
+                input.events = events;
+                browser(app, &ctx, input);
+            };
+            let cursor = || {
+                TextEdit::load_state(&ctx, search)
+                    .unwrap()
+                    .cursor
+                    .char_range()
+            };
+            find(&mut app, events);
+            assert_eq!(app.search, query);
+            assert_eq!(app.stage, Stage::Signers);
+            assert!(cursor().is_some());
+
+            ctx.memory_mut(|memory| memory.surrender_focus(search));
+            return_from_settings(&mut app, &ctx, screen.clone(), via);
+            assert!(cursor().is_none(), "stale search cursor");
+            find(&mut app, compose("z"));
+            assert_eq!(app.search, "z");
+        }
+    }
 }
 
 #[test]

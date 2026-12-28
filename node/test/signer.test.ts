@@ -125,23 +125,18 @@ test('public key requests return verified public information', macOnly, async ()
   await assert.rejects(bridge.getSignerPublicKeyForTest({ name: 'missing-key' }, helper), { message: 'NOT_FOUND' });
 });
 
-test('invalid signer requests fail before launching a helper', macOnly, async () => {
+test('the native bridge rejects invalid requests before launching a helper', macOnly, async () => {
   const before = log('starts');
-  for (const request of [
-    { name: 'invalid', payload: '0x' },
-    { name: 'invalid', payload: '00' },
-    { name: 'invalid', payload: '0x0' },
-    { name: 'invalid', payload: '0Xff' },
-    { name: 'invalid', payload: '0xzz' },
-    { name: 'invalid', payload: `0x${'00'.repeat(1233)}` },
-    { name: 'invalid\n', payload: '0x00' },
-    { name: '', payload: '0x00' },
-    { name: 'invalid', payload: '0x00', authTTL: -1 },
-    { name: 'invalid', payload: '0x00', authTTL: 0.5 },
-    { name: 'invalid', payload: '0x00', helperPath: '/tmp/helper' },
-    { name: 'invalid', payload: 1 },
+  const base = { name: 'invalid', payload: '0x00' };
+  for (const change of [
+    ...['0x', '00', '0x0', '0Xff', '0xzz', `0x${'00'.repeat(1233)}`, 1].map((payload) => ({ payload })),
+    { name: 'invalid\n' },
+    { name: '' },
+    { authTTL: -1 },
+    { authTTL: 0.5 },
+    { helperPath: '/tmp/helper' },
   ]) {
-    await assert.rejects(sign(request as never), { message: 'Invalid signer request' });
+    await assert.rejects(sign({ ...base, ...change } as never), { message: 'Invalid signer request' });
   }
   await assert.rejects(bridge.getSignerPublicKeyForTest({ name: 'bad\n' }, helper), { message: 'Invalid signer request' });
   assert.deepEqual(log('starts'), before);
@@ -154,9 +149,6 @@ test('signWithSigner accepts a Uint8Array view from another JS context', macOnly
   const expected = await sign({ name, payload: '0x2a2b' });
   assert.deepEqual(await signWithSigner({ name, payload }), expected);
   assert.deepEqual(await signWithSigner({ name, payload: Buffer.from([42, 43]) }), expected);
-  await assert.rejects(signWithSigner({ name, payload: runInNewContext('Uint16Array.of(42)') }), {
-    message: 'Invalid signer request',
-  });
 });
 
 test('signWithSigner signs the first and only payload read, including class and hidden properties', macOnly, async (t) => {
@@ -221,16 +213,32 @@ test('signWithSigner preserves caller exceptions and forwards unknown fields for
   await assert.rejects(signWithSigner(extra), { message: 'Invalid signer request' });
 });
 
-test('signWithSigner bounds the view and hex string before calling the bridge', macOnly, async (t) => {
+test('signWithSigner rejects invalid request shapes and payloads before calling the bridge', macOnly, async (t) => {
   const forward = mockSigner(t);
-  const name = 'sol-size';
-  const bytes = Buffer.alloc(4096).fill(0xab, 10, 10 + 1232);
+  const name = 'sol-shape';
+  const bytes = Buffer.alloc(4096);
   const detached = new Uint8Array(1);
   structuredClone(detached.buffer, { transfer: [detached.buffer] });
-  for (const payload of [detached, bytes.subarray(0, 0), bytes.subarray(0, 1233), '0x', hex(bytes.subarray(0, 1233))]) {
-    await assert.rejects(signWithSigner({ name, payload }), { message: 'Invalid signer request' });
+  const payloads = [
+    [42], new DataView(new ArrayBuffer(1)), runInNewContext('Uint16Array.of(42)'),
+    detached, new Uint8Array(0), new Uint8Array(1233),
+    bytes.subarray(0, 0), bytes.subarray(0, 1233),
+    '0x', 'deadbeef', '0Xff', '0xfff', '0xgg', hex(bytes.subarray(0, 1233)),
+  ];
+  for (const request of [
+    null,
+    Object.assign([], { name, payload: '0xff' }),
+    ...payloads.map((payload) => ({ name, payload })),
+  ]) {
+    await assert.rejects(signWithSigner(request as never), { message: 'Invalid signer request' });
   }
   assert.equal(forward.mock.callCount(), 0);
+});
+
+test('signWithSigner accepts sliced views and mixed-case hex at both size limits', macOnly, async (t) => {
+  mockSigner(t);
+  const name = 'sol-size';
+  const bytes = Buffer.alloc(4096).fill(0xab, 10, 10 + 1232);
   for (const size of [1, 1232]) {
     const payload = bytes.subarray(10, 10 + size);
     const mixed = '0x' + 'aB'.repeat(size);
@@ -241,7 +249,7 @@ test('signWithSigner bounds the view and hex string before calling the bridge', 
 });
 
 test('signWithSigner respects fixed and length-tracking views after shared buffer growth', macOnly, async (t) => {
-  mockSigner(t);
+  const forward = mockSigner(t);
   const name = 'sol-shared';
   const { fixed, tracking } = runInNewContext(`
     const buffer = new SharedArrayBuffer(2, { maxByteLength: 1234 });
@@ -251,25 +259,9 @@ test('signWithSigner respects fixed and length-tracking views after shared buffe
     buffer.grow(1234);
     ({ fixed, tracking });
   `);
-  assert.deepEqual(await signWithSigner({ name, payload: fixed }), await sign({ name, payload: '0xab' }));
   await assert.rejects(signWithSigner({ name, payload: tracking }), { message: 'Invalid signer request' });
-});
-
-test('signWithSigner rejects invalid request shapes without forwarding a payload', macOnly, async (t) => {
-  const forward = mockSigner(t);
-  const name = 'sol-shape';
-  for (const request of [
-    null,
-    Object.assign([], { name, payload: '0xff' }),
-    { name, payload: [42] },
-    { name, payload: new DataView(new ArrayBuffer(1)) },
-    { name, payload: '0Xff' },
-    { name, payload: '0xfff' },
-    { name, payload: '0xgg' },
-  ]) {
-    await assert.rejects(signWithSigner(request as never), { message: 'Invalid signer request' });
-  }
   assert.equal(forward.mock.callCount(), 0);
+  assert.deepEqual(await signWithSigner({ name, payload: fixed }), await sign({ name, payload: '0xab' }));
 });
 
 test('signWithSigner uses the actual view even when its metadata is shadowed', macOnly, async (t) => {

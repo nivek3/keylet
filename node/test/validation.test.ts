@@ -56,21 +56,20 @@ test('Rust bridge rejects invalid public selection before helper discovery', mac
   }
 });
 
-test('Rust bridge rejects invalid signer requests before helper discovery', macOnly, async () => {
-  for (const request of [
-    { name: 'test', payload: new Uint8Array(0) },
-    { name: 'test', payload: new Uint8Array(1233) },
-    { name: 'test', payload: '0x' },
-    { name: 'test', payload: 'deadbeef' },
-    { name: 'test', payload: [1, 2, 3] },
-    { name: 'bad\n', payload: new Uint8Array(32) },
-    { name: 'test', payload: new Uint8Array(32), authTTL: -1 },
-    { name: 'test', payload: new Uint8Array(32), unknown: true },
-    null,
-  ]) {
-    await assert.rejects(signWithSigner(request as never), { message: 'Invalid signer request' });
+test('Rust bridge rejects invalid signer fields before helper discovery', macOnly, async (t) => {
+  const bridge = createRequire(import.meta.url)('../dist/keylet.node');
+  const sign = t.mock.method(bridge, 'signWithSigner');
+  const publicKey = t.mock.method(bridge, 'getSignerPublicKey');
+  const base = { name: 'test', payload: new Uint8Array(32) };
+  const changes = [{ name: 'bad\n' }, { authTTL: -1 }, { unknown: true }];
+  for (const change of changes) {
+    await assert.rejects(signWithSigner({ ...base, ...change }), { message: 'Invalid signer request' });
   }
-  for (const name of ['', 'bad\n', 1]) {
+  assert.equal(sign.mock.callCount(), changes.length);
+
+  const names = ['', 'bad\n', 1];
+  for (const name of names) {
     await assert.rejects(getSignerPublicKey(name as never), { message: 'Invalid signer request' });
   }
+  assert.equal(publicKey.mock.callCount(), names.length);
 });

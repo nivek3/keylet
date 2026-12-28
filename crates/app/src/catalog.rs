@@ -627,10 +627,7 @@ mod tests {
     fn sync_recovers_window_paths_when_repairing_a_missing_or_invalid_catalog() {
         use crate::model::Curve::Secp256k1;
 
-        let dir = tempdir().unwrap();
-        let catalog = Catalog {
-            path: dir.path().join("group/wallets.json"),
-        };
+        let (_dir, catalog) = fixture_with_missing_parent();
         assert_eq!(catalog.load().unwrap(), []);
         let mut window = rederive_public_wallet(&[]).unwrap();
         let path = "m/44'/60'/0'/0/15";
@@ -683,26 +680,29 @@ mod tests {
     fn sync_uses_hints_up_to_one_mib_and_repairs_larger_catalogs() {
         let (_dir, catalog) = fixture();
         let hint = [WalletSummary::named("hint".into())];
-        let repaired = rederive_public_wallet(&[]).unwrap();
         let mut raw = br#"[{"name":"hint"}]"#.to_vec();
-        for (size, expected) in [
-            (1_048_576, hint.as_slice()),
-            (1_048_577, &[]),
-            (1_048_578, &[]),
+        for (size, expected_hints, repaired) in [
+            (1_048_576, hint.as_slice(), vec![]),
+            (1_048_577, &[], vec![]),
+            (1_048_578, &[], rederive_public_wallet(&[]).unwrap()),
         ] {
             raw.resize(size, b' ');
             fs::write(&catalog.path, &raw).unwrap();
-            if expected.is_empty() {
+            if expected_hints.is_empty() {
                 assert_eq!(catalog.load(), Err(WalletError::Catalog), "size={size}");
             }
             let restored = catalog
                 .sync(&[], |hints| {
-                    assert_eq!(hints, expected, "size={size}");
+                    assert_eq!(hints, expected_hints, "size={size}");
                     Ok(repaired.clone())
                 })
                 .unwrap();
             assert_eq!(restored, repaired, "size={size}");
             assert_eq!(catalog.load().unwrap(), repaired, "size={size}");
+            // A missing file also loads as empty. Sync must persist the empty list.
+            if repaired.is_empty() {
+                assert_eq!(fs::read(&catalog.path).unwrap(), b"[]", "size={size}");
+            }
         }
     }
 
@@ -773,6 +773,12 @@ mod tests {
     fn fixture() -> (TempDir, Catalog) {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wallets.json");
+        (dir, Catalog { path })
+    }
+
+    fn fixture_with_missing_parent() -> (TempDir, Catalog) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("group/wallets.json");
         (dir, Catalog { path })
     }
 
@@ -1063,10 +1069,7 @@ mod tests {
 
     #[test]
     fn concurrent_updates_and_untrusted_files() {
-        let dir = tempdir().unwrap();
-        let c = Catalog {
-            path: dir.path().join("group/wallets.json"),
-        };
+        let (_dir, c) = fixture_with_missing_parent();
         std::thread::scope(|scope| {
             for i in 0..8 {
                 let c = &c;

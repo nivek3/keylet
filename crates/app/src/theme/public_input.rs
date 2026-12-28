@@ -33,12 +33,14 @@ struct Neighbor {
 }
 
 impl Neighbor {
-    fn focused(self, ui: &Ui, source: egui::Id) -> Option<Self> {
-        let id = self.id.or_else(|| {
-            ui.ctx()
-                .with_plugin(|target: &mut TabTarget| target.focused)
+    fn target(self, ctx: &egui::Context) -> Option<egui::Id> {
+        self.id.or_else(|| {
+            ctx.with_plugin(|target: &mut TabTarget| target.focused)
                 .flatten()
-        })?;
+        })
+    }
+    fn focused(self, ui: &Ui, source: egui::Id) -> Option<Self> {
+        let id = self.target(ui.ctx())?;
         (id != source && ui.memory(|m| m.has_focus(id))).then_some(Self {
             id: Some(id),
             ..self
@@ -123,6 +125,43 @@ impl From<&str> for PublicInput {
 }
 
 impl PublicInput {
+    // A guarded form must identify an incoming Tab before routing IME
+    // commits. The previous control may have already forwarded focus.
+    pub(crate) fn returning_tab(&self, ctx: &egui::Context, id: egui::Id) -> Option<usize> {
+        let last = self
+            .last_shown
+            .as_ref()
+            .filter(|last| last.id == id && last.pass + 1 == ctx.cumulative_pass_nr())?;
+        let neighbor = last.neighbor?;
+        let source = neighbor.target(ctx)?;
+        let backwards = neighbor.direction == FocusDirection::Next;
+        if !ctx.memory(|m| {
+            m.has_focus(source)
+                || (!backwards
+                    && m.focused().is_none()
+                    && (neighbor.id.is_none() || m.had_focus_last_frame(source)))
+        }) {
+            return None;
+        }
+        ctx.input(|input| {
+            let (index, event) = input
+                .raw
+                .events
+                .iter()
+                .enumerate()
+                .find(|(_, event)| press(event).is_some() || is_edit(event))?;
+            match event {
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.shift == backwards => Some(index),
+                _ => None,
+            }
+        })
+    }
+
     pub(crate) fn complete(&self) -> Result<&str> {
         if self.incomplete {
             Err(WalletError::Input)

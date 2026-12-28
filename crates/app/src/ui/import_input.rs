@@ -374,7 +374,7 @@ impl WalletApp {
         }
         let fields = self.wallet_fields();
         self.wallet_edits
-            .prepare(ctx, fields.iter().map(|field| field.id()));
+            .prepare(ctx, fields.iter().map(|field| field.id()), None);
     }
 
     fn apply_wallet_commands(&mut self, ctx: &egui::Context) {

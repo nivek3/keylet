@@ -34,7 +34,11 @@ impl WalletApp {
             return;
         }
         let edits = &mut self.signer_view.edits;
-        edits.prepare(ctx, [Some(Id::new(IMPORT_ID)), name].into_iter().flatten());
+        edits.prepare(
+            ctx,
+            std::iter::once(Id::new(IMPORT_ID)),
+            name.map(|id| (id, &self.signer_view.name)),
+        );
         if let Some(id) = id
             && id == Id::new(IMPORT_ID)
             && let Some(offset) = edits.intermediate_click(id)

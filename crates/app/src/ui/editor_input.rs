@@ -10,6 +10,7 @@ struct Edit {
     index: usize,
     owner: Id,
     click: Option<egui::Vec2>,
+    returning_tab: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +86,8 @@ impl EditorInput {
     pub(super) fn prepare(
         &mut self,
         ctx: &egui::Context,
-        fields: impl Iterator<Item = Id> + Clone,
+        private: impl Iterator<Item = Id> + Clone,
+        public: Option<(Id, &crate::theme::PublicInput)>,
     ) {
         let pass = ctx.cumulative_pass_nr();
         if self.pass.replace(pass) == Some(pass) {
@@ -94,7 +96,9 @@ impl EditorInput {
         self.edits.clear();
         self.tab = None;
         let search = Id::new(SEARCH_ID);
-        let fields = fields.chain([search]);
+        let incoming = public.and_then(|(id, field)| field.returning_tab(ctx, id));
+        let public = public.map(|(id, _)| id);
+        let fields = private.chain(public).chain([search]);
         let mut target = ctx
             .memory(egui::Memory::focused)
             .filter(|id| fields.clone().any(|field| field == *id));
@@ -136,8 +140,13 @@ impl EditorInput {
         self.route = false;
         self.search_escape = false;
         ctx.input(|input| {
+            let mut public_tab = None;
             for (index, event) in input.raw.events.iter().enumerate() {
                 let mut click = None;
+                let returning_tab = incoming == Some(index) && target.is_none();
+                if returning_tab {
+                    target = public;
+                }
                 let owner = match event {
                     Event::PointerButton {
                         pressed: true,
@@ -154,6 +163,17 @@ impl EditorInput {
                                 .filter(|rect| rect.contains(*pos))
                                 .map(|_| search)
                         });
+                        // The later press cancels a pending focus move. Give
+                        // the outgoing editor that boundary, never the new text.
+                        if let Some(owner) = public_tab.take().filter(|owner| Some(*owner) != field)
+                        {
+                            self.edits.push(Edit {
+                                index,
+                                owner,
+                                click: None,
+                                returning_tab: false,
+                            });
+                        }
                         click = hit.map(|&(_, rect)| *pos - rect.min);
                         field
                     }
@@ -183,6 +203,16 @@ impl EditorInput {
                         target = None;
                         None
                     }
+                    // PublicInput resolves both directions and same-pass
+                    // returns. Leave its Tabs in the original event sequence.
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        ..
+                    } if target == public && public.is_some() => {
+                        public_tab = public.filter(|_| !returning_tab);
+                        public
+                    }
                     Event::Key {
                         key: Key::Tab,
                         pressed: true,
@@ -205,6 +235,7 @@ impl EditorInput {
                         index,
                         owner,
                         click,
+                        returning_tab,
                     });
                 }
             }
@@ -253,7 +284,7 @@ impl EditorInput {
         if self.prepared(ctx) || !self.search_pending() {
             return;
         }
-        self.prepare(ctx, std::iter::empty());
+        self.prepare(ctx, std::iter::empty(), None);
         if !self.route {
             return;
         }
@@ -389,9 +420,11 @@ impl EditorInput {
                 (finish_previous || focus_search).then(|| std::mem::take(&mut input.pointer)),
             )
         });
-        // Keep the previous selection while finishing that editor. For a
-        // trailing Tab, let egui advance focus only after the edit.
-        if finish_previous || focus_search || tab || starts_with_edit {
+        // A returning Tab must still see its source control focused.
+        // Other routed edits use the editor's previous selection.
+        if !first.is_some_and(|edit| edit.returning_tab)
+            && (finish_previous || focus_search || tab || starts_with_edit)
+        {
             ctx.memory_mut(|m| {
                 if tab {
                     m.move_focus(egui::FocusDirection::None);

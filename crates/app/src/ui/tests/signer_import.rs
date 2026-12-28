@@ -708,3 +708,56 @@ fn only_nearby_consecutive_clicks_select_a_word() {
         assert_eq!(app.signer_view.name.complete(), Ok(expected));
     }
 }
+
+#[test]
+fn signer_name_keeps_both_tab_directions_in_edit_order() {
+    use egui::{Key, Modifiers};
+    for (leave, back) in [
+        (Modifiers::NONE, Modifiers::SHIFT),
+        (Modifiers::SHIFT, Modifiers::NONE),
+    ] {
+        for split in [false, true] {
+            let (mut app, ctx, name) = signer_edit_form();
+            let mut raw = screen();
+            test_ui::click(&mut raw, name);
+            raw.events
+                .extend([Event::Text("x".into()), test_ui::key_event(Key::Tab, leave)]);
+            if split {
+                draw_signer(&mut app, &ctx, std::mem::take(&mut raw.events));
+            }
+            raw.events.extend([
+                test_ui::key_event(Key::Tab, back),
+                Event::Ime(Commit("文".into())),
+            ]);
+            let out = draw_signer(&mut app, &ctx, raw.events);
+            test_ui::text_rect(&out, "demox文");
+        }
+    }
+}
+
+#[test]
+fn leaving_name_and_clicking_key_keeps_focus_on_the_key() {
+    use egui::{Key, Modifiers};
+    for shift in [Modifiers::SHIFT, Modifiers::NONE] {
+        let (mut app, ctx, name) = signer_edit_form();
+        let key = ctx
+            .read_response(Id::new("signer-import"))
+            .unwrap()
+            .rect
+            .center();
+        let mut raw = screen();
+        test_ui::click(&mut raw, name);
+        raw.events.extend([
+            Event::Text("x".into()),
+            test_ui::key_event(Key::Tab, shift),
+            Event::Text("out".into()),
+        ]);
+        test_ui::click(&mut raw, key);
+        raw.events.push(Event::Text("fixture".into()));
+        draw_signer(&mut app, &ctx, raw.events);
+        let out = draw_signer(&mut app, &ctx, vec![Event::Text("z".into())]);
+        test_ui::text_rect(&out, "demox");
+        test_ui::text_rect(&out, "••••••••");
+        assert!(!labels(&out).any(|s| s.contains("fixture")));
+    }
+}

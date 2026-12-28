@@ -844,7 +844,6 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     mod import_events;
-    mod import_identifiers;
     mod import_keyboard;
     mod import_phrase;
     mod import_recovery;

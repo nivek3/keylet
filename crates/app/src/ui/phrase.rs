@@ -66,8 +66,8 @@ impl BackupConfirmation {
     }
 
     pub(super) fn phrase(&self) -> Result<Zeroizing<String>> {
-        // SecretInput retains one extra character for correction. Check the
-        // original byte length and any lost suffix before trimming spaces.
+        // SecretInput reserves extra bytes for corrections. Check for a
+        // lost suffix and enforce the byte limit before trimming spaces.
         if self
             .words
             .iter()

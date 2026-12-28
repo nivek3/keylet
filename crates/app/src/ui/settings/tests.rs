@@ -282,6 +282,33 @@ fn clicking_a_preset_replaces_pending_edits_only_in_that_row() {
 }
 
 #[test]
+fn clicking_after_a_preset_places_the_caret_in_the_new_duration() {
+    for (preset, minutes, node, signer) in [("1m", "1", 77, 19), ("15m", "15", 159, 88)] {
+        let (mut form, out) = minute_form();
+        let mut click = |pos| {
+            let mut down = RawInput::default();
+            test_ui::pointer_down(&mut down, pos);
+            form.frame(down, |saved| assert_eq!(saved, None));
+            let mut up = RawInput::default();
+            test_ui::pointer_up(&mut up, pos);
+            form.frame(up, |saved| assert_eq!(saved, None));
+            form.frame(RawInput::default(), |saved| assert_eq!(saved, None))
+        };
+        let out = click(test_ui::text_rect(&out, preset).center());
+        click(test_ui::text_rect(&out, minutes).right_center());
+        let out = form.draw([Event::Text("9".into())]);
+        let mut save = RawInput::default();
+        test_ui::click(&mut save, test_ui::text_rect(&out, "Save").center());
+        form.frame(save, |saved| assert_eq!(saved, Some(Ok(()))));
+        assert_eq!(
+            form.store.writes.take(),
+            [("node", node * 60), ("signer", signer * 60)],
+            "{preset}"
+        );
+    }
+}
+
+#[test]
 fn saving_minutes_in_the_same_pass_as_entering_a_field() {
     for (from, next, node, signer) in [
         ("77", None, 15, 88),

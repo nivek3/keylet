@@ -1,6 +1,6 @@
 mod tab_order;
 
-use crate::editor_events::{Composition, find_shortcut, key_press, primary_press};
+use crate::editor_events::{Composition, find_shortcut, key_press, primary_press, primary_release};
 use crate::model::{Result, WalletError};
 use eframe::egui::{
     self, Event, FocusDirection, Id, ImeEvent, Key, TextBuffer, TextEdit, Ui,
@@ -290,11 +290,60 @@ enum EditorKind {
     Replacement,
 }
 
+// egui counts clicks by time alone, across all controls. Remember the
+// target and position of the last click even across idle passes.
+#[derive(Default)]
+struct EditorClicks {
+    last: Option<(Id, egui::Pos2, f64)>,
+    repeated: bool,
+    correction: Option<Click>,
+}
+
+impl egui::Plugin for EditorClicks {
+    fn debug_name(&self) -> &'static str {
+        "Public input clicks"
+    }
+
+    fn on_begin_pass(&mut self, ctx: &egui::Context) {
+        self.correction = None;
+        if !ctx.input(|i| i.pointer.any_click()) {
+            return;
+        }
+        let Some(id) = ctx
+            .interaction_snapshot(|i| i.clicked)
+            .filter(|_| ctx.input(|i| i.pointer.primary_clicked()))
+        else {
+            self.last = None;
+            return;
+        };
+        let options = ctx.options(|o| o.input_options);
+        ctx.input(|i| {
+            for pos in i.raw.events.iter().filter_map(primary_release) {
+                let repeated = self.last.is_some_and(|(target, last, time)| {
+                    id == target
+                        && pos.distance(last) <= options.max_click_dist
+                        && i.time - time < options.max_double_click_delay
+                });
+                // After a click elsewhere, two clicks here should select one word.
+                let triple = self.repeated && repeated;
+                self.correction = (!triple).then_some(Click {
+                    pos,
+                    shift: false,
+                    double: repeated,
+                });
+                self.last = Some((id, pos, i.time));
+                self.repeated = repeated;
+            }
+        });
+    }
+}
+
 struct Editor {
     id: Id,
     kind: EditorKind,
     rect: egui::Rect,
     max_click_dist: f32,
+    correction: Option<Click>,
     composition: Composition,
     accepted: Vec<usize>,
 }
@@ -303,13 +352,18 @@ impl Editor {
     fn new(ui: &Ui, id: Id, kind: EditorKind, resume: Option<Composition>) -> Self {
         let draft = (kind != EditorKind::Replacement).then_some(id);
         let composition = Composition::for_public_editor(ui.ctx(), draft, resume);
+        let response = ui.ctx().read_response(id);
+        let clicks = ui.ctx().plugin_or_default::<EditorClicks>();
         Self {
             id,
             kind,
-            rect: ui
-                .ctx()
-                .read_response(id)
-                .map_or(egui::Rect::NOTHING, |r| r.interact_rect),
+            correction: response.as_ref().and_then(|r| {
+                clicks
+                    .lock()
+                    .correction
+                    .filter(|c| r.triple_clicked() || (!c.double && r.double_clicked()))
+            }),
+            rect: response.map_or(egui::Rect::NOTHING, |r| r.interact_rect),
             max_click_dist: ui.ctx().options(|o| o.input_options.max_click_dist),
             composition,
             accepted: vec![],
@@ -384,6 +438,8 @@ fn segments(
     };
     let mut presses = raw.iter().filter_map(primary_press);
     let multiple_presses = tabs.resume.is_some() || presses.clone().nth(1).is_some();
+    // Multiple presses in this pass already have ordered hit tests below.
+    let correction = editor.correction.filter(|_| !multiple_presses);
     let mut start = 0;
     let mut tabs = tabs.steps.iter().peekable();
     let mut edits = Vec::new();
@@ -393,6 +449,18 @@ fn segments(
     let mut keep_cursor = false;
 
     for (index, event) in events.iter().enumerate() {
+        if let Some(correction) = correction
+            && !keep_cursor
+            && primary_release(event) == Some(correction.pos)
+        {
+            if correction.double {
+                click = Some(correction);
+            } else {
+                // A press in a previous pass already placed the caret or Shift selection.
+                keep_cursor = click.is_none();
+            }
+            continue;
+        }
         let press = primary_press(event);
         let find = find_shortcut(event);
         let (leave, hit) = match event {
@@ -487,7 +555,10 @@ fn segments(
     // egui counts all releases in the pass. A distant click or a
     // return from another editor must still place a single caret.
     let position = click.filter(|click| {
-        !input.pointer.primary_pressed() || !edits.is_empty() || (multiple_presses && !click.double)
+        !input.pointer.primary_pressed()
+            || !edits.is_empty()
+            || (multiple_presses && !click.double)
+            || correction.is_some()
     });
     if (pending && (edits.is_empty() || focused)) || position.is_some() || keep_cursor {
         edits.push(Segment {
@@ -734,6 +805,38 @@ mod tests {
         assert_eq!(field.complete(), Ok(""));
         assert_eq!(field.insert_text("新", 0), 1);
         assert_eq!(field.complete(), Ok("新"));
+    }
+
+    #[test]
+    fn double_click_selects_only_the_word_even_after_clicking_another_control() {
+        use crate::test_ui;
+
+        for previous in [false, true] {
+            let ctx = test_ui::context();
+            let mut draft = PublicInput::from("alpha beta");
+            let mut draw = |events| {
+                let mut raw = test_ui::screen(480., 320.);
+                raw.events = events;
+                test_ui::panel(&ctx, raw, |ui| {
+                    let _ = ui.button("Before");
+                    crate::theme::public_field(ui, "Name", &mut draft);
+                })
+            };
+            let out = draw(vec![]);
+            let mut click = |pos| {
+                let mut raw = egui::RawInput::default();
+                test_ui::click(&mut raw, pos);
+                draw(raw.events);
+            };
+            if previous {
+                click(test_ui::text_rect(&out, "Before").center());
+            }
+            let word = test_ui::text_rect(&out, "alpha beta").left_center() + egui::vec2(4., 0.);
+            click(word);
+            click(word);
+            draw(vec![Event::Text("x".into())]);
+            assert_eq!(draft.complete(), Ok("x beta"), "previous click: {previous}");
+        }
     }
 
     #[test]

@@ -1002,7 +1002,7 @@ pub enum ListItem<'a> {
 }
 
 impl<'a> ListItem<'a> {
-    fn name(self) -> &'a str {
+    pub(crate) fn name(self) -> &'a str {
         match self {
             Self::Wallet(name) | Self::Signer(name) => name,
         }

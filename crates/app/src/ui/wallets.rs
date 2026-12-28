@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     editor_events::Composition,
-    model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
+    model::{
+        Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, SignerSummary, WalletSummary,
+    },
     theme::{self, ListItem, RowValue},
 };
 use eframe::egui::{self, Align, Event, Frame, Id, Key, Layout, Margin, RichText, ViewportCommand};
@@ -170,71 +172,102 @@ fn sidebar_heading(ui: &mut egui::Ui, title: &str, count: usize) {
     ui.add_space(4.0);
 }
 
-impl WalletApp {
-    fn visible_wallets(&self) -> impl DoubleEndedIterator<Item = &WalletSummary> {
-        self.wallets
+pub(super) struct FilteredList<'a, T> {
+    entries: &'a [T],
+    query: &'a str,
+    selected: Option<&'a str>,
+    item: fn(&T) -> ListItem<'_>,
+    matches: fn(&T, &str) -> bool,
+}
+
+impl<'a, T> FilteredList<'a, T> {
+    fn visible(&self) -> impl DoubleEndedIterator<Item = &'a T> {
+        self.entries
             .iter()
-            .filter(|entry| entry.matches(&self.search))
+            .filter(|entry| (self.matches)(entry, self.query))
     }
 
-    pub(super) fn matching_wallet(&self, name: &str) -> Option<&WalletSummary> {
-        self.wallets
+    pub(super) fn exact(&self, name: &str) -> Option<&'a T> {
+        self.entries
             .iter()
-            .find(|entry| entry.name == name && entry.matches(&self.search))
+            .find(|entry| (self.item)(entry).name() == name && (self.matches)(entry, self.query))
     }
 
-    pub(super) fn selected_entry(&self) -> Option<&WalletSummary> {
-        self.selected_wallet
-            .as_deref()
-            .and_then(|name| self.matching_wallet(name))
-            .or_else(|| self.visible_wallets().next())
+    pub(super) fn displayed(&self) -> Option<&'a T> {
+        self.selected
+            .and_then(|name| self.exact(name))
+            .or_else(|| self.visible().next())
     }
 
-    fn wallet_rows(&mut self, ui: &mut egui::Ui) {
-        let selected = match (&self.selected_wallet, self.stage) {
-            (_, Stage::Signers | Stage::NewSigner | Stage::DeleteSigner) => None,
-            (Some(name), stage) if stage != Stage::Wallets => Some(name),
-            _ => self.selected_entry().map(|entry| &entry.name),
-        };
+    fn displayed_item(&self) -> Option<ListItem<'a>> {
+        self.displayed().map(self.item)
+    }
+
+    fn rows(
+        &self,
+        ui: &mut egui::Ui,
+        title: &str,
+        selected: Option<ListItem<'_>>,
+        subtitle: impl Fn(&T) -> String,
+    ) -> Option<String> {
+        sidebar_heading(ui, title, self.visible().count());
         let mut clicked = None;
-        for entry in self.visible_wallets() {
-            let item = ListItem::Wallet(&entry.name);
-            if theme::sidebar_row(ui, item, selected == Some(&entry.name), || {
-                entry
-                    .ethereum_address
-                    .as_deref()
-                    .map_or_else(|| "Not synced".to_owned(), theme::abbreviate_address)
-            })
-            .clicked()
-            {
-                clicked = Some(entry.name.clone());
+        for entry in self.visible() {
+            let item = (self.item)(entry);
+            if theme::sidebar_row(ui, item, selected == Some(item), || subtitle(entry)).clicked() {
+                clicked = Some(item.name().to_owned());
             }
             ui.add_space(2.0);
         }
-        if let Some(name) = clicked {
+        clicked
+    }
+}
+
+impl WalletApp {
+    pub(super) fn wallet_list(&self) -> FilteredList<'_, WalletSummary> {
+        FilteredList {
+            entries: &self.wallets,
+            query: &self.search,
+            selected: self.selected_wallet.as_deref(),
+            item: |w| ListItem::Wallet(&w.name),
+            matches: WalletSummary::matches,
+        }
+    }
+
+    pub(super) fn signer_list(&self) -> FilteredList<'_, SignerSummary> {
+        FilteredList {
+            entries: &self.signers,
+            query: &self.search,
+            selected: self.selected_signer.as_deref(),
+            item: |s| ListItem::Signer(&s.name),
+            matches: SignerSummary::matches,
+        }
+    }
+
+    fn sidebar_rows(&mut self, ui: &mut egui::Ui) {
+        let wallets = self.wallet_list();
+        let selected = match (wallets.selected, self.stage) {
+            (_, Stage::Signers | Stage::NewSigner | Stage::DeleteSigner) => None,
+            (Some(name), stage) if stage != Stage::Wallets => Some(ListItem::Wallet(name)),
+            _ => wallets.displayed_item(),
+        };
+        if let Some(name) = wallets.rows(ui, "Wallets", selected, |entry| {
+            entry
+                .ethereum_address
+                .as_deref()
+                .map_or_else(|| "Not synced".to_owned(), theme::abbreviate_address)
+        }) {
             self.select_wallet(name);
         }
-    }
 
-    fn signer_rows(&mut self, ui: &mut egui::Ui) {
-        let selected = match (&self.selected_signer, self.stage) {
-            (_, Stage::Signers) => self.selected_signer_entry().map(|s| s.name.as_str()),
-            (Some(name), Stage::DeleteSigner) => Some(name.as_str()),
+        ui.add_space(14.0);
+        let signers = self.signer_list();
+        let selected = match self.stage {
+            Stage::Signers => signers.displayed_item(),
+            Stage::DeleteSigner => signers.selected.map(ListItem::Signer),
             _ => None,
         };
-        let mut clicked = None;
-        for entry in self.visible_signers() {
-            let item = ListItem::Signer(&entry.name);
-            if theme::sidebar_row(ui, item, selected == Some(entry.name.as_str()), || {
-                signer_subtitle(entry)
-            })
-            .clicked()
-            {
-                clicked = Some(entry.name.clone());
-            }
-            ui.add_space(2.0);
-        }
-        if let Some(name) = clicked {
+        if let Some(name) = signers.rows(ui, "Signers", selected, signer_subtitle) {
             self.select_signer(name);
         }
     }
@@ -281,7 +314,7 @@ impl WalletApp {
     // The toolbar renders before the detail page. Both must refer to the current
     // selection even on the frame when a filter changes the displayed wallet.
     fn sync_account_view(&mut self) -> Option<&AccountView> {
-        let Some(entry) = self.selected_entry() else {
+        let Some(entry) = self.wallet_list().displayed() else {
             self.account_view = AccountView::default();
             return None;
         };
@@ -431,9 +464,10 @@ impl WalletApp {
         });
 
         let show_code = match self.stage {
-            Stage::Wallets => self.selected_entry().is_some(),
+            Stage::Wallets => self.wallet_list().displayed().is_some(),
             Stage::Signers => self
-                .selected_signer_entry()
+                .signer_list()
+                .displayed()
                 .is_some_and(|entry| entry.state != crate::model::record::State::Unavailable),
             _ => false,
         };
@@ -471,7 +505,7 @@ impl WalletApp {
                 sdk_buttons(ui, account.as_ref(), AccountSelection::snippet)
             }
             Stage::Signers => {
-                let signer = self.selected_signer_entry().and_then(SignerExamples::new);
+                let signer = self.signer_list().displayed().and_then(SignerExamples::new);
                 if signer.is_none() {
                     theme::hint(ui, "Verify this signer first.");
                 }
@@ -540,25 +574,31 @@ impl WalletApp {
     }
 
     fn sync_search_selection(&mut self) {
-        if self.search.trim().is_empty() || !matches!(self.stage, Stage::Wallets | Stage::Signers) {
+        if self.search.trim().is_empty() {
             return;
         }
-        let wallet = self.selected_entry();
-        let signer = self.selected_signer_entry();
-        // Keep the current category for mixed or empty results. Remember the
-        // displayed entry so clearing the filter doesn't select a different one.
-        if let Some(entry) = signer
-            && (self.stage == Stage::Signers || wallet.is_none())
-        {
-            if self.selected_signer.as_ref() != Some(&entry.name) {
-                self.selected_signer = Some(entry.name.clone());
+        // Prefer the current category. Remember the displayed row so clearing search keeps it selected.
+        let wallet = || self.wallet_list().displayed_item();
+        let signer = || self.signer_list().displayed_item();
+        let selected = match self.stage {
+            Stage::Wallets => wallet().or_else(signer),
+            Stage::Signers => signer().or_else(wallet),
+            _ => return,
+        };
+        match selected {
+            Some(ListItem::Wallet(name)) => {
+                if self.selected_wallet.as_deref() != Some(name) {
+                    self.selected_wallet = Some(name.to_owned());
+                }
+                self.stage = Stage::Wallets;
             }
-            self.stage = Stage::Signers;
-        } else if let Some(entry) = wallet {
-            if self.selected_wallet.as_ref() != Some(&entry.name) {
-                self.selected_wallet = Some(entry.name.clone());
+            Some(ListItem::Signer(name)) => {
+                if self.selected_signer.as_deref() != Some(name) {
+                    self.selected_signer = Some(name.to_owned());
+                }
+                self.stage = Stage::Signers;
             }
-            self.stage = Stage::Wallets;
+            None => {}
         }
     }
 
@@ -612,13 +652,7 @@ impl WalletApp {
         egui::ScrollArea::vertical()
             .id_salt("wallet-list")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                sidebar_heading(ui, "Wallets", self.visible_wallets().count());
-                self.wallet_rows(ui);
-                ui.add_space(14.0);
-                sidebar_heading(ui, "Signers", self.visible_signers().count());
-                self.signer_rows(ui);
-            });
+            .show(ui, |ui| self.sidebar_rows(ui));
     }
 
     fn step_selection(&mut self, forward: bool) {
@@ -631,15 +665,15 @@ impl WalletApp {
             items.next().or(Some(first))
         }
         let next = {
-            let mut items = self
-                .visible_wallets()
-                .map(|w| ListItem::Wallet(&w.name))
-                .chain(self.visible_signers().map(|s| ListItem::Signer(&s.name)));
+            let wallets = self.wallet_list();
+            let signers = self.signer_list();
+            let mut items = wallets
+                .visible()
+                .map(wallets.item)
+                .chain(signers.visible().map(signers.item));
             let current = match self.stage {
-                Stage::Wallets => self.selected_entry().map(|w| ListItem::Wallet(&w.name)),
-                Stage::Signers => self
-                    .selected_signer_entry()
-                    .map(|s| ListItem::Signer(&s.name)),
+                Stage::Wallets => wallets.displayed_item(),
+                Stage::Signers => signers.displayed_item(),
                 _ => None,
             };
             match current {

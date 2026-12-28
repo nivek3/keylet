@@ -275,27 +275,8 @@ impl WalletApp {
         self.request_navigation(PendingNavigation::SelectSigner(name));
     }
 
-    pub(super) fn visible_signers(&self) -> impl DoubleEndedIterator<Item = &SignerSummary> {
-        self.signers
-            .iter()
-            .filter(|entry| entry.matches(&self.search))
-    }
-
-    pub(super) fn matching_signer(&self, name: &str) -> Option<&SignerSummary> {
-        self.signers
-            .iter()
-            .find(|entry| entry.name == name && entry.matches(&self.search))
-    }
-
-    pub(super) fn selected_signer_entry(&self) -> Option<&SignerSummary> {
-        self.selected_signer
-            .as_deref()
-            .and_then(|name| self.matching_signer(name))
-            .or_else(|| self.visible_signers().next())
-    }
-
     pub(super) fn signer_detail(&mut self, ui: &mut egui::Ui) {
-        let Some(entry) = self.selected_signer_entry() else {
+        let Some(entry) = self.signer_list().displayed() else {
             self.empty_state(ui, Stage::Signers);
             return;
         };

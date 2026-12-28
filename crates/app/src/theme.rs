@@ -434,7 +434,6 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
 ) -> egui::Response {
     let p = palette(ui);
     let previous = *current;
-    let mut switched = false;
     let thumb_fill = if ui.visuals().dark_mode {
         Color32::from_rgb(82, 82, 86)
     } else {
@@ -450,15 +449,6 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
             ui.horizontal(|ui| {
                 let rtl = ui.layout().prefer_right_to_left();
                 let item_at = |i| items[if rtl { items.len() - 1 - i } else { i }];
-                if let Some(tabs) = tabs.as_deref_mut() {
-                    tabs.choices(items.len(), |i| {
-                        let next = item_at(i).0;
-                        let change = next != *current;
-                        switched |= change;
-                        *current = next;
-                        change
-                    });
-                }
                 for i in 0..items.len() {
                     let (value, label) = item_at(i);
                     let selected = *current == value;
@@ -497,7 +487,7 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
                     focus_ring(ui, item.rect, item.has_focus());
                     if tabs
                         .as_deref_mut()
-                        .map_or_else(|| item.clicked(), |tabs| tabs.choice_clicked(&item))
+                        .map_or_else(|| item.clicked(), |tabs| tabs.button_clicked(&item))
                     {
                         *current = value;
                     }
@@ -505,7 +495,7 @@ pub(crate) fn segmented_with_tabs<T: Copy + PartialEq>(
             });
         })
         .response;
-    if switched || *current != previous {
+    if *current != previous {
         response.mark_changed();
     }
     response
@@ -895,46 +885,59 @@ impl<'a> Action<'a> {
 // Only the last click survives in egui's pointer snapshot. For an
 // earlier button press, require a matching release on the same layer
 // and reject drags even if they end back inside the button.
-fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Option<usize> {
-    if (previous.is_none() && !ui.input(|i| i.pointer.primary_pressed()))
-        || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
-    {
-        return None;
+fn on_layer(ui: &Ui, origin: egui::Pos2, pos: egui::Pos2) -> bool {
+    ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+        && [origin, pos]
+            .iter()
+            .all(|&p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+}
+
+struct PrimaryClicks<T> {
+    down: Option<(T, egui::Pos2)>,
+    max_dist: f32,
+}
+
+impl<T: Copy + PartialEq> PrimaryClicks<T> {
+    fn new(ui: &Ui, down: Option<(T, egui::Pos2)>) -> Self {
+        Self {
+            down,
+            max_dist: ui.ctx().options(|o| o.input_options.max_click_dist),
+        }
     }
-    let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let (index, origin, pos) = ui.input(|input| {
-        // A carried press was already hit-tested on this action when painted.
-        let mut down = previous;
-        for (index, event) in input.events.iter().enumerate() {
-            match event {
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pos,
-                    pressed,
-                    ..
-                } => {
-                    if *pressed {
-                        down = rect.contains(*pos).then_some(*pos);
-                    } else if let Some(origin) = down.take()
-                        && rect.contains(*pos)
-                        && pos.distance(origin) <= max_dist
-                    {
-                        return Some((index, origin, *pos));
-                    }
+
+    fn release(
+        &mut self,
+        event: &Event,
+        hit: impl FnOnce(egui::Pos2) -> Option<T>,
+    ) -> Option<(T, egui::Pos2, egui::Pos2)> {
+        match *event {
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pos,
+                pressed,
+                ..
+            } => {
+                if pressed {
+                    self.down = hit(pos).map(|target| (target, pos));
+                } else if let Some((target, origin)) = self.down.take()
+                    && hit(pos) == Some(target)
+                    && pos.distance(origin) <= self.max_dist
+                {
+                    return Some((target, origin, pos));
                 }
-                Event::PointerMoved(pos) if down.is_some_and(|p| pos.distance(p) > max_dist) => {
-                    down = None;
-                }
-                Event::PointerGone => down = None,
-                _ => {}
             }
+            Event::PointerMoved(pos)
+                if self
+                    .down
+                    .is_some_and(|(_, p)| pos.distance(p) > self.max_dist) =>
+            {
+                self.down = None;
+            }
+            Event::PointerGone => self.down = None,
+            _ => {}
         }
         None
-    })?;
-    [origin, pos]
-        .iter()
-        .all(|&p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
-        .then_some(index)
+    }
 }
 
 pub struct ButtonClicks {
@@ -1351,9 +1354,20 @@ impl ConfirmationButtons {
 
         // Honor Cancel where it was visible even if layout moved in this
         // pass. Confirmation also needs egui activation and the current hit.
-        let pointer_click = |action, rect| {
-            let origin = previous.and_then(|(held, pos)| (held == action).then_some(pos));
-            primary_click(ui, rect, origin).is_some()
+        let pointer_click = |action, rect: egui::Rect| {
+            // A carried press was already hit-tested when painted.
+            let held = previous.filter(|&(target, _)| target == action);
+            if held.is_none() && !ui.input(|i| i.pointer.primary_pressed()) {
+                return false;
+            }
+            let mut clicks = PrimaryClicks::new(ui, held);
+            ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .find_map(|event| clicks.release(event, |p| rect.contains(p).then_some(action)))
+            })
+            .is_some_and(|(_, origin, pos)| on_layer(ui, origin, pos))
         };
         let confirm_rect = confirm.interact_rect.intersect(last_confirm);
         if cancel.enabled()

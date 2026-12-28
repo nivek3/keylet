@@ -180,3 +180,98 @@ fn a_click_after_a_keyboard_preset_positions_the_new_caret() {
     form.frame(raw, |saved| assert_eq!(saved, Some(Ok(()))));
     assert_eq!(form.store.writes.take(), [("node", 4620), ("signer", 900)]);
 }
+
+#[test]
+fn each_save_uses_the_draft_before_the_next_correction() {
+    let saved = [
+        ("node", 4620),
+        ("signer", 900),
+        ("node", 4620),
+        ("signer", 60),
+    ];
+    for (seed, draft, writes) in [("5xx", "5", &[][..]), ("15", "", &saved[..])] {
+        let (mut form, out) = minute_form();
+        let mut raw = RawInput::default();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").center());
+        raw.events.extend([
+            test_ui::key_event(Key::A, Modifiers::COMMAND),
+            Event::Paste(seed.into()),
+        ]);
+        form.draw(take(&mut raw.events));
+        for _ in 0..2 {
+            test_ui::press(&mut raw, Key::Tab);
+            test_ui::press(&mut raw, Key::Enter);
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+            test_ui::press(&mut raw, Key::Backspace);
+        }
+        form.frame(raw, |saved| {
+            assert_eq!(saved.unwrap().is_ok(), !writes.is_empty());
+        });
+        assert_eq!(form.store.writes.take(), writes);
+        assert_eq!(form.auth.signer_minutes.complete(), Ok(draft));
+    }
+}
+
+#[test]
+fn a_preset_discards_the_edits_that_preceded_its_activation() {
+    let (mut form, out) = minute_form();
+    let mut raw = RawInput::default();
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "88").right_center());
+    raw.events.push(Event::Text("9".into()));
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Enter);
+    form.draw(raw.events);
+    assert_eq!(form.auth.signer_minutes.complete(), Ok("5"));
+}
+
+#[test]
+fn a_clicked_preset_blurs_the_old_field_or_button_before_the_next_action() {
+    for focus_save in [false, true] {
+        let (mut form, out) = minute_form();
+        let mut raw = RawInput::default();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").right_center());
+        if focus_save {
+            test_ui::press(&mut raw, Key::Tab);
+        }
+        form.draw(take(&mut raw.events));
+        raw.events.push(Event::Text("3".into()));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "1m").center());
+        if focus_save {
+            test_ui::press(&mut raw, Key::Enter);
+            form.draw(raw.events);
+            assert!(form.store.writes.borrow().is_empty());
+        } else {
+            test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+            form.frame(raw, |saved| assert_eq!(saved, Some(Ok(()))));
+            assert_eq!(form.store.writes.take(), [("node", 4620), ("signer", 60)]);
+        }
+        assert_eq!(form.auth.signer_minutes.complete(), Ok("1"));
+    }
+}
+
+#[test]
+fn a_new_click_after_save_can_edit_the_replacement_before_resubmitting() {
+    for split in [false, true] {
+        let (mut form, out) = minute_form();
+        let mut raw = RawInput::default();
+        let save = test_ui::text_rect(&out, "Save").center();
+        let saved = |saved| assert_eq!(saved, Some(Ok(())));
+        test_ui::click(&mut raw, save);
+        form.frame(take(&mut raw), saved);
+        assert_eq!(form.store.writes.take(), [("node", 4620), ("signer", 5280)]);
+
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").right_center());
+        test_ui::press(&mut raw, Key::Backspace);
+        test_ui::pointer_down(&mut raw, save);
+        if split {
+            form.frame(take(&mut raw), |result| assert_eq!(result, None));
+        }
+        test_ui::pointer_up(&mut raw, save);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "1m").center());
+        form.frame(raw, saved);
+        assert_eq!(form.store.writes.take(), [("node", 4620), ("signer", 480)]);
+        assert_eq!(form.auth.signer_minutes.complete(), Ok("1"));
+    }
+}

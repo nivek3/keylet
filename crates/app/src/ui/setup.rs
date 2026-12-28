@@ -13,6 +13,7 @@ use crate::{
     theme::{self, Action, PublicInput},
 };
 use eframe::egui::{self, Id, ViewportCommand};
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 const MAX_IDENTIFIER_BYTES: usize = 127;
@@ -263,9 +264,6 @@ impl WalletApp {
         theme::stepper(ui, self.setup_steps(), 0);
         let mut group = std::mem::take(&mut self.details_tabs);
         group.show(ui, |ui, tabs| {
-            if self.stage == Stage::Secrets {
-                return;
-            }
             if self.setup == WalletSetup::Create {
                 tabs.public_field(ui, "Wallet name", &mut self.name);
                 theme::hint(
@@ -314,13 +312,13 @@ impl WalletApp {
             }
             ui.add_space(12.0);
             if !tabs.submit(ui, "Continue") {
-                return;
+                return ControlFlow::Continue(());
             }
             let request = match self.request() {
                 Ok(request) => request,
                 Err(error) => {
                     self.message = error.user_message().into();
-                    return;
+                    return ControlFlow::Continue(());
                 }
             };
             if self.expected_identifier(&request).is_err() {
@@ -332,7 +330,9 @@ impl WalletApp {
             } else {
                 self.message.clear();
                 self.stage = Stage::Secrets;
+                return ControlFlow::Break(());
             }
+            ControlFlow::Continue(())
         });
         self.details_tabs = group;
     }

@@ -200,11 +200,10 @@ pub(crate) struct TabGroup {
 
 pub(crate) struct TabControls<'a> {
     stops: &'a mut Vec<TabStop>,
-    steps: &'a [Tab],
+    fields: FieldEvents<'a>,
     presses: Option<&'a [Activation]>,
     choice: Option<usize>,
     early_submit: Option<egui::Id>,
-    start: usize,
 }
 
 impl<'a> TabControls<'a> {
@@ -279,8 +278,8 @@ impl<'a> TabControls<'a> {
             0
         };
         FieldEvents {
-            steps: self.steps,
-            start: start.max(self.start),
+            start: start.max(self.fields.start),
+            ..self.fields
         }
     }
 
@@ -329,7 +328,7 @@ impl TabGroup {
             ui.memory_mut(|m| m.move_focus(FocusDirection::None));
             let mut hidden = ui.new_child(builder.clone());
             hidden.set_opacity(0.);
-            self.render(&mut hidden, &order, 0, &mut draw);
+            self.render(&mut hidden, &order, 0, Some(&tail), &mut draw);
             start = ui.input_mut(|i| {
                 i.pointer = pointer;
                 let start = i.events.len();
@@ -338,7 +337,7 @@ impl TabGroup {
             });
             order = TabOrder::resolve(ui, &self.stops, &mut self.neighbor, start);
         }
-        ui.scope_builder(builder, |ui| self.render(ui, &order, start, draw));
+        ui.scope_builder(builder, |ui| self.render(ui, &order, start, None, draw));
     }
 
     fn render(
@@ -346,6 +345,7 @@ impl TabGroup {
         ui: &mut Ui,
         order: &TabOrder,
         start: usize,
+        after_submit: Option<&[Event]>,
         draw: impl FnOnce(&mut Ui, &mut TabControls<'_>),
     ) {
         let early_submit = order
@@ -355,14 +355,17 @@ impl TabGroup {
         order.draw(ui, &mut self.neighbor, |ui, steps| {
             let mut controls = TabControls {
                 stops: &mut self.stops,
-                steps,
+                fields: FieldEvents {
+                    steps,
+                    start,
+                    after_submit,
+                },
                 presses: order
                     .presses
                     .as_deref()
                     .filter(|_| !steps.is_empty() || start > 0),
                 early_submit,
                 choice: None,
-                start,
             };
             draw(ui, &mut controls);
         });

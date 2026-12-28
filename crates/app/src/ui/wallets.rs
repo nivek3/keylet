@@ -3,6 +3,7 @@ use super::{
     signers::{SignerExamples, signer_subtitle},
 };
 use crate::{
+    editor_events::Composition,
     model::{Curve, ETH_DERIVATION_PATH, KeyRequest, SOL_DERIVATION_PATH, WalletSummary},
     theme::{self, ListItem, RowValue},
 };
@@ -596,6 +597,7 @@ impl WalletApp {
         if escape {
             self.clear_search();
         } else if search.changed() && self.search.is_empty() {
+            Composition::end_public_editor(ui.ctx(), id);
             edits.end_search_composition();
         }
         if cleared || escape || search.changed() {
@@ -669,7 +671,11 @@ impl WalletApp {
                     sidebar_first = released;
                 }
                 match command_key(event) {
-                    Some(Key::F) => find = true,
+                    // Keep the exact transition between two editors in this pass.
+                    Some(Key::F) => {
+                        find = true;
+                        return true;
+                    }
                     Some(Key::Comma) => settings |= accept,
                     Some(Key::N) => add_wallet |= accept,
                     _ => return true,
@@ -1158,6 +1164,85 @@ mod tests {
             draw(vec![egui::Event::Text("丙".into())], &mut search);
             assert_eq!(search, expected);
         }
+    }
+
+    #[test]
+    fn find_routes_only_the_edits_after_the_shortcut_to_search() {
+        use egui::{ImeEvent::*, Modifiers};
+
+        for composing in [false, true] {
+            let mut name = theme::PublicInput::from("demo");
+            let mut search = String::new();
+            let ctx = test_ui::context();
+            let draw = |input, name: &mut theme::PublicInput, search: &mut String| {
+                test_ui::panel(&ctx, input, |ui| {
+                    wallet_search(ui, search);
+                    theme::public_field(ui, "Wallet name", name);
+                })
+            };
+            let screen = || test_ui::screen(320., 240.);
+            let page = draw(screen(), &mut name, &mut search);
+            let mut click = screen();
+            test_ui::click(&mut click, test_ui::text_rect(&page, "demo").right_center());
+            draw(click, &mut name, &mut search);
+
+            let mut input = screen();
+            input
+                .events
+                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            if composing {
+                input
+                    .events
+                    .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+            } else {
+                input.events.push(Event::Text("alpha".into()));
+            }
+            input
+                .events
+                .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+            if composing {
+                input
+                    .events
+                    .extend([Event::Ime(Disabled), Event::Ime(Commit("alpha".into()))]);
+            }
+            input.events.push(Event::Text("beta".into()));
+            draw(input, &mut name, &mut search);
+            assert_eq!(name.complete(), Ok("alpha"));
+            assert_eq!(search, "beta");
+            assert!(ctx.memory(|m| m.has_focus(Id::new(SEARCH_ID))));
+        }
+    }
+
+    #[test]
+    fn search_keeps_its_marked_range_after_focusing_a_draft() {
+        use egui::{ImeEvent::*, Modifiers};
+        let mut name = theme::PublicInput::from("demo");
+        let mut search = String::from("prefix");
+        let ctx = test_ui::context();
+        let mut draw = |events| {
+            let mut input = test_ui::screen(320., 240.);
+            input.events = events;
+            test_ui::panel(&ctx, input, |ui| {
+                wallet_search(ui, &mut search);
+                theme::public_field(ui, "Wallet name", &mut name);
+            })
+        };
+        draw(vec![]);
+        draw(vec![test_ui::key_event(Key::F, Modifiers::COMMAND)]);
+        let page = draw(vec![
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("candidate".into())),
+        ]);
+        let mut click = egui::RawInput::default();
+        test_ui::click(&mut click, test_ui::text_rect(&page, "demo").right_center());
+        draw(click.events);
+        draw(vec![
+            Event::Ime(Disabled),
+            Event::Ime(Commit("alpha".into())),
+            Event::Text("x".into()),
+        ]);
+        assert_eq!(search, "prefixalpha");
+        assert_eq!(name.complete(), Ok("demox"));
     }
 
     #[test]

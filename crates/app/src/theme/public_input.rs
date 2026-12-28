@@ -1,8 +1,9 @@
 mod tab_order;
 
+use crate::editor_events::{Composition, find_shortcut};
 use crate::model::{Result, WalletError};
 use eframe::egui::{
-    self, Event, FocusDirection, Key, PointerButton, TextBuffer, TextEdit, Ui,
+    self, Event, FocusDirection, Id, ImeEvent, Key, PointerButton, TextBuffer, TextEdit, Ui,
     text_edit::TextEditState,
 };
 use tab_order::Neighbor;
@@ -71,22 +72,30 @@ impl PublicInput {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, tabs: FieldEvents<'_>) -> egui::Response {
-        // A preset or mode change can replace the draft before this row
-        // renders. Only finish earlier edits on the draft that received them.
         let id = ui.next_auto_id();
-        if tabs.start > 0 || !tabs.steps.is_empty() {
-            return self.ordered(ui, id, tabs);
-        }
+        let pass = ui.ctx().cumulative_pass_nr();
+        // Only continue a draft seen in the preceding pass, or earlier
+        // in this pass after Submit. Presets and reloads replace drafts.
         let Some(last) = self
             .last_shown
             .as_ref()
             .map(|shown| shown.tab)
-            .filter(|last| last.pass + 1 == ui.ctx().cumulative_pass_nr() && last.id == id)
+            .filter(|last| {
+                let continuous = if tabs.start > 0 {
+                    last.pass == pass
+                } else {
+                    last.pass + 1 == pass
+                };
+                continuous && last.id == id
+            })
         else {
-            return super::with_ime_commits(ui, |ui| self.edit(ui, id));
+            return self.ordered(ui, id, tabs, EditorKind::Replacement);
         };
+        if tabs.start > 0 || !tabs.steps.is_empty() {
+            return self.ordered(ui, id, tabs, EditorKind::Draft);
+        }
         let (response, neighbor) = last.draw(ui, |ui, steps| {
-            self.ordered(ui, id, FieldEvents { steps, start: 0 })
+            self.ordered(ui, id, FieldEvents { steps, ..tabs }, EditorKind::Draft)
         });
         if let Some(last) = self.last_shown.as_mut() {
             last.tab.neighbor = neighbor;
@@ -94,8 +103,14 @@ impl PublicInput {
         response
     }
 
-    fn ordered(&mut self, ui: &mut Ui, id: egui::Id, tabs: FieldEvents<'_>) -> egui::Response {
-        ordered_editor(ui, id, egui::Rect::NOTHING, tabs, |ui, click| {
+    fn ordered(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        tabs: FieldEvents<'_>,
+        kind: EditorKind,
+    ) -> egui::Response {
+        ordered_editor(ui, id, tabs, kind, |ui, click| {
             if let Some(click) = click {
                 if let Some(last) = &self.last_shown {
                     click.apply(&mut self.editor, &last.galley, last.origin);
@@ -114,7 +129,7 @@ impl PublicInput {
                     );
                 }
             }
-            super::with_ime_commits(ui, |ui| self.edit(ui, id))
+            self.edit(ui, id)
         })
     }
 
@@ -199,6 +214,7 @@ impl TextBuffer for PublicInput {
 pub(super) struct FieldEvents<'a> {
     steps: &'a [Tab],
     start: usize,
+    after_submit: Option<&'a [Event]>,
 }
 
 struct Tab {
@@ -282,37 +298,104 @@ fn is_edit(event: &Event) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum EditorKind {
+    Search(egui::Rect),
+    Draft,
+    Replacement,
+}
+
+struct Editor {
+    id: Id,
+    kind: EditorKind,
+    rect: egui::Rect,
+    max_click_dist: f32,
+    composition: Composition,
+    accepted: Vec<usize>,
+}
+
+impl Editor {
+    fn new(ui: &Ui, id: Id, kind: EditorKind, resume: bool) -> Self {
+        let draft = (kind != EditorKind::Replacement).then_some(id);
+        let composition = Composition::for_public_editor(ui.ctx(), draft, resume);
+        Self {
+            id,
+            kind,
+            rect: ui
+                .ctx()
+                .read_response(id)
+                .map_or(egui::Rect::NOTHING, |r| r.interact_rect),
+            max_click_dist: ui.ctx().options(|o| o.input_options.max_click_dist),
+            composition,
+            accepted: vec![],
+        }
+    }
+
+    fn recipient<'a>(
+        &mut self,
+        index: usize,
+        ime: &ImeEvent,
+        focused: bool,
+        following: impl Iterator<Item = &'a Event>,
+    ) -> bool {
+        if matches!(ime, ImeEvent::Preedit(_))
+            && !focused
+            && matches!(self.composition, Composition::Idle)
+        {
+            self.composition = Composition::Discarded;
+        }
+        let owner = self
+            .composition
+            .recipient(ime, focused.then_some(self.id), following);
+        // Search previews marked text. Leave the selection intact on blur:
+        // egui collapses it on focus changes if it also receives Enabled.
+        let preview = matches!(self.kind, EditorKind::Search(_))
+            && focused
+            && matches!(ime, ImeEvent::Preedit(_))
+            && matches!(self.composition, Composition::Editing(_));
+        if owner.is_some() || preview {
+            self.accepted.push(index);
+        }
+        owner.is_some()
+    }
+
+    fn show(
+        self,
+        ui: &mut Ui,
+        before_submit: bool,
+        render: impl FnOnce(&mut Ui) -> egui::Response,
+    ) -> egui::Response {
+        self.composition
+            .finish_public_editor(ui.ctx(), before_submit);
+        let mut accepted = self.accepted.into_iter().peekable();
+        super::route_ime(ui, |index, _| accepted.next_if_eq(&index).is_some(), render)
+    }
+}
+
 struct Segment {
     events: std::ops::Range<usize>,
     click: Option<Click>,
-    focus_frame: bool,
+    keep_cursor: bool,
     leave: Option<Departure>,
-}
-
-#[derive(Clone, Copy)]
-struct Editor {
-    id: egui::Id,
-    rect: egui::Rect,
-    frame: egui::Rect,
-    max_click_dist: f32,
 }
 
 // Split at every focus change. A field may be both entered and left
 // before egui takes its pointer snapshot (e.g. click, paste, Save).
 fn segments(
     input: &egui::InputState,
-    editor: Editor,
+    editor: &mut Editor,
     mut focused: bool,
     tab_target: bool,
     tabs: FieldEvents<'_>,
 ) -> Vec<Segment> {
-    let Editor {
-        id,
-        rect,
-        frame,
-        max_click_dist,
-    } = editor;
     let events = &input.events;
+    // Disabled and Commit can straddle Submit in a single macOS batch.
+    // Inspect the tail for cancellation, but only edit up to Submit.
+    let following = |index: usize| {
+        events[index + 1..]
+            .iter()
+            .chain(tabs.after_submit.unwrap_or_default())
+    };
     let mut presses = input.raw.events.iter().filter_map(press);
     let multiple_presses = presses.clone().nth(1).is_some();
     let mut start = tabs.start.min(events.len());
@@ -325,8 +408,17 @@ fn segments(
     let mut click: Option<Click> = None;
     let mut editing = false;
     let mut pending = start > 0;
-    let mut focus_frame = false;
+    let mut keep_cursor = false;
 
+    // An earlier candidate can still commit after a preset or curve
+    // replaced the draft. Track the session without replaying those edits.
+    if editor.kind == EditorKind::Replacement {
+        for (index, event) in events[..start].iter().enumerate() {
+            if let Event::Ime(ime) = event {
+                editor.recipient(index, ime, false, following(index));
+            }
+        }
+    }
     for (index, event) in events.iter().enumerate().skip(start) {
         let (leave, hit) = match event {
             Event::PointerButton { .. } => {
@@ -340,9 +432,12 @@ fn segments(
                     && !editing
                     && !next.shift
                     && click.is_some_and(|previous| {
-                        !previous.shift && next.pos.distance(previous.pos) <= max_click_dist
+                        !previous.shift && next.pos.distance(previous.pos) <= editor.max_click_dist
                     });
-                (Departure::Restore, rect.contains(next.pos).then_some(next))
+                (
+                    Departure::Restore,
+                    editor.rect.contains(next.pos).then_some(next),
+                )
             }
             Event::Key {
                 key: Key::Tab,
@@ -357,6 +452,28 @@ fn segments(
                 },
                 None,
             ),
+            event if find_shortcut(event) => (Departure::Restore, None),
+            // Without a marked range a commit follows ordinary text. A
+            // forward Tab can still grant focus as the TextEdit renders.
+            Event::Ime(ImeEvent::Commit(_)) if matches!(editor.composition, Composition::Idle) => {
+                editor.accepted.push(index);
+                editing = true;
+                continue;
+            }
+            Event::Ime(ime) => {
+                let owner = editor.recipient(index, ime, focused, following(index));
+                if owner && !focused {
+                    edits.push(Segment {
+                        events: index..index + 1,
+                        click: None,
+                        keep_cursor: false,
+                        leave: Some(Departure::Restore),
+                    });
+                    start = index + 1;
+                }
+                editing |= focused && (owner || matches!(ime, ImeEvent::Preedit(_)));
+                continue;
+            }
             event if is_edit(event) => {
                 editing = true;
                 continue;
@@ -371,7 +488,7 @@ fn segments(
             edits.push(Segment {
                 events: start..index,
                 click,
-                focus_frame,
+                keep_cursor,
                 leave: Some(if resolved.is_some() {
                     Departure::Restore
                 } else {
@@ -381,12 +498,19 @@ fn segments(
         }
         pending |= editing || preserve_click || resolved.is_some();
         start = index;
-        focus_frame = hit.is_none() && press(event).is_some_and(|click| frame.contains(click.pos));
+        // Find and the search frame only transfer focus. Returning to the
+        // composing editor must also preserve its marked selection.
+        keep_cursor = match editor.kind {
+            EditorKind::Search(frame) if hit.is_none() => {
+                find_shortcut(event) || press(event).is_some_and(|click| frame.contains(click.pos))
+            }
+            _ => hit.is_some() && matches!(editor.composition, Composition::Editing(_)),
+        };
         focused = resolved.map_or(
-            focus_frame || hit.is_some() || (matches!(leave, Departure::Tab) && tab_target),
-            |tab| tab.target == Some(id),
+            keep_cursor || hit.is_some() || (matches!(leave, Departure::Tab) && tab_target),
+            |tab| tab.target == Some(editor.id),
         );
-        click = hit;
+        click = hit.filter(|_| !keep_cursor);
         editing = false;
     }
     // egui counts all releases in the pass. A distant click or a
@@ -394,11 +518,11 @@ fn segments(
     let position = click.filter(|click| {
         !input.pointer.primary_pressed() || !edits.is_empty() || (multiple_presses && !click.double)
     });
-    if (pending && (edits.is_empty() || focused)) || position.is_some() || focus_frame {
+    if (pending && (edits.is_empty() || focused)) || position.is_some() || keep_cursor {
         edits.push(Segment {
             events: start..events.len(),
             click: position,
-            focus_frame,
+            keep_cursor,
             leave: None,
         });
     }
@@ -413,6 +537,7 @@ pub(crate) fn search_returning_tab(ctx: &egui::Context, id: egui::Id) -> Option<
 }
 
 pub(crate) fn reset_search(ctx: &egui::Context, id: egui::Id) {
+    Composition::end_public_editor(ctx, id);
     ctx.data_mut(|data| {
         data.remove::<TabField>(id);
         data.remove::<egui::Pos2>(id);
@@ -441,11 +566,11 @@ pub(crate) fn search_editor(
         ordered_editor(
             ui,
             id,
-            frame,
             FieldEvents {
                 steps: tabs,
-                start: 0,
+                ..FieldEvents::default()
             },
+            EditorKind::Search(frame),
             |ui, click| edit_search(ui, id, search, click),
         )
     });
@@ -473,41 +598,23 @@ fn edit_search(
         click.apply(&mut state, &galley, origin);
         state.store(ui.ctx(), id);
     }
-    let mut edit = |ui: &mut Ui| {
-        let output = TextEdit::singleline(search)
-            .id(id)
-            .hint_text("Search")
-            .char_limit(MAX_SEARCH_CHARS)
-            .frame(false)
-            .margin(egui::Margin::ZERO)
-            .desired_width(f32::INFINITY)
-            .show(ui);
-        ui.data_mut(|data| data.insert_temp(id, output.galley_pos));
-        output.response
-    };
-    // A commit without a marked range can follow a focus change.
-    // egui otherwise drops it if the caret moved during the Tab.
-    let direct = ui.input(|i| {
-        i.events
-            .iter()
-            .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Commit(_))))
-            && !i
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Preedit(_))))
-    });
-    if direct {
-        super::with_ime_commits(ui, edit)
-    } else {
-        edit(ui)
-    }
+    let output = TextEdit::singleline(search)
+        .id(id)
+        .hint_text("Search")
+        .char_limit(MAX_SEARCH_CHARS)
+        .frame(false)
+        .margin(egui::Margin::ZERO)
+        .desired_width(f32::INFINITY)
+        .show(ui);
+    ui.data_mut(|data| data.insert_temp(id, output.galley_pos));
+    output.response
 }
 
 fn ordered_editor(
     ui: &mut Ui,
     id: egui::Id,
-    frame: egui::Rect,
     tabs: FieldEvents<'_>,
+    kind: EditorKind,
     mut draw: impl FnMut(&mut Ui, Option<Click>) -> egui::Response,
 ) -> egui::Response {
     if !ui.is_enabled() {
@@ -528,17 +635,24 @@ fn ordered_editor(
             m.interested_in_focus(id, ui.layer_id());
             m.has_focus(id)
         });
-    let rect = ui
-        .ctx()
-        .read_response(id)
-        .map_or(egui::Rect::NOTHING, |r| r.interact_rect);
-    let editor = Editor {
-        id,
-        rect,
-        frame,
-        max_click_dist: ui.ctx().options(|o| o.input_options.max_click_dist),
-    };
-    let edits = ui.input(|i| segments(i, editor, outgoing, tab_target, tabs));
+    let same_draft = kind != EditorKind::Replacement;
+    let mut editor = Editor::new(ui, id, kind, same_draft && tabs.start > 0);
+    let edits = ui.input(|i| segments(i, &mut editor, outgoing && same_draft, tab_target, tabs));
+    editor.show(ui, tabs.after_submit.is_some(), |ui| {
+        if !same_draft && tabs.start == 0 {
+            return draw(ui, None);
+        }
+        apply_segments(ui, id, &edits, focus, draw)
+    })
+}
+
+fn apply_segments(
+    ui: &mut Ui,
+    id: Id,
+    edits: &[Segment],
+    focus: Option<Id>,
+    mut draw: impl FnMut(&mut Ui, Option<Click>) -> egui::Response,
+) -> egui::Response {
     let Some((last, prefix)) = edits.split_last() else {
         return draw(ui, None);
     };
@@ -553,7 +667,7 @@ fn ordered_editor(
         consumed = edit.events.end;
         let pointer = ui.input_mut(|input| {
             input.events.extend(source.by_ref().take(edit.events.len()));
-            (edit.leave.is_some() || edit.click.is_some() || edit.focus_frame)
+            (edit.leave.is_some() || edit.click.is_some() || edit.keep_cursor)
                 .then(|| std::mem::take(&mut input.pointer))
         });
         if pointer.is_some() {

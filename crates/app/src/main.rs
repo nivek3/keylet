@@ -1,5 +1,6 @@
 //! Keylet: the macOS wallet app and its `keylet` command-line helper.
 mod catalog;
+mod editor_events;
 mod error;
 mod export;
 mod lab;

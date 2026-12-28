@@ -83,17 +83,24 @@ impl CreationVault for FakeVault {
 
 #[test]
 fn gui_and_cli_create_matrix() {
-    let mut cases = 0;
-    for (curve, path) in [
-        (Curve::Ed25519, SOL_DERIVATION_PATH),
-        (Curve::Secp256k1, ETH_DERIVATION_PATH),
+    for (curve, curve_arg, path) in [
+        (Curve::Ed25519, "ed25519", SOL_DERIVATION_PATH),
+        (Curve::Secp256k1, "secp256k1", ETH_DERIVATION_PATH),
     ] {
-        for (mode, operation) in [
-            (NewSignerMode::Random, "create"),
-            (NewSignerMode::Derive, "derive"),
-            (NewSignerMode::Import, "import"),
+        for (choice, policy) in [
+            (None, Policy::SignOnly),
+            (Some("no"), Policy::SignOnly),
+            (Some("yes"), Policy::Exportable),
         ] {
-            for choice in [None, Some("no"), Some("yes")] {
+            let derived = SignerOrigin::Derived {
+                wallet: "test".into(),
+                path: path.into(),
+            };
+            for (mode, operation, origin) in [
+                (NewSignerMode::Random, "create", SignerOrigin::Random),
+                (NewSignerMode::Derive, "derive", derived),
+                (NewSignerMode::Import, "import", SignerOrigin::Imported),
+            ] {
                 let mut view = SignerView {
                     name: "bot".into(),
                     curve,
@@ -102,7 +109,7 @@ fn gui_and_cli_create_matrix() {
                     source_wallet: "test".into(),
                     ..SignerView::default()
                 };
-                let mut args = vec!["--curve".to_string(), curve.to_string()];
+                let mut args = vec!["--curve".to_owned(), curve_arg.to_owned()];
                 if mode == NewSignerMode::Derive {
                     args.extend(["--wallet", "test", "--path", path].map(str::to_owned));
                 }
@@ -110,56 +117,63 @@ fn gui_and_cli_create_matrix() {
                     view.exportable = value == "yes";
                     args.extend(["--exportable", value].map(str::to_owned));
                 }
-                let gui = view.request().unwrap();
-                let cli = parse_create(operation, "bot", &args).unwrap();
-                assert_eq!(gui, cli);
-                for request in [gui, cli] {
-                    let fake = FakeVault::default();
-                    let imported = (mode == NewSignerMode::Import)
-                        .then(|| parse_key(curve, &"22".repeat(32)).unwrap());
-                    let created = request.execute(&fake, imported).unwrap();
-                    let identity = fake.inserted.get().unwrap();
-                    assert_eq!(created.summary.curve, Some(curve));
-                    assert!(created.cached);
-                    let mut events = vec![];
-                    if choice == Some("yes") {
-                        events.push("confirm");
-                        assert_eq!(identity.policy, Policy::Exportable);
-                        let text = fake.warning.borrow();
-                        assert!(
-                            text.contains("same seed")
-                                && text.contains("bridge")
-                                && text.contains("bot")
-                        );
-                        assert_eq!(text.contains("non-hardened"), curve == Curve::Secp256k1);
-                    } else {
-                        assert_eq!(identity.policy, Policy::SignOnly);
-                    }
-                    events.push("instance");
-                    if mode == NewSignerMode::Derive {
-                        assert_eq!(identity.source, Source::Wallet);
-                        events.push("wallet auth");
-                    } else if mode == NewSignerMode::Import {
-                        assert_eq!(identity.source, Source::Imported);
-                        assert_eq!(created.summary.origin, Some(SignerOrigin::Imported));
-                        assert!(created.summary.matches("imported"));
-                        assert!(
-                            !serde_json::to_string(&created.summary)
-                                .unwrap()
-                                .contains(&"22".repeat(32))
-                        );
-                    } else {
-                        assert_eq!(identity.source, Source::Random);
-                        events.push("random");
-                    }
-                    events.extend(["add", "cache"]);
-                    assert_eq!(*fake.events.borrow(), events);
-                    cases += 1;
+                let expected = Create {
+                    name: "bot".into(),
+                    curve,
+                    origin,
+                    policy,
+                };
+                let gui = view.request();
+                let cli = parse_create(operation, "bot", &args);
+                assert_eq!(gui.as_ref(), Ok(&expected), "GUI exportable={choice:?}");
+                assert_eq!(cli.as_ref(), Ok(&expected), "CLI {operation} {args:?}");
+
+                // The default and an explicit "no" describe the same sign-only request.
+                if choice.is_some() {
+                    assert_creation(&expected);
                 }
             }
         }
     }
-    assert_eq!(cases, 36);
+}
+
+fn assert_creation(request: &Create) {
+    let fake = FakeVault::default();
+    let imported = (request.origin == SignerOrigin::Imported)
+        .then(|| parse_key(request.curve, &"22".repeat(32)).unwrap());
+    let created = request.execute(&fake, imported).unwrap();
+    let identity = fake.inserted.get().unwrap();
+    assert_eq!(created.summary.curve, Some(request.curve));
+    assert!(created.cached);
+    assert_eq!(identity.policy, request.policy);
+
+    let (source, mut events) = match request.origin {
+        SignerOrigin::Random => (Source::Random, vec!["instance", "random", "add", "cache"]),
+        SignerOrigin::Derived { .. } => (
+            Source::Wallet,
+            vec!["instance", "wallet auth", "add", "cache"],
+        ),
+        SignerOrigin::Imported => {
+            assert_eq!(created.summary.origin, Some(SignerOrigin::Imported));
+            assert!(created.summary.matches("imported"));
+            let json = serde_json::to_string(&created.summary).unwrap();
+            assert!(!json.contains(&"22".repeat(32)));
+            (Source::Imported, vec!["instance", "add", "cache"])
+        }
+    };
+    assert_eq!(identity.source, source);
+    if request.policy == Policy::Exportable {
+        events.insert(0, "confirm");
+        let text = fake.warning.borrow();
+        for phrase in ["same seed", "bridge", "bot"] {
+            assert!(text.contains(phrase), "missing {phrase:?} in {text}");
+        }
+        assert_eq!(
+            text.contains("non-hardened"),
+            request.curve == Curve::Secp256k1
+        );
+    }
+    assert_eq!(*fake.events.borrow(), events, "{request:?}");
 }
 
 #[test]

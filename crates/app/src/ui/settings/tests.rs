@@ -766,3 +766,338 @@ fn minute_input_counts_padding_and_preserves_exact_seconds() {
         assert_eq!(minute_draft(Some(seconds)).complete().unwrap(), draft);
     }
 }
+
+#[test]
+fn saving_minutes_uses_the_last_edit_after_returning_to_the_field() {
+    use egui::{Event, Key, Modifiers};
+    for valid in [true, false] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        let last = if valid { "5".into() } else { "x".repeat(2048) };
+        for (label, value) in [("77", "15".into()), ("88", "33".into()), ("77", last)] {
+            test_ui::click(&mut raw, test_ui::text_rect(&out, label).right_center());
+            raw.events.extend([
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Paste(value),
+            ]);
+        }
+        if !valid {
+            test_ui::press(&mut raw, Key::Backspace);
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        let mut result = None;
+        test_ui::padded_panel(&ctx, raw, 16, |ui| result = auth.show(ui, &store));
+        assert_eq!(result.unwrap().is_ok(), valid);
+        if valid {
+            assert_eq!(store.writes.take(), [("node", 300), ("signer", 1980)]);
+        } else {
+            assert!(store.writes.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn saving_minutes_keeps_shift_click_and_double_click_selection() {
+    for shift in [true, false] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let out = minute_form(&ctx, &store)(&mut auth, vec![]);
+        let rect = test_ui::text_rect(&out, "77");
+        let mut raw = test_ui::screen(460., 440.);
+        let end = rect.right_center() - egui::vec2(1., 0.);
+        test_ui::click(&mut raw, end);
+        if shift {
+            let start = raw.events.len();
+            test_ui::click(&mut raw, rect.left_center() + egui::vec2(1., 0.));
+            for event in &mut raw.events[start..] {
+                if let egui::Event::PointerButton { modifiers, .. } = event {
+                    *modifiers = egui::Modifiers::SHIFT;
+                }
+            }
+        } else {
+            test_ui::click(&mut raw, end - egui::vec2(1., 0.));
+        }
+        raw.events.push(egui::Event::Text("5".into()));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store), Some(Ok(())));
+        });
+        assert_eq!(store.writes.take(), [("node", 300), ("signer", 5280)]);
+    }
+}
+
+#[test]
+fn tabbing_away_and_back_cannot_save_the_previous_duration() {
+    use egui::{Event, Key, Modifiers};
+    for (leave, back, pause, while_away) in [
+        (Modifiers::NONE, Modifiers::SHIFT, true, None),
+        (Modifiers::NONE, Modifiers::SHIFT, false, None),
+        (Modifiers::SHIFT, Modifiers::NONE, false, None),
+        (
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            false,
+            Some(Event::Text("out".into())),
+        ),
+        (
+            Modifiers::SHIFT,
+            Modifiers::NONE,
+            false,
+            Some(test_ui::key_event(Key::Backspace, Modifiers::NONE)),
+        ),
+    ] {
+        for field in ["77", "88"] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let out = draw(&mut auth, vec![]);
+            let mut raw = test_ui::screen(460., 440.);
+            test_ui::click(&mut raw, test_ui::text_rect(&out, field).center());
+            draw(&mut auth, std::mem::take(&mut raw.events));
+            let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+            raw.events.extend([
+                select(),
+                Event::Text("15".into()),
+                test_ui::key_event(Key::Tab, leave),
+            ]);
+            if pause {
+                draw(&mut auth, std::mem::take(&mut raw.events));
+                for _ in 0..4 {
+                    draw(&mut auth, vec![]);
+                }
+            }
+            raw.events.extend(while_away.clone());
+            raw.events.extend([
+                test_ui::key_event(Key::Tab, back),
+                select(),
+                Event::Paste("x".repeat(2048)),
+            ]);
+            test_ui::press(&mut raw, Key::Backspace);
+            test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+            let mut result = None;
+            test_ui::padded_panel(&ctx, raw, 16, |ui| result = auth.show(ui, &store));
+            assert_eq!(store.writes.take(), []);
+            assert!(matches!(result, Some(Err(_))));
+        }
+    }
+}
+
+#[test]
+fn typing_on_a_preset_does_not_edit_the_previous_duration() {
+    use egui::{Event, Key};
+    let store = Store::new();
+    let mut auth = AuthenticationReuse::default();
+    auth.open(&store);
+    let ctx = test_ui::context();
+    let draw = minute_form(&ctx, &store);
+    let out = draw(&mut auth, vec![]);
+    let mut raw = test_ui::screen(460., 440.);
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
+    draw(&mut auth, std::mem::take(&mut raw.events));
+    test_ui::press(&mut raw, Key::Tab);
+    raw.events.push(Event::Text("out".into()));
+    test_ui::press(&mut raw, Key::Backspace);
+    draw(&mut auth, raw.events);
+    assert_eq!(auth.node_minutes.complete(), Ok("77"));
+    assert_eq!(auth.signer_minutes.complete(), Ok("88"));
+}
+
+#[test]
+fn tabbing_across_presets_validates_the_destination_before_saving() {
+    use egui::{Event, Key, Modifiers};
+    for round_trip in [false, true] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
+        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+        raw.events.extend([select(), Event::Text("15".into())]);
+        // Two steps back and forward return to Node. Four forward
+        // cross the three Signer presets to reach the second field.
+        for step in 0..4 {
+            let mods = if round_trip && step < 2 {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            raw.events.push(test_ui::key_event(Key::Tab, mods));
+            if round_trip && step == 1 {
+                draw(&mut auth, std::mem::take(&mut raw.events));
+            }
+        }
+        raw.events
+            .extend([select(), Event::Paste("x".repeat(2048))]);
+        test_ui::press(&mut raw, Key::Backspace);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert!(matches!(auth.show(ui, &store), Some(Err(_))));
+        });
+        assert_eq!(store.writes.take(), []);
+        assert_eq!(auth.node_minutes.complete().is_err(), round_trip);
+        assert_eq!(auth.signer_minutes.complete().is_err(), !round_trip);
+    }
+}
+
+#[test]
+fn tab_sequence_activates_the_preset_instead_of_save() {
+    use egui::Key;
+    for key in [Key::Enter, Key::Space] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        test_ui::press(&mut raw, Key::Tab);
+        test_ui::press(&mut raw, key);
+        for _ in 0..4 {
+            test_ui::press(&mut raw, Key::Tab);
+        }
+        let mut result = None;
+        test_ui::padded_panel(&ctx, raw, 16, |ui| result = auth.show(ui, &store));
+        assert_eq!(store.writes.take(), []);
+        assert!(result.is_none());
+        assert_eq!(auth.signer_minutes.complete(), Ok("0"));
+
+        // Save really is focused now. Activate it before moving back.
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::press(&mut raw, key);
+        raw.events
+            .push(test_ui::key_event(Key::Tab, egui::Modifiers::SHIFT));
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store), Some(Ok(())));
+        });
+        assert_eq!(store.writes.take(), [("node", 4620), ("signer", 0)]);
+    }
+}
+
+#[test]
+fn save_checks_edits_after_the_last_keyboard_preset() {
+    use egui::{Event, Key, Modifiers};
+    for (replacement, expected) in [
+        (None, Some(60)),
+        (Some("6x".into()), Some(360)),
+        (Some("x".repeat(2048)), None),
+    ] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "88").center());
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        // Select 5m, then 1m, in reverse display order.
+        for _ in 0..2 {
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+            test_ui::press(&mut raw, Key::Enter);
+        }
+        for _ in 0..2 {
+            test_ui::press(&mut raw, Key::Tab);
+        }
+        if let Some(text) = replacement {
+            raw.events
+                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            raw.events.push(Event::Paste(text));
+            test_ui::press(&mut raw, Key::Backspace);
+        }
+        test_ui::press(&mut raw, Key::Tab);
+        test_ui::press(&mut raw, Key::Enter);
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store).unwrap().is_ok(), expected.is_some());
+        });
+        if let Some(seconds) = expected {
+            assert_eq!(store.writes.take(), [("node", 4620), ("signer", seconds)]);
+        } else {
+            assert_eq!(store.writes.take(), []);
+        }
+    }
+}
+
+#[test]
+fn a_click_after_a_keyboard_preset_positions_the_new_caret() {
+    use egui::{Event, Key, Modifiers};
+    let store = Store::new();
+    let mut auth = AuthenticationReuse::default();
+    auth.open(&store);
+    let ctx = test_ui::context();
+    let draw = minute_form(&ctx, &store);
+    let out = draw(&mut auth, vec![]);
+    let field = test_ui::text_rect(&out, "88");
+    let mut raw = test_ui::screen(460., 440.);
+    test_ui::click(&mut raw, field.center());
+    draw(&mut auth, std::mem::take(&mut raw.events));
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Enter);
+    test_ui::click(&mut raw, field.left_center() + egui::vec2(1., 0.));
+    raw.events.push(Event::Text("1".into()));
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+    test_ui::padded_panel(&ctx, raw, 16, |ui| {
+        assert_eq!(auth.show(ui, &store), Some(Ok(())));
+    });
+    assert_eq!(store.writes.take(), [("node", 4620), ("signer", 900)]);
+}
+
+#[test]
+fn returning_to_the_field_after_save_edits_only_the_draft() {
+    use egui::{Event, Key, Modifiers};
+    for (mouse, invalid) in [(true, false), (false, false), (false, true)] {
+        let store = Store::new();
+        let mut auth = AuthenticationReuse::default();
+        auth.open(&store);
+        let ctx = test_ui::context();
+        let draw = minute_form(&ctx, &store);
+        let out = draw(&mut auth, vec![]);
+        let field = test_ui::text_rect(&out, "88").center();
+        let mut raw = test_ui::screen(460., 440.);
+        test_ui::click(&mut raw, field);
+        draw(&mut auth, std::mem::take(&mut raw.events));
+        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+        raw.events.extend([
+            select(),
+            Event::Paste(if invalid {
+                "x".repeat(2048)
+            } else {
+                "0".into()
+            }),
+        ]);
+        if mouse {
+            test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+            test_ui::click(&mut raw, field);
+        } else {
+            test_ui::press(&mut raw, Key::Tab);
+            test_ui::press(&mut raw, Key::Enter);
+            raw.events
+                .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+        }
+        raw.events.extend([select(), Event::Text("5".into())]);
+        test_ui::padded_panel(&ctx, raw, 16, |ui| {
+            assert_eq!(auth.show(ui, &store).unwrap().is_err(), invalid);
+        });
+        if invalid {
+            assert_eq!(store.writes.take(), []);
+        } else {
+            assert_eq!(store.writes.take(), [("node", 4620), ("signer", 0)]);
+        }
+        assert_eq!(auth.signer_minutes.complete(), Ok("5"));
+    }
+}

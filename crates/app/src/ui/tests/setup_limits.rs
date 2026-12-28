@@ -165,24 +165,296 @@ fn tab_still_changes_fields_after_an_arrow_selection() {
 
 #[test]
 fn continue_validates_the_field_edited_after_tab_in_the_same_pass() {
-    for name in ["demo", "renamed"] {
+    for (backwards, edit_before_tab) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut app = import_details(Curve::Secp256k1);
         let ctx = test_ui::context();
-        paste(&mut app, &ctx, "Wallet name", "demo");
+        let (source, initial, replacement) = if backwards {
+            ("Path", "m/0'", "m/44'/60'/0'/0/5")
+        } else {
+            ("Wallet name", "demo", "renamed")
+        };
+        paste(&mut app, &ctx, source, initial);
         let out = draw(&mut app, &ctx, screen());
         let mut input = screen();
-        if name != "demo" {
+        if edit_before_tab {
             input.events.extend(select_all_input().events);
-            input.events.push(Event::Text(name.into()));
+            input.events.push(Event::Text(replacement.into()));
         }
-        test_ui::press(&mut input, egui::Key::Tab);
+        let modifiers = if backwards {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        input
+            .events
+            .push(test_ui::key_event(egui::Key::Tab, modifiers));
         input.events.extend(select_all_input().events);
         input.events.push(Event::Paste("x".repeat(2048)));
         test_ui::press(&mut input, egui::Key::Backspace);
         test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
         draw(&mut app, &ctx, input);
-        assert_eq!(app.name.complete(), Ok(name));
         assert_eq!(app.stage, Stage::Details);
-        assert!(app.path.complete().is_err());
+        let (from, to) = if backwards {
+            (&app.path, &app.name)
+        } else {
+            (&app.name, &app.path)
+        };
+        assert_eq!(
+            from.complete(),
+            Ok(if edit_before_tab {
+                replacement
+            } else {
+                initial
+            })
+        );
+        assert!(to.complete().is_err());
     }
+}
+
+#[test]
+fn continue_validates_the_last_identifier_after_reentry() {
+    for (curve, label, n) in [
+        (Curve::Secp256k1, "Ethereum address (optional)", 40),
+        (Curve::Ed25519, "Ed25519 public key (hex, optional)", 64),
+    ] {
+        let mut app = import_details(curve);
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let at = |label| test_ui::text_rect(&out, label).left_bottom() + egui::vec2(50., 20.);
+        let mut raw = screen();
+        for digits in [n, n + 1] {
+            if digits > n {
+                test_ui::click(&mut raw, at("Wallet name"));
+            }
+            test_ui::click(&mut raw, at(label));
+            raw.events.extend(select_all_input().events);
+            raw.events
+                .push(Event::Paste(format!("0x{}", "1".repeat(digits))));
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.stage, Stage::Details);
+        assert_eq!(app.expected.complete().unwrap().len(), n + 3);
+    }
+}
+
+#[test]
+fn tab_returns_to_the_clicked_caret_and_can_leave_the_editor_group() {
+    for split in [true, false] {
+        let mut app = import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let path = test_ui::text_rect(&out, "Path").left_bottom() + egui::vec2(50., 20.);
+        let mut raw = screen();
+        test_ui::click(
+            &mut raw,
+            test_ui::text_rect(&out, "demo").left_center() + egui::vec2(1., 0.),
+        );
+        test_ui::click(&mut raw, path);
+        if split {
+            draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+        }
+        raw.events
+            .push(test_ui::key_event(egui::Key::Tab, egui::Modifiers::SHIFT));
+        raw.events.push(Event::Text("x".into()));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.name.complete(), Ok("xdemo"));
+        let mut raw = screen();
+        raw.events.push(Event::Text("y".into()));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.name.complete(), Ok("xydemo"));
+
+        let mut raw = screen();
+        test_ui::click(&mut raw, path);
+        test_ui::press(&mut raw, egui::Key::Tab);
+        test_ui::press(&mut raw, egui::Key::Tab);
+        draw(&mut app, &ctx, raw);
+
+        draw(
+            &mut app,
+            &ctx,
+            key_input(egui::Key::Enter, egui::Modifiers::NONE),
+        );
+        assert_eq!(app.stage, Stage::Secrets);
+    }
+}
+
+#[test]
+fn shift_tab_from_continue_validates_the_last_field() {
+    use egui::{Key, Modifiers};
+    for (setup, label) in [
+        (WalletSetup::Import, "Ethereum address (optional)"),
+        (WalletSetup::Create, "Path"),
+    ] {
+        let mut app = test_app();
+        app.start_wallet_setup(setup);
+        app.advanced_details = true;
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(
+            &mut raw,
+            test_ui::text_rect(&out, label).left_bottom() + egui::vec2(40., 20.),
+        );
+        test_ui::press(&mut raw, Key::Tab);
+        draw(&mut app, &ctx, raw);
+
+        let mut raw = key_input(Key::Tab, Modifiers::SHIFT);
+        if setup == WalletSetup::Create {
+            raw.events.extend(select_all_input().events);
+        }
+        raw.events.push(Event::Paste("0x123".into()));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        let field = if setup == WalletSetup::Create {
+            &app.path
+        } else {
+            &app.expected
+        };
+        assert_eq!(field.complete(), Ok("0x123"));
+        assert_eq!(app.stage, Stage::Details);
+    }
+}
+
+#[test]
+fn clicking_name_then_tabbing_away_and_back_validates_the_replacement() {
+    use egui::{Key, Modifiers};
+    for (leave, back) in [
+        (Modifiers::SHIFT, Modifiers::NONE),
+        (Modifiers::NONE, Modifiers::SHIFT),
+    ] {
+        let mut app = test_app();
+        app.start_wallet_setup(WalletSetup::Create);
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let surrender = ctx.options(|o| o.input_options.surrender_focus_on);
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        raw.events.push(test_ui::key_event(Key::Tab, leave));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(
+            ctx.options(|o| o.input_options.surrender_focus_on),
+            surrender
+        );
+        let mut raw = key_input(Key::Tab, back);
+        raw.events.extend(select_all_input().events);
+        raw.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert!(app.name.complete().is_err());
+        assert_eq!(app.stage, Stage::Details);
+    }
+}
+
+#[test]
+fn tabbing_across_curve_controls_validates_the_destination() {
+    use egui::{Key, Modifiers};
+    for setup in [WalletSetup::Create, WalletSetup::Import] {
+        let mut app = test_app();
+        app.start_wallet_setup(setup);
+        app.advanced_details = true;
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        // Create crosses Advanced and both curves to reach Path.
+        // Import visits both curves and returns to Wallet name.
+        for step in 0..4 {
+            let mods = if setup == WalletSetup::Import && step < 2 {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            raw.events.push(test_ui::key_event(Key::Tab, mods));
+        }
+        raw.events.extend(select_all_input().events);
+        raw.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert_eq!(app.stage, Stage::Details);
+        assert_eq!(app.name.complete().is_err(), setup == WalletSetup::Import);
+        assert_eq!(app.path.complete().is_err(), setup == WalletSetup::Create);
+    }
+}
+
+#[test]
+fn tab_sequence_expands_advanced_without_continuing() {
+    let mut app = test_app();
+    app.start_wallet_setup(WalletSetup::Create);
+    app.name = "demo".into();
+    let ctx = test_ui::context();
+    let out = draw(&mut app, &ctx, screen());
+    let mut raw = screen();
+    test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+    draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+    for key in [egui::Key::Tab, egui::Key::Enter, egui::Key::Tab] {
+        test_ui::press(&mut raw, key);
+    }
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.stage, Stage::Details);
+    assert!(app.advanced_details);
+}
+
+#[test]
+fn switching_curves_discards_the_previous_identifier_but_validates_later_edits() {
+    use egui::{Key, Modifiers};
+    for round_trip in [false, true] {
+        let mut app = import_details(Curve::Secp256k1);
+        app.expected = "stale".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        draw(&mut app, &ctx, std::mem::replace(&mut raw, screen()));
+        let previous = || test_ui::key_event(Key::Tab, Modifiers::SHIFT);
+        raw.events.push(previous());
+        test_ui::press(&mut raw, Key::Enter); // Solana
+        if round_trip {
+            raw.events.push(previous());
+            test_ui::press(&mut raw, Key::Enter); // Ethereum
+        } else {
+            for _ in 0..3 {
+                test_ui::press(&mut raw, Key::Tab);
+            }
+            raw.events.push(Event::Text("0x123".into()));
+        }
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        if round_trip {
+            assert_eq!(app.curve, Curve::Secp256k1);
+            assert_eq!(app.expected.complete(), Ok(""));
+            assert_eq!(app.stage, Stage::Secrets);
+        } else {
+            assert_eq!(app.curve, Curve::Ed25519);
+            assert_eq!(app.expected.complete(), Ok("0x123"));
+            assert_eq!(app.stage, Stage::Details);
+        }
+    }
+}
+
+#[test]
+fn correcting_the_identifier_after_continue_requires_another_submission() {
+    use egui::{Key, Modifiers};
+    let mut app = import_details(Curve::Secp256k1);
+    let ctx = test_ui::context();
+    let valid = format!("0x{}", "1".repeat(40));
+    paste(
+        &mut app,
+        &ctx,
+        "Ethereum address (optional)",
+        &format!("{valid}1"),
+    );
+    let mut raw = key_input(Key::Tab, Modifiers::NONE);
+    test_ui::press(&mut raw, Key::Enter);
+    raw.events
+        .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
+    test_ui::press(&mut raw, Key::Backspace);
+    draw(&mut app, &ctx, raw);
+    assert_eq!(app.stage, Stage::Details);
+    assert_ne!(app.message, "");
+    assert_eq!(app.expected.complete(), Ok(valid.as_str()));
 }

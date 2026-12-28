@@ -574,6 +574,29 @@ mod tests {
     }
 
     #[test]
+    fn tab_sequence_validates_the_returned_index() {
+        use egui::{Event, Key, Modifiers};
+        let mut view = custom_view();
+        view.index = "1".into();
+        let back = || test_ui::key_event(Key::Tab, Modifiers::SHIFT);
+        let forward = || test_ui::key_event(Key::Tab, Modifiers::NONE);
+        let (_, action) = edit_with_events(
+            &mut view,
+            "1",
+            vec![
+                back(),
+                back(),
+                forward(),
+                forward(),
+                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(view.index.complete(), Ok("x"));
+        assert!(action.is_none());
+    }
+
+    #[test]
     fn pasted_index_cannot_be_truncated_to_another_account() {
         for (text, valid) in [
             ("2147483647", true),

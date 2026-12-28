@@ -27,6 +27,7 @@ impl ReuseStore for Vault {
 
 #[derive(Default)]
 pub(super) struct AuthenticationReuse {
+    tabs: theme::TabGroup,
     node_minutes: PublicInput,
     signer_minutes: PublicInput,
     // Only a read or a successful save can change the session shown and copied.
@@ -78,8 +79,17 @@ pub(super) fn authentication_seconds(input: &PublicInput) -> Result<u64> {
         .ok_or(WalletError::Input)
 }
 
-fn minute_field(ui: &mut egui::Ui, value: &mut PublicInput, presets: &[u64]) {
+fn minute_field(
+    ui: &mut egui::Ui,
+    tabs: &mut theme::TabControls<'_>,
+    value: &mut PublicInput,
+    presets: &[u64],
+) {
     let p = theme::palette(ui);
+    tabs.choices(presets.len(), |i| {
+        *value = presets[i].to_string().into();
+        true
+    });
     let current = authentication_seconds(value)
         .ok()
         .map(|seconds| seconds / SECONDS_PER_MINUTE);
@@ -97,11 +107,11 @@ fn minute_field(ui: &mut egui::Ui, value: &mut PublicInput, presets: &[u64]) {
             .corner_radius(6)
             .min_size(egui::vec2(30.0, 24.0)),
         );
-        if chip.clicked() {
+        if tabs.choice_clicked(&chip) {
             *value = minutes.to_string().into();
         }
     }
-    theme::text_field(ui, value, 56.0);
+    tabs.text_field(ui, value, 56.0);
     ui.label(egui::RichText::new("min").color(p.muted));
 }
 
@@ -169,38 +179,44 @@ impl AuthenticationReuse {
     ) -> Option<std::result::Result<(), String>> {
         let p = theme::palette(ui);
         theme::section(ui, "Authentication reuse");
-        theme::group(ui, |ui| {
-            theme::form_row(ui, "Node.js", |ui| {
-                minute_field(ui, &mut self.node_minutes, &[0, 5, 15]);
+        let mut group = std::mem::take(&mut self.tabs);
+        let mut result = None;
+        group.show(ui, |ui, tabs| {
+            theme::group(ui, |ui| {
+                theme::form_row(ui, "Node.js", |ui| {
+                    minute_field(ui, tabs, &mut self.node_minutes, &[0, 5, 15]);
+                });
+                theme::group_separator(ui);
+                theme::form_row(ui, "Signer", |ui| {
+                    minute_field(ui, tabs, &mut self.signer_minutes, &[0, 1, 5]);
+                });
             });
-            theme::group_separator(ui);
-            theme::form_row(ui, "Signer", |ui| {
-                minute_field(ui, &mut self.signer_minutes, &[0, 1, 5]);
-            });
+
+            if let Ok(seconds) = authentication_seconds(&self.signer_minutes)
+                && seconds > 0
+            {
+                let signer_min = seconds / SECONDS_PER_MINUTE;
+                theme::footnote_tinted(
+                    ui,
+                    &format!(
+                        "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
+                    ),
+                    p.amber,
+                );
+            } else {
+                theme::footnote(
+                    ui,
+                    "How long a Node.js process or signer session may reuse your authentication. 0 asks every time. Timers do not extend on use.",
+                );
+            }
+
+            ui.add_space(12.0);
+            if tabs.submit(ui, "Save") && !matches!(result, Some(Ok(()))) {
+                result = Some(self.save(store));
+            }
         });
-
-        if let Ok(seconds) = authentication_seconds(&self.signer_minutes)
-            && seconds > 0
-        {
-            let signer_min = seconds / SECONDS_PER_MINUTE;
-            theme::footnote_tinted(
-                ui,
-                &format!(
-                    "With this setting, a signer session can sign any payload for {signer_min} min after authentication without asking again."
-                ),
-                p.amber,
-            );
-        } else {
-            theme::footnote(
-                ui,
-                "How long a Node.js process or signer session may reuse your authentication. 0 asks every time. Timers do not extend on use.",
-            );
-        }
-
-        ui.add_space(12.0);
-        theme::button_bar(ui, None, None, theme::Action::primary("Save"))
-            .default
-            .then(|| self.save(store))
+        self.tabs = group;
+        result
     }
 }
 

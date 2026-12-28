@@ -30,11 +30,21 @@ pub(super) fn curve_selector(
     curve: &mut Curve,
     path: &mut PublicInput,
 ) -> egui::Response {
-    let response = theme::segmented(
+    curve_selector_with_tabs(ui, curve, path, None)
+}
+
+fn curve_selector_with_tabs(
+    ui: &mut egui::Ui,
+    curve: &mut Curve,
+    path: &mut PublicInput,
+    tabs: Option<&mut theme::TabControls<'_>>,
+) -> egui::Response {
+    let response = theme::segmented_with_tabs(
         ui,
         &[(Curve::Secp256k1, "Ethereum"), (Curve::Ed25519, "Solana")],
         curve,
         110.0,
+        tabs,
     );
     if response.changed() {
         *path = account_path(*curve, 0).into();
@@ -230,6 +240,7 @@ impl WalletApp {
         self.wipe_draft();
         self.setup = setup;
         self.advanced_details = false;
+        self.details_tabs = theme::TabGroup::default();
         self.name = PublicInput::default();
         self.expected = PublicInput::default();
         self.curve = Curve::Secp256k1;
@@ -247,54 +258,61 @@ impl WalletApp {
 
     pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
         theme::stepper(ui, self.setup_steps(), 0);
-        if self.setup == WalletSetup::Create {
-            theme::public_field(ui, "Wallet name", &mut self.name);
-            theme::hint(
-                ui,
-                "Ethereum and Solana indices 0–9 are cached automatically on creation.",
-            );
-            ui.add_space(6.0);
-            let p = theme::palette(ui);
-            let label = if self.advanced_details {
-                "▾ Advanced preview options"
-            } else {
-                "▸ Advanced preview options"
-            };
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new(label).size(12.0).color(p.accent_text))
+        let mut group = std::mem::take(&mut self.details_tabs);
+        group.show(ui, |ui, tabs| {
+            if self.stage == Stage::Secrets {
+                return;
+            }
+            if self.setup == WalletSetup::Create {
+                tabs.public_field(ui, "Wallet name", &mut self.name);
+                theme::hint(
+                    ui,
+                    "Ethereum and Solana indices 0–9 are cached automatically on creation.",
+                );
+                ui.add_space(6.0);
+                let p = theme::palette(ui);
+                let label = if self.advanced_details {
+                    "▾ Advanced preview options"
+                } else {
+                    "▸ Advanced preview options"
+                };
+                let advanced = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(label).size(12.0).color(p.accent_text),
+                        )
                         .frame(false),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.advanced_details = !self.advanced_details;
-            }
-            if self.advanced_details {
-                ui.add_space(6.0);
-                curve_selector(ui, &mut self.curve, &mut self.path);
-                ui.add_space(6.0);
-                theme::public_field(ui, path_label(self.curve), &mut self.path);
-            }
-        } else {
-            if curve_selector(ui, &mut self.curve, &mut self.path).changed() {
-                self.expected = PublicInput::default();
-            }
-            ui.add_space(8.0);
-            theme::public_field(ui, "Wallet name", &mut self.name);
-            theme::public_field(ui, path_label(self.curve), &mut self.path);
-            theme::public_field(
-                ui,
-                if self.curve == Curve::Secp256k1 {
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if tabs.button_clicked(&advanced) {
+                    self.advanced_details = !self.advanced_details;
+                }
+                if self.advanced_details {
+                    ui.add_space(6.0);
+                    curve_selector_with_tabs(ui, &mut self.curve, &mut self.path, Some(tabs));
+                    ui.add_space(6.0);
+                    tabs.public_field(ui, path_label(self.curve), &mut self.path);
+                }
+            } else {
+                if curve_selector_with_tabs(ui, &mut self.curve, &mut self.path, Some(tabs))
+                    .changed()
+                {
+                    self.expected = PublicInput::default();
+                }
+                ui.add_space(8.0);
+                let identifier = if self.curve == Curve::Secp256k1 {
                     "Ethereum address (optional)"
                 } else {
                     "Ed25519 public key (hex, optional)"
-                },
-                &mut self.expected,
-            );
-        }
-        ui.add_space(12.0);
-        if theme::button_bar(ui, None, None, Action::primary("Continue")).default {
+                };
+                tabs.public_field(ui, "Wallet name", &mut self.name);
+                tabs.public_field(ui, path_label(self.curve), &mut self.path);
+                tabs.public_field(ui, identifier, &mut self.expected);
+            }
+            ui.add_space(12.0);
+            if !tabs.submit(ui, "Continue") {
+                return;
+            }
             let request = match self.request() {
                 Ok(request) => request,
                 Err(error) => {
@@ -312,7 +330,8 @@ impl WalletApp {
                 self.message.clear();
                 self.stage = Stage::Secrets;
             }
-        }
+        });
+        self.details_tabs = group;
     }
 
     fn path_hint(&self, ui: &mut egui::Ui) {

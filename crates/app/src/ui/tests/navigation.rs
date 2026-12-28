@@ -551,3 +551,70 @@ fn escape_does_not_reassign_an_earlier_import_candidate_to_search() {
         assert_eq!(app.stage, Stage::Welcome);
     }
 }
+
+#[test]
+fn sidebar_search_accepts_commits_after_tabbing_away_and_back() {
+    use egui::{ImeEvent::Commit, Key, Modifiers};
+    let id = Id::new("wallet-search");
+    for protected in [false, true] {
+        for (leave, back) in [
+            (Modifiers::NONE, Modifiers::SHIFT),
+            (Modifiers::SHIFT, Modifiers::NONE),
+        ] {
+            let (mut app, ctx) = if protected {
+                signer_import_window("wallet-search")
+            } else {
+                let mut app = import_phrase::import_details(Curve::Secp256k1);
+                let ctx = test_ui::context();
+                signer_frame(&mut app, &ctx, vec![]);
+                focus_signer_field(&mut app, &ctx, id);
+                (app, ctx)
+            };
+            signer_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    Event::Text("x".into()),
+                    test_ui::key_event(Key::Tab, leave),
+                    test_ui::key_event(Key::Tab, back),
+                    Event::Ime(Commit("文".into())),
+                ],
+            );
+            assert_eq!(app.search, "x文");
+            assert!(ctx.memory(|m| m.has_focus(id)));
+            signer_frame(&mut app, &ctx, vec![Event::Text("z".into())]);
+            assert_eq!(app.search, "x文z");
+        }
+    }
+}
+
+#[test]
+fn tab_can_reach_the_new_clear_button_after_the_first_edit() {
+    use egui::{Key, Modifiers};
+    let (mut app, ctx) = signer_import_window("wallet-search");
+    signer_frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Text("x".into()),
+            test_ui::key_event(Key::Tab, Modifiers::SHIFT),
+        ],
+    );
+    // The Clear button now sits between the search frame and the editor.
+    signer_frame(
+        &mut app,
+        &ctx,
+        vec![
+            test_ui::key_event(Key::Tab, Modifiers::NONE),
+            Event::Text("y".into()),
+        ],
+    );
+    assert_eq!(app.search, "x");
+    assert!(!ctx.memory(|m| m.has_focus(Id::new("wallet-search"))));
+    signer_frame(
+        &mut app,
+        &ctx,
+        vec![test_ui::key_event(Key::Enter, Modifiers::NONE)],
+    );
+    assert_eq!(app.search, "");
+}

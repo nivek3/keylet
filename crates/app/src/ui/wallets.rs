@@ -11,7 +11,6 @@ use std::time::Instant;
 
 pub(super) const FOCUS_SEARCH: &str = "focus-wallet-search";
 
-const MAX_SEARCH_CHARS: usize = 128;
 pub(super) const SEARCH_ID: &str = "wallet-search";
 pub(super) const SEARCH_BACKGROUND: &str = "wallet-search-background";
 
@@ -67,7 +66,7 @@ fn clear_query(search: &mut String) {
 }
 
 fn reset_search_editor(ctx: &egui::Context) {
-    egui::text_edit::TextEditState::default().store(ctx, Id::new(SEARCH_ID));
+    theme::reset_search(ctx, Id::new(SEARCH_ID));
 }
 
 fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
@@ -95,21 +94,17 @@ fn wallet_search(ui: &mut egui::Ui, search: &mut String) -> egui::Response {
             ui.horizontal(|ui| {
                 theme::search_icon(ui);
                 let show_clear = !search.is_empty();
-                let editor = egui::TextEdit::singleline(search)
-                    .id(search_id)
-                    .hint_text("Search")
-                    .char_limit(MAX_SEARCH_CHARS)
-                    .frame(false)
-                    .margin(Margin::ZERO)
-                    .desired_width(f32::INFINITY);
+                let mut editor = |ui: &mut egui::Ui| {
+                    theme::search_editor(ui, search_id, background.interact_rect, search)
+                };
                 let (mut edit, cleared) = if show_clear {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cleared = theme::clear_search_button(ui).clicked();
-                        (ui.add(editor), cleared)
+                        (editor(ui), cleared)
                     })
                     .inner
                 } else {
-                    (ui.add(editor), false)
+                    (editor(ui), false)
                 };
                 if cleared {
                     clear_query(search);
@@ -575,7 +570,6 @@ impl WalletApp {
         }
         let id = Id::new(SEARCH_ID);
         self.prepare_signer_editor(ui, Some(id));
-        let blocked = self.blocks_clipboard();
         if self.stage != Stage::NewSigner {
             self.signer_view.edits.finish_search(ui.ctx());
         }
@@ -591,12 +585,7 @@ impl WalletApp {
             reset_search_editor(ui.ctx());
             ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
-        let search = edits.show(ui, id, |ui| {
-            if blocked {
-                return wallet_search(ui, &mut self.search);
-            }
-            theme::ordered_editor(ui, id, |ui, _| wallet_search(ui, &mut self.search))
-        });
+        let search = edits.show(ui, id, |ui| wallet_search(ui, &mut self.search));
         // Consume Escape from the original events before browser navigation.
         // egui surrenders focus at begin_pass, so also check lost_focus().
         let had_candidate = edits.search_had_candidate(&search);
@@ -1066,6 +1055,15 @@ mod tests {
             );
             assert!((icon_x(&output) - icon_x(&typed)).abs() < 0.5);
             assert_eq!(search, "wallet");
+
+            let mut input = test_ui::screen(width, 160.);
+            input.events.push(Event::Text("x".into()));
+            test_ui::click(&mut input, pos);
+            input.events.push(Event::Text("y".into()));
+            test_ui::panel(&ctx, input, |ui| {
+                wallet_search(ui, &mut search);
+            });
+            assert_eq!(search, "walletxy");
         }
     }
 

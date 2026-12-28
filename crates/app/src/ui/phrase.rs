@@ -262,6 +262,8 @@ impl ImportPhrase {
         }
         for (dest, part) in rest.iter_mut().zip(parts) {
             dest.push_str(part);
+            // Filling an empty neighbor is an edit even if the first word stays the same.
+            self.paste_failed = false;
         }
         *current = Zeroizing::new(first.to_owned());
         let next = index + extra + usize::from(advance);

@@ -878,7 +878,7 @@ impl<'a> Action<'a> {
 // Only the last click survives in egui's pointer snapshot. For an
 // earlier button press, require a matching release on the same layer
 // and reject drags even if they end back inside the button.
-fn primary_click(ui: &Ui, rect: egui::Rect) -> Option<usize> {
+fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Option<usize> {
     if !ui.input(|i| i.pointer.primary_pressed())
         || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
     {
@@ -886,7 +886,7 @@ fn primary_click(ui: &Ui, rect: egui::Rect) -> Option<usize> {
     }
     let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
     let (index, origin, pos) = ui.input(|input| {
-        let mut down = None;
+        let mut down = previous.filter(|&pos| rect.contains(pos));
         for (index, event) in input.events.iter().enumerate() {
             match event {
                 Event::PointerButton {
@@ -921,7 +921,7 @@ fn primary_click(ui: &Ui, rect: egui::Rect) -> Option<usize> {
 
 pub struct ButtonClicks {
     default_button: egui::Response,
-    secondary_rect: Option<egui::Rect>,
+    secondary_hit: Option<(egui::Rect, bool)>,
     pub default: bool,
     pub secondary: bool,
     pub leading: bool,
@@ -929,12 +929,26 @@ pub struct ButtonClicks {
 
 impl ButtonClicks {
     /// Give Cancel priority even if a later click on the default button hid it.
-    pub fn cancelled(&self, ui: &Ui) -> bool {
-        self.secondary
-            || (self.default_button.clicked_by(PointerButton::Primary)
-                && self
-                    .secondary_rect
-                    .is_some_and(|rect| primary_click(ui, rect).is_some()))
+    pub fn cancelled(&self, ui: &Ui, press: &mut Option<egui::Pos2>) -> bool {
+        let previous = press.take();
+        let Some((rect, held)) = self.secondary_hit else {
+            return self.secondary;
+        };
+        // A release and the next click can share a frame. Only carry a press
+        // while egui still considers it a possible click on this button.
+        if held {
+            *press = ui.input(|input| {
+                let pointer = &input.pointer;
+                pointer.press_origin().filter(|&pos| {
+                    (pointer.primary_pressed() || previous == Some(pos))
+                        && pointer.primary_down()
+                        && pointer.has_pointer()
+                        && pointer.could_any_button_be_click()
+                        && rect.contains(pos)
+                })
+            });
+        }
+        self.secondary || primary_click(ui, rect, previous).is_some()
     }
 }
 
@@ -959,9 +973,9 @@ pub fn button_bar(
                 default: response.clicked(),
                 default_button: response,
                 secondary: secondary.as_ref().is_some_and(egui::Response::clicked),
-                secondary_rect: secondary
+                secondary_hit: secondary
                     .filter(egui::Response::enabled)
-                    .map(|button| button.interact_rect),
+                    .map(|button| (button.interact_rect, button.is_pointer_button_down_on())),
                 leading,
             }
         })
@@ -1854,25 +1868,43 @@ mod tests {
 
     #[test]
     fn cancel_takes_priority_over_a_destructive_click_in_either_order() {
-        for (first, last, cancelled) in [
-            ("Cancel", "Delete", true),
-            ("Delete", "Cancel", true),
-            ("Delete", "Delete", false),
+        for (first, last, enabled, winner) in [
+            ("Cancel", "Delete", true, "Cancel"),
+            ("Cancel", "Delete", false, "Cancel"),
+            ("Delete", "Cancel", true, "Cancel"),
+            ("Delete", "Delete", true, "Delete"),
         ] {
-            let ctx = test_ui::context();
-            let mut input = test_ui::screen(400., 120.);
-            let buttons = |ui: &mut Ui| destructive_buttons(ui, "Cancel", "Delete", true);
-            let out = test_ui::panel(&ctx, input.clone(), |ui| {
-                buttons(ui);
-            });
-            for label in [first, last] {
-                test_ui::click(&mut input, test_ui::text_rect(&out, label).center());
+            for split in [false, true] {
+                let ctx = test_ui::context();
+                let screen = || test_ui::screen(400., 120.);
+                let mut press = None;
+                let mut draw = |input, expected| {
+                    test_ui::panel(&ctx, input, |ui| {
+                        let clicks = destructive_buttons(ui, "Cancel", "Delete", enabled);
+                        let action = if clicks.cancelled(ui, &mut press) {
+                            Some("Cancel")
+                        } else {
+                            clicks.default.then_some("Delete")
+                        };
+                        assert_eq!(
+                            action, expected,
+                            "{first} then {last}, split={split}, enabled={enabled}"
+                        );
+                    })
+                };
+                let out = draw(screen(), None);
+                let mut input = screen();
+                test_ui::click(&mut input, test_ui::text_rect(&out, first).center());
+                if split {
+                    let release = input.events.pop().unwrap();
+                    draw(input, None);
+                    draw(screen(), None);
+                    input = screen();
+                    input.events.push(release);
+                }
+                test_ui::click(&mut input, test_ui::text_rect(&out, last).center());
+                draw(input, Some(winner));
             }
-            test_ui::panel(&ctx, input, |ui| {
-                let clicks = buttons(ui);
-                assert_eq!(clicks.cancelled(ui), cancelled);
-                assert!(clicks.default || cancelled);
-            });
         }
     }
 

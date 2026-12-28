@@ -60,6 +60,7 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
 struct PendingDeletion {
     target: SignerSummary,
     confirmed: bool,
+    cancel_press: Option<egui::Pos2>,
 }
 
 fn deletion_key(target: &SignerSummary) -> Option<&str> {
@@ -436,6 +437,7 @@ impl WalletApp {
                 self.signer_view.deletion = Some(PendingDeletion {
                     target: entry,
                     confirmed: false,
+                    cancel_press: None,
                 });
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
@@ -740,16 +742,16 @@ impl WalletApp {
     }
 
     pub(super) fn show_delete_signer(&mut self, ui: &mut egui::Ui, focused: bool) {
-        let Some(PendingDeletion { target, confirmed }) = &mut self.signer_view.deletion else {
+        let Some(pending) = &mut self.signer_view.deletion else {
             self.stage = Stage::Signers;
             return;
         };
-        let Some(expected_public_key) = deletion_key(target) else {
+        let Some(expected_public_key) = deletion_key(&pending.target) else {
             self.reject_signer_deletion();
             return;
         };
         let p = theme::palette(ui);
-        let title = format!("Delete signer “{}”?", target.name);
+        let title = format!("Delete signer “{}”?", pending.target.name);
         let body = format!(
             "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
         );
@@ -760,16 +762,16 @@ impl WalletApp {
             &title,
             &body,
             |ui| {
-                ui.checkbox(confirmed, check_label);
-                theme::destructive_buttons(ui, "Cancel", "Delete", focused && *confirmed)
+                ui.checkbox(&mut pending.confirmed, check_label);
+                theme::destructive_buttons(ui, "Cancel", "Delete", focused && pending.confirmed)
             },
         );
-        if clicks.cancelled(ui) {
+        if clicks.cancelled(ui, &mut pending.cancel_press) {
             self.signer_view.deletion = None;
             self.stage = Stage::Signers;
         } else if clicks.default
             && focused
-            && *confirmed
+            && pending.confirmed
             && let Some(PendingDeletion { target, .. }) = self.signer_view.deletion.take()
         {
             self.stage = Stage::Signers;
@@ -830,6 +832,7 @@ mod tests {
             app.signer_view.deletion = Some(PendingDeletion {
                 target: app.signers.remove(0),
                 confirmed: true,
+                cancel_press: None,
             });
             test_ui::panel(&ctx, test_ui::screen(560., 560.), |ui| {
                 app.show_delete_signer(ui, true);

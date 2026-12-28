@@ -437,7 +437,7 @@ impl TabOrder {
                 ui.memory(|m| stops.iter().position(|s| m.has_focus(s.id())))
                     .and_then(|i| isize::try_from(i).ok())
             });
-        let click = submit.and_then(|rect| theme::primary_click(ui, rect));
+        let click = submit.and_then(|rect| theme::primary_click(ui, rect, None));
         let mut submitted = None;
         if start > 0 {
             current = Some(end);

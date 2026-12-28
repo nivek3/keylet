@@ -28,16 +28,10 @@ const { helper, log } = helperFixture(`
 import { appendFileSync, writeSync } from 'node:fs';
 import { createECDH, createPrivateKey, createPublicKey } from 'node:crypto';
 import { createInterface } from 'node:readline';
-appendFileSync(process.argv[1] + '.starts', process.pid + '\\n');
-const ttl = Number(process.argv[3]) * 1000;
-let deadline = 0;
+appendFileSync(process.argv[1] + '.starts', JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }) + '\\n');
 for await (const input of createInterface({ input: process.stdin })) {
 const request = JSON.parse(input);
 appendFileSync(process.argv[1] + '.calls', process.pid + ' ' + request.name + '\\n');
-if (!deadline || Date.now() >= deadline) {
-  appendFileSync(process.argv[1] + '.auth', request.name + '\\n');
-  deadline = Date.now() + ttl;
-}
 if (Object.keys(request).sort().join(',') !== 'curve,name,path' || typeof request.path !== 'string') {
   process.stderr.write('INVALID_INPUT\\n'); process.exit(1);
 }
@@ -195,22 +189,34 @@ test('Rust authentication waits leave Node timers and filesystem workers respons
   for (const key of keys) assert.deepEqual(key, keys[0]);
 });
 
-test('authTTL reuses only authentication, expires, and supports zero', macOnly, async () => {
-  const selection = { ...options('ttl-session'), authTTL: 1 };
-  const auths = () => log('auth').filter((line) => line === selection.name).length;
-  const one = await getKeyPair(selection);
-  const two = await getKeyPair(selection);
-  assert.deepEqual(one, two);
-  assertCalls('ttl-session', 2);
-  assert.equal(auths(), 1);
-  await new Promise((resolve) => setTimeout(resolve, 1100));
-  await getKeyPair(selection);
-  assert.equal(auths(), 2);
-  await getKeyPair({ ...selection, authTTL: 0 });
-  await getKeyPair({ ...selection, authTTL: 0 });
-  assert.equal(auths(), 4);
-  for (const authTTL of [5400, 86400, Number.MAX_SAFE_INTEGER]) {
-    const result = await getKeyPair({ ...selection, authTTL });
-    assert.deepEqual(result, one);
+test('authTTL is forwarded exactly and every read uses the same helper until it changes', macOnly, async () => {
+  const selection = options('ttl-session');
+  // Start with an explicit TTL because earlier tests may have left a default helper running.
+  for (const [overrides, seconds] of [
+    [{ authTTL: 1 }, '1'],
+    [{ authTTL: 0 }, '0'],
+    [{}, '18446744073709551615'], // Follow the app (u64::MAX).
+    [{ authTTL: 5400 }, '5400'],
+    [{ authTTL: 86400 }, '86400'],
+    [{ authTTL: Number.MAX_SAFE_INTEGER }, '9007199254740991'],
+    [{ authTTL: 1 }, '1'],
+  ] as const) {
+    const request = { ...selection, ...overrides };
+    const startCount = log('starts').length;
+    const callCount = log('calls').length;
+    const first = await getKeyPair(request);
+    const starts = log('starts');
+    assert.equal(starts.length, startCount + 1, `expected a new helper for --bridge ${seconds}`);
+    const { pid, argv } = JSON.parse(starts[startCount]);
+    assert.deepEqual(argv, ['--bridge', seconds]);
+    const call = `${pid} ${selection.name}`;
+    assert.deepEqual(log('calls').slice(callCount), [call]);
+    const wallet = new Wallet6(first.privateKey);
+    assert.equal(wallet.address.toLowerCase(), address);
+    assert.equal(first.publicKey, wallet.signingKey.compressedPublicKey);
+
+    assert.deepEqual(await getKeyPair(request), first);
+    assert.deepEqual(log('starts'), starts);
+    assert.deepEqual(log('calls').slice(callCount), [call, call]);
   }
 });

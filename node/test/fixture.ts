@@ -10,7 +10,7 @@ export function helperFixture(source: string) {
   after(() => rmSync(folder, { recursive: true, force: true }));
   const helper = join(folder, 'helper.mjs');
   writeFileSync(helper, `#!${process.execPath}\n${source}`, { mode: 0o700 });
-  function log(kind: 'starts' | 'calls' | 'auth') {
+  function log(kind: 'starts' | 'calls') {
     const file = `${helper}.${kind}`;
     return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
   }

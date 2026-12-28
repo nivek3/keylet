@@ -5,6 +5,7 @@ import { stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { getKeyPair as publicGetKeyPair } from 'keylet';
 import { privateKeyToAccount } from 'viem/accounts';
 import { Wallet as Wallet5, utils } from 'ethers-v5';
 import { Wallet as Wallet6, HDNodeWallet, verifyMessage } from 'ethers-v6';
@@ -107,6 +108,55 @@ test('index selects a different key pair from the same wallet', macOnly, async (
   assert.deepEqual(third, explicit);
   assert.notEqual(third.publicKey, second.publicKey);
   assertCalls('index-pairs', 4);
+});
+
+test('getKeyPair forwards a class-selected account and zero authTTL', macOnly, async (t) => {
+  t.mock.method(require('../dist/keylet.node'), 'getKeyPair', getKeyPair);
+  let reads = 0;
+  class Selection {
+    name = 'class-account';
+    curve = 'secp256k1' as const;
+    get index() { reads++; return 2; }
+    get authTTL() { return 0; }
+  }
+  const pair = await publicGetKeyPair(new Selection());
+  assert.equal(new Wallet6(pair.privateKey).address.toLowerCase(), thirdAddress);
+  assert.equal(reads, 1);
+  assert.deepEqual(JSON.parse(log('starts').at(-1)!).argv, ['--bridge', '0']);
+});
+
+test('getKeyPair reads a non-enumerable explicit path and follows the app when authTTL is omitted', macOnly, async (t) => {
+  t.mock.method(require('../dist/keylet.node'), 'getKeyPair', getKeyPair);
+  const selection = Object.defineProperties(options('hidden-account'), {
+    name: { enumerable: false },
+    curve: { get() { return 'secp256k1'; }, enumerable: false },
+    path: { value: "m/44'/60'/0'/0/1", enumerable: false },
+  });
+  const pair = await publicGetKeyPair(selection);
+  assert.equal(new Wallet6(pair.privateKey).address.toLowerCase(), secondAddress);
+  assert.deepEqual(JSON.parse(log('starts').at(-1)!).argv, ['--bridge', '18446744073709551615']);
+});
+
+test('getKeyPair rejects hidden conflicts and inherited extras before contacting a helper', macOnly, async (t) => {
+  t.mock.method(require('../dist/keylet.node'), 'getKeyPair', getKeyPair);
+  const before = log('starts');
+  const selection = options('invalid-fields');
+  for (const invalid of [
+    Object.defineProperty({ ...selection }, 'index', { value: 0 }),
+    Object.defineProperty({ ...selection }, 'authTTL', { value: -1 }),
+    Object.assign(Object.create({ extra: true }), selection),
+    Object.assign([], selection),
+  ]) {
+    await assert.rejects(publicGetKeyPair(invalid), { message: 'Invalid wallet selection' });
+  }
+  const error = Object.assign(new TypeError('caller'), { code: 'InvalidArg' });
+  const inherited = Object.assign(Object.create({ get extra() { throw error; } }), selection);
+  const hidden = Object.defineProperty(selection, 'path', { enumerable: false, get() { throw error; } });
+  for (const throwing of [hidden, inherited]) {
+    await assert.rejects(publicGetKeyPair(throwing), (e) => e === error);
+  }
+  assert.deepEqual(log('starts'), before);
+  assertCalls('invalid-fields', 0);
 });
 
 test('failures end the session; only explicit subsequent calls retry', macOnly, async () => {

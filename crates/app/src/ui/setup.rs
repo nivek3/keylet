@@ -69,7 +69,7 @@ pub(super) fn saved_message(indexed: bool, output: Result<()>) -> String {
 pub(super) fn discard_wallet_dialog(
     ctx: &egui::Context,
     setup: WalletSetup,
-    press: &mut Option<egui::Pos2>,
+    buttons: &mut theme::ConfirmationButtons,
 ) -> Option<theme::Confirmation> {
     confirm_discard(
         ctx,
@@ -80,7 +80,7 @@ pub(super) fn discard_wallet_dialog(
         },
         "The details you entered for this wallet won\u{2019}t be kept.",
         "Discard",
-        press,
+        buttons,
     )
 }
 
@@ -90,7 +90,7 @@ fn confirm_discard(
     title: &str,
     body: &str,
     confirm: &str,
-    press: &mut Option<egui::Pos2>,
+    buttons: &mut theme::ConfirmationButtons,
 ) -> Option<theme::Confirmation> {
     let response = egui::Modal::new(Id::new(title))
         .frame(
@@ -113,7 +113,7 @@ fn confirm_discard(
                 },
                 title,
                 body,
-                |ui| theme::confirmation_buttons(ui, "Keep editing", confirm, true, press),
+                |ui| buttons.show(ui, "Keep editing", confirm, true),
             )
         });
     // Escape takes precedence even if a button release arrives in this pass.
@@ -386,7 +386,7 @@ impl WalletApp {
                 "Shorten seed phrase?",
                 &body,
                 "Remove words",
-                &mut removal.button_press,
+                &mut removal.buttons,
             ) {
                 self.import
                     .finish_removal(action == theme::Confirmation::Confirm);

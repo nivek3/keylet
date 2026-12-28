@@ -7,7 +7,7 @@ const DELETE_INDEX_WARNING: &str = "A wallet was deleted from Keychain, but the 
 
 pub(super) struct WalletDeletion {
     pub(super) plan: DeletePlan,
-    pub(super) button_press: Option<egui::Pos2>,
+    pub(super) buttons: theme::ConfirmationButtons,
 }
 
 impl Session {
@@ -15,11 +15,12 @@ impl Session {
         self,
         ui: &mut egui::Ui,
         enabled: bool,
-        press: &mut Option<egui::Pos2>,
+        buttons: &mut theme::ConfirmationButtons,
     ) -> Option<theme::Confirmation> {
         // The browser handles Back after rendering. Don't start authentication
         // first if Escape is still pending after the search field ran.
-        theme::confirmation_buttons(ui, "Cancel", "Delete", enabled, press)
+        buttons
+            .show(ui, "Cancel", "Delete", enabled)
             .filter(|_| !self.escape_back(ui.ctx()))
     }
 }
@@ -72,7 +73,7 @@ impl WalletDeletion {
                     &mut confirmed,
                     "I have an offline backup and understand deletion is permanent.",
                 );
-                session.delete_buttons(ui, focused && confirmed, &mut self.button_press)
+                session.delete_buttons(ui, focused && confirmed, &mut self.buttons)
             },
         );
         plan.confirmed = confirmed;
@@ -93,7 +94,7 @@ impl WalletApp {
             }
             Some(theme::Confirmation::Cancel) => self.return_to_wallets(),
             Some(theme::Confirmation::Confirm) if focused && prompt.plan.confirmed => {
-                prompt.button_press = None;
+                prompt.buttons = theme::ConfirmationButtons::default();
                 self.finish_delete(ctx);
             }
             _ => {}
@@ -171,7 +172,7 @@ mod tests {
         let screen = || test_ui::screen(540., 400.);
         let mut prompt = WalletDeletion {
             plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
-            button_press: None,
+            buttons: theme::ConfirmationButtons::default(),
         };
         // Observe the prompt's decision without invoking the deletion handler.
         let mut render = |input, session, expected| {

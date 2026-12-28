@@ -51,6 +51,41 @@ fn discard_requires_a_click_and_keep_editing_wins_across_frames() {
 }
 
 #[test]
+fn reopening_discard_ignores_clicks_from_before_it_appeared() {
+    for split in [true, false] {
+        let mut app = import_phrase::import_details(Curve::Secp256k1);
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(920., 640.);
+        let draw = |app: &mut WalletApp, input| app_frame(app, &ctx, input);
+        app.request_navigation(PendingNavigation::AddWallet);
+        draw(&mut app, screen());
+        let prompt = draw(&mut app, screen());
+        let mut keep = screen();
+        test_ui::click(
+            &mut keep,
+            test_ui::text_rect(&prompt, "Keep editing").center(),
+        );
+        draw(&mut app, keep);
+        assert!(app.pending_navigation.is_none());
+        let discard = test_ui::text_rect(&prompt, "Discard").center();
+        let mut reopen = screen();
+        test_ui::click(&mut reopen, discard);
+        let mut next = screen();
+        if split {
+            next.events.push(reopen.events.pop().unwrap());
+        }
+        reopen.events.push(shortcut(egui::Key::N));
+        draw(&mut app, reopen);
+        draw(&mut app, next);
+        assert_eq!(app.stage, Stage::Details);
+        let mut confirm = screen();
+        test_ui::click(&mut confirm, discard);
+        draw(&mut app, confirm);
+        assert_eq!(app.stage, Stage::Welcome);
+    }
+}
+
+#[test]
 fn releasing_discard_after_escape_cannot_confirm_the_next_destination() {
     let mut app = import_phrase::import_details(Curve::Secp256k1);
     let ctx = test_ui::context();

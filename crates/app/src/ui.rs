@@ -187,7 +187,7 @@ struct WalletApp {
     copied: Option<&'static str>,
     status_toast: Option<(String, Instant)>,
     pending_navigation: Option<PendingNavigation>,
-    discard_press: Option<egui::Pos2>,
+    discard_buttons: theme::ConfirmationButtons,
     deletion: Option<delete::WalletDeletion>,
     cli_result: Rc<Cell<Option<Result<()>>>>,
 }
@@ -255,7 +255,7 @@ impl WalletApp {
             copied: None,
             status_toast: None,
             pending_navigation: None,
-            discard_press: None,
+            discard_buttons: theme::ConfirmationButtons::default(),
             deletion: None,
             cli_result: Rc::default(),
         }
@@ -332,7 +332,7 @@ impl WalletApp {
         self.backup_visible_until = None;
         self.pending = None;
         self.pending_navigation = None;
-        self.discard_press = None;
+        self.discard_buttons = theme::ConfirmationButtons::default();
         self.deletion = None;
     }
 
@@ -530,7 +530,7 @@ impl WalletApp {
             Ok(plan) => {
                 self.deletion = Some(delete::WalletDeletion {
                     plan,
-                    button_press: None,
+                    buttons: theme::ConfirmationButtons::default(),
                 });
                 self.message.clear();
                 self.stage = Stage::Delete;
@@ -758,9 +758,9 @@ impl eframe::App for WalletApp {
                 }
             });
         if self.pending_navigation.is_some()
-            && let Some(action) = discard_wallet_dialog(ctx, self.setup, &mut self.discard_press)
+            && let Some(action) = discard_wallet_dialog(ctx, self.setup, &mut self.discard_buttons)
         {
-            self.discard_press = None;
+            self.discard_buttons = theme::ConfirmationButtons::default();
             if let Some(target) = self.pending_navigation.take()
                 && action == theme::Confirmation::Confirm
             {
@@ -1062,14 +1062,15 @@ mod tests {
             let ctx = test_ui::context();
             ctx.style_mut(|style| style.animation_time = 0.0);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
-            let render = || {
+            let mut buttons = theme::ConfirmationButtons::default();
+            let mut render = || {
                 ctx.run(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
                     },
                     |ctx| {
-                        discard_wallet_dialog(ctx, setup, &mut None);
+                        discard_wallet_dialog(ctx, setup, &mut buttons);
                     },
                 )
             };

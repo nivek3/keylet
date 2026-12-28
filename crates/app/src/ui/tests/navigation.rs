@@ -459,26 +459,56 @@ fn command_line_import_names_the_wallet_above_the_secret_fields() {
 }
 
 #[test]
-fn leaving_signer_deletion_returns_to_signers() {
-    use crate::model::record::{Identity, Policy, Source, State};
-    let mut app = test_app();
-    app.stage = Stage::Signers;
-    app.signers.push(SignerSummary {
-        name: "demo".into(),
-        curve: Some(Curve::Ed25519),
-        public_key: Some(format!("0x{}", "11".repeat(32))),
-        state: State::Verified(Identity {
-            instance: [1; 16],
-            policy: Policy::SignOnly,
-            source: Source::Random,
-        }),
-        ..Default::default()
-    });
-    let ctx = test_ui::context();
-    click_signer_action(&mut app, &ctx, "Delete Signer…");
-    assert_eq!(app.stage, Stage::DeleteSigner);
-    click_back(&mut app, &ctx);
-    assert_eq!(app.stage, Stage::Signers);
+fn signer_deletion_discards_the_checked_prompt_on_exit() {
+    use egui::accesskit::Toggled;
+    let screen = || test_ui::screen(920., 640.);
+    let checkbox = "I have verified the public key and understand deletion is permanent.";
+    let checked = |out: &egui::FullOutput| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(checkbox))
+            .unwrap();
+        node.toggled().unwrap()
+    };
+    for via in [Some(Back::Toolbar), Some(Back::Escape), None] {
+        let mut app = test_app();
+        app.signers = vec![
+            signer_fixture("alpha", 1, Some(Policy::SignOnly)),
+            signer_fixture("bot", 2, Some(Policy::SignOnly)),
+        ];
+        app.stage = Stage::Signers;
+        let ctx = test_ui::context();
+        ctx.enable_accesskit();
+        click_signer_action(&mut app, &ctx, "Delete Signer…");
+        let prompt = browser(&mut app, &ctx, screen());
+        test_ui::text_rect(&prompt, "Delete signer “alpha”?");
+        let mut check = screen();
+        test_ui::click(&mut check, test_ui::text_rect(&prompt, checkbox).center());
+        let prompt = browser(&mut app, &ctx, check);
+        assert_eq!(checked(&prompt), Toggled::True);
+
+        let mut exit = screen();
+        match via {
+            Some(Back::Toolbar) => test_ui::click(&mut exit, BACK),
+            Some(Back::Escape) => test_ui::press(&mut exit, egui::Key::Escape),
+            None => test_ui::click(&mut exit, test_ui::text_rect(&prompt, "Cancel").center()),
+        }
+        browser(&mut app, &ctx, exit);
+        assert_eq!(app.stage, Stage::Signers);
+
+        // Re-entering without a new request must not resurrect the old prompt.
+        app.stage = Stage::DeleteSigner;
+        browser(&mut app, &ctx, screen());
+        assert_eq!(app.stage, Stage::Signers);
+
+        app.select_signer("bot".into());
+        click_signer_action(&mut app, &ctx, "Delete Signer…");
+        let prompt = browser(&mut app, &ctx, screen());
+        test_ui::text_rect(&prompt, "Delete signer “bot”?");
+        assert_eq!(checked(&prompt), Toggled::False);
+    }
 }
 
 fn signer_frame(app: &mut WalletApp, ctx: &egui::Context, events: Vec<Event>) -> egui::FullOutput {

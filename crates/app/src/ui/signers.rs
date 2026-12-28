@@ -57,6 +57,19 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
     Ok((key, ImportPreview::Valid { label, value }))
 }
 
+struct PendingDeletion {
+    target: SignerSummary,
+    confirmed: bool,
+    button_press: Option<egui::Pos2>,
+}
+
+fn deletion_key(target: &SignerSummary) -> Option<&str> {
+    target
+        .public_key
+        .as_deref()
+        .filter(|_| matches!(target.state, State::Verified(_)))
+}
+
 pub(super) struct SignerView {
     pub(super) mode: NewSignerMode,
     pub(super) name: PublicInput,
@@ -68,8 +81,7 @@ pub(super) struct SignerView {
     private_key: Zeroizing<SecretInput>,
     preview: Option<ImportPreview>,
     pub(super) exportable: bool,
-    pub(super) delete_target: Option<SignerSummary>,
-    pub(super) delete_confirmed: bool,
+    deletion: Option<PendingDeletion>,
 }
 
 impl Default for SignerView {
@@ -85,14 +97,18 @@ impl Default for SignerView {
             edits: EditorInput::default(),
             private_key: Zeroizing::default(),
             exportable: false,
-            delete_target: None,
-            delete_confirmed: false,
+            deletion: None,
         }
     }
 }
 
 impl SignerView {
-    pub(super) fn clear_import(&mut self) {
+    pub(super) fn wipe_draft(&mut self) {
+        self.deletion = None;
+        self.clear_import();
+    }
+
+    fn clear_import(&mut self) {
         self.edits.discard(egui::Id::new(IMPORT_ID));
         self.private_key.zeroize();
         self.import_changed();
@@ -417,15 +433,16 @@ impl WalletApp {
                 ));
                 ui.ctx().request_repaint();
             }
-            DetailAction::Delete if verified && entry.public_key.is_some() => {
-                self.signer_view.delete_target = Some(entry);
-                self.signer_view.delete_confirmed = false;
+            DetailAction::Delete if deletion_key(&entry).is_some() => {
+                self.signer_view.deletion = Some(PendingDeletion {
+                    target: entry,
+                    confirmed: false,
+                    button_press: None,
+                });
                 self.message.clear();
                 self.stage = Stage::DeleteSigner;
             }
-            DetailAction::Delete => {
-                self.message = "Verify this signer from Keychain before deleting so its public key can be confirmed.".into();
-            }
+            DetailAction::Delete => self.reject_signer_deletion(),
         }
     }
 
@@ -716,43 +733,53 @@ impl WalletApp {
         }
     }
 
+    fn reject_signer_deletion(&mut self) {
+        self.signer_view.deletion = None;
+        self.message =
+            "Verify this signer from Keychain before deleting so its public key can be confirmed."
+                .into();
+        self.stage = Stage::Signers;
+    }
+
     pub(super) fn show_delete_signer(&mut self, ui: &mut egui::Ui, focused: bool) {
-        let Some(target) = self.signer_view.delete_target.clone() else {
+        let Some(pending) = &mut self.signer_view.deletion else {
             self.stage = Stage::Signers;
             return;
         };
-        let Some(expected_public_key) = target
-            .public_key
-            .as_ref()
-            .filter(|_| matches!(target.state, State::Verified(_)))
-        else {
-            self.signer_view.delete_target = None;
-            self.signer_view.delete_confirmed = false;
-            self.message = "Verify this signer from Keychain before deleting so its public key can be confirmed.".into();
-            self.stage = Stage::Signers;
+        let Some(expected_public_key) = deletion_key(&pending.target) else {
+            self.reject_signer_deletion();
             return;
         };
         let p = theme::palette(ui);
-        let title = format!("Delete signer “{}”?", target.name);
+        let title = format!("Delete signer “{}”?", pending.target.name);
         let body = format!(
             "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
         );
         let check_label = "I have verified the public key and understand deletion is permanent.";
-        let clicks = theme::alert(
+        let Some(action) = theme::alert(
             ui,
             |ui| theme::signer_alert_icon(ui, Some(p.danger)),
             &title,
             &body,
             |ui| {
-                ui.checkbox(&mut self.signer_view.delete_confirmed, check_label);
-                let ready = focused && self.signer_view.delete_confirmed;
-                theme::destructive_buttons(ui, "Cancel", "Delete", ready)
+                ui.checkbox(&mut pending.confirmed, check_label);
+                theme::signer_delete_buttons(
+                    ui,
+                    focused && pending.confirmed,
+                    &mut pending.button_press,
+                )
             },
-        );
-        if clicks.secondary {
-            self.signer_view.delete_target = None;
+        ) else {
+            return;
+        };
+        if action == theme::DeleteAction::Cancel {
+            self.signer_view.deletion = None;
             self.stage = Stage::Signers;
-        } else if clicks.default && focused && self.signer_view.delete_confirmed {
+        } else if focused
+            && pending.confirmed
+            && let Some(PendingDeletion { target, .. }) = self.signer_view.deletion.take()
+        {
+            self.stage = Stage::Signers;
             self.prepare_authentication();
             match SignerCatalog::for_group(&self.vault.group).and_then(|catalog| {
                 catalog.remove_after(&target.name, |cached| {
@@ -762,31 +789,20 @@ impl WalletApp {
             }) {
                 Ok(updated) => {
                     self.signers.retain(|s| s.name != target.name);
-                    self.signer_view.delete_target = None;
                     self.selected_signer = self.signers.first().map(|s| s.name.clone());
                     self.message = if updated {
                         String::new()
                     } else {
                         "Signer deleted. Sync to refresh the display cache.".into()
                     };
-                    self.stage = if self.selected_signer.is_some() {
-                        Stage::Signers
-                    } else {
-                        Stage::Wallets
-                    };
+                    if self.selected_signer.is_none() {
+                        self.stage = Stage::Wallets;
+                    }
                 }
                 Err(WalletError::PublicKey) => {
-                    self.signer_view.delete_confirmed = false;
-                    self.signer_view.delete_target = None;
                     self.message = "This signer changed in Keychain and was not deleted. Verify or sync to review the updated public key before trying again.".into();
-                    self.stage = Stage::Signers;
                 }
-                Err(error) => {
-                    self.signer_view.delete_target = None;
-                    self.signer_view.delete_confirmed = false;
-                    self.stage = Stage::Signers;
-                    self.signer_error(&target, error);
-                }
+                Err(error) => self.signer_error(&target, error),
             }
         }
     }
@@ -795,6 +811,42 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signer_deletion_requires_verification_and_a_cached_key() {
+        use crate::{
+            test_ui,
+            ui::tests::{click_signer_action, signer_fixture, test_app},
+        };
+
+        let mut missing_key = signer_fixture("missing", 1, Some(Policy::SignOnly));
+        missing_key.public_key = None;
+        for target in [missing_key, signer_fixture("cached", 2, None)] {
+            let ctx = test_ui::context();
+            let mut app = test_app();
+            app.stage = Stage::Signers;
+            app.signers.push(target);
+            click_signer_action(&mut app, &ctx, "Delete Signer…");
+            assert_eq!(app.stage, Stage::Signers);
+            assert!(app.signer_view.deletion.is_none());
+            assert!(app.message.contains("Verify"));
+
+            // A checked but ineligible target must also fail at render time.
+            app.stage = Stage::DeleteSigner;
+            app.message.clear();
+            app.signer_view.deletion = Some(PendingDeletion {
+                target: app.signers.remove(0),
+                confirmed: true,
+                button_press: None,
+            });
+            test_ui::panel(&ctx, test_ui::screen(560., 560.), |ui| {
+                app.show_delete_signer(ui, true);
+            });
+            assert_eq!(app.stage, Stage::Signers);
+            assert!(app.signer_view.deletion.is_none());
+            assert!(app.message.contains("Verify"));
+        }
+    }
 
     #[test]
     fn import_preview_caches_valid_and_invalid_edits_until_reset() {

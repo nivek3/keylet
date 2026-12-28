@@ -317,3 +317,34 @@ fn shift_tab_from_continue_validates_the_last_field() {
         assert_eq!(app.stage, Stage::Details);
     }
 }
+
+#[test]
+fn clicking_name_then_tabbing_away_and_back_validates_the_replacement() {
+    use egui::{Key, Modifiers};
+    for (leave, back) in [
+        (Modifiers::SHIFT, Modifiers::NONE),
+        (Modifiers::NONE, Modifiers::SHIFT),
+    ] {
+        let mut app = test_app();
+        app.start_wallet_setup(WalletSetup::Create);
+        app.name = "demo".into();
+        let ctx = test_ui::context();
+        let out = draw(&mut app, &ctx, screen());
+        let surrender = ctx.options(|o| o.input_options.surrender_focus_on);
+        let mut raw = screen();
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "demo").right_center());
+        raw.events.push(test_ui::key_event(Key::Tab, leave));
+        draw(&mut app, &ctx, raw);
+        assert_eq!(
+            ctx.options(|o| o.input_options.surrender_focus_on),
+            surrender
+        );
+        let mut raw = key_input(Key::Tab, back);
+        raw.events.extend(select_all_input().events);
+        raw.events.push(Event::Paste("x".repeat(2048)));
+        test_ui::click(&mut raw, test_ui::text_rect(&out, "Continue").center());
+        draw(&mut app, &ctx, raw);
+        assert!(app.name.complete().is_err());
+        assert_eq!(app.stage, Stage::Details);
+    }
+}

@@ -834,40 +834,46 @@ fn saving_minutes_keeps_shift_click_and_double_click_selection() {
 }
 
 #[test]
-fn shift_tab_after_a_pause_cannot_save_the_previous_duration() {
+fn tabbing_away_and_back_cannot_save_the_previous_duration() {
     use egui::{Event, Key, Modifiers};
-    for field in ["77", "88"] {
-        let store = Store::new();
-        let mut auth = AuthenticationReuse::default();
-        auth.open(&store);
-        let ctx = test_ui::context();
-        let draw = minute_form(&ctx, &store);
-        let out = draw(&mut auth, vec![]);
-        let mut raw = test_ui::screen(460., 440.);
-        test_ui::click(&mut raw, test_ui::text_rect(&out, field).center());
-        draw(&mut auth, std::mem::take(&mut raw.events));
-        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
-        draw(
-            &mut auth,
-            vec![
+    for (leave, back, pause) in [
+        (Modifiers::NONE, Modifiers::SHIFT, true),
+        (Modifiers::NONE, Modifiers::SHIFT, false),
+        (Modifiers::SHIFT, Modifiers::NONE, false),
+    ] {
+        for field in ["77", "88"] {
+            let store = Store::new();
+            let mut auth = AuthenticationReuse::default();
+            auth.open(&store);
+            let ctx = test_ui::context();
+            let draw = minute_form(&ctx, &store);
+            let out = draw(&mut auth, vec![]);
+            let mut raw = test_ui::screen(460., 440.);
+            test_ui::click(&mut raw, test_ui::text_rect(&out, field).center());
+            draw(&mut auth, std::mem::take(&mut raw.events));
+            let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
+            raw.events.extend([
                 select(),
                 Event::Text("15".into()),
-                test_ui::key_event(Key::Tab, Modifiers::NONE),
-            ],
-        );
-        for _ in 0..4 {
-            draw(&mut auth, vec![]);
+                test_ui::key_event(Key::Tab, leave),
+            ]);
+            if pause {
+                draw(&mut auth, std::mem::take(&mut raw.events));
+                for _ in 0..4 {
+                    draw(&mut auth, vec![]);
+                }
+            }
+            raw.events.extend([
+                test_ui::key_event(Key::Tab, back),
+                select(),
+                Event::Paste("x".repeat(2048)),
+            ]);
+            test_ui::press(&mut raw, Key::Backspace);
+            test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
+            test_ui::padded_panel(&ctx, raw, 16, |ui| {
+                assert!(matches!(auth.show(ui, &store), Some(Err(_))));
+            });
+            assert!(store.writes.borrow().is_empty());
         }
-        raw.events.extend([
-            test_ui::key_event(Key::Tab, Modifiers::SHIFT),
-            select(),
-            Event::Paste("x".repeat(2048)),
-        ]);
-        test_ui::press(&mut raw, Key::Backspace);
-        test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
-        test_ui::padded_panel(&ctx, raw, 16, |ui| {
-            assert!(matches!(auth.show(ui, &store), Some(Err(_))));
-        });
-        assert!(store.writes.borrow().is_empty());
     }
 }

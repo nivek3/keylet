@@ -21,16 +21,67 @@ struct Presentation {
     galley: std::sync::Arc<egui::Galley>,
     origin: egui::Pos2,
     rect: egui::Rect,
-    action: Option<egui::Id>,
-    tabbed_out: bool,
+    neighbor: Option<Neighbor>,
 }
 
-// egui resolves forward Tab as later widgets render. Capture only the
-// resulting widget id, before another focus request can replace it.
+// At most one adjacent control can hold focus. Its id is unknown
+// until egui finishes the move.
+#[derive(Clone, Copy)]
+struct Neighbor {
+    direction: FocusDirection,
+    id: Option<egui::Id>,
+}
+
+impl Neighbor {
+    fn focused(self, ui: &Ui, source: egui::Id) -> Option<Self> {
+        let id = self.id.or_else(|| {
+            ui.ctx()
+                .with_plugin(|target: &mut TabTarget| target.focused)
+                .flatten()
+        })?;
+        (id != source && ui.memory(|m| m.has_focus(id))).then_some(Self {
+            id: Some(id),
+            ..self
+        })
+    }
+
+    fn at(self, direction: FocusDirection) -> Option<egui::Id> {
+        self.id.filter(|_| self.direction == direction)
+    }
+}
+
+// egui resolves forward Tab as later widgets render. Shift+Tab takes
+// effect at the start of the following pass, before any widgets render.
 #[derive(Default)]
 struct TabTarget {
-    pending: bool,
+    pending: Option<FocusDirection>,
+    surrender: Option<egui::SurrenderFocusOn>,
     focused: Option<egui::Id>,
+}
+
+impl TabTarget {
+    fn observe(ui: &Ui, direction: FocusDirection) -> Neighbor {
+        let observer = ui.ctx().plugin_or_default::<Self>();
+        let mut observer = observer.lock();
+        observer.pending = Some(direction);
+        // A click before Tab must not surrender focus again when the next
+        // control renders. The original option is restored at end of pass.
+        if direction == FocusDirection::Next
+            && ui.input(|i| i.pointer.primary_pressed())
+            && observer.surrender.is_none()
+        {
+            observer.surrender = Some(ui.ctx().options_mut(|o| {
+                std::mem::replace(
+                    &mut o.input_options.surrender_focus_on,
+                    egui::SurrenderFocusOn::Never,
+                )
+            }));
+        }
+        Neighbor {
+            direction,
+            id: None,
+        }
+    }
 }
 
 impl egui::Plugin for TabTarget {
@@ -38,8 +89,17 @@ impl egui::Plugin for TabTarget {
         "Public input Tab target"
     }
 
+    fn on_begin_pass(&mut self, ctx: &egui::Context) {
+        if self.pending.take() == Some(FocusDirection::Previous) {
+            self.focused = ctx.memory(|m| m.focused().filter(|&id| !m.had_focus_last_frame(id)));
+        }
+    }
+
     fn on_end_pass(&mut self, ctx: &egui::Context) {
-        self.focused = if std::mem::take(&mut self.pending) {
+        if let Some(saved) = self.surrender.take() {
+            ctx.options_mut(|o| o.input_options.surrender_focus_on = saved);
+        }
+        self.focused = if self.pending == Some(FocusDirection::Next) {
             ctx.memory(egui::Memory::focused)
         } else {
             None
@@ -94,18 +154,8 @@ impl PublicInput {
         if !tabs.is_empty() {
             return self.ordered(ui, id, tabs);
         }
-        // Only a continuous visit to the control after this field can
-        // Shift+Tab back. A new draft, a click or another focus invalidates it.
-        if last.tabbed_out {
-            last.action = ui
-                .ctx()
-                .with_plugin(|target: &mut TabTarget| target.focused)
-                .flatten();
-        }
-        last.action = last.action.filter(|&other| {
-            other != id && ui.memory(|m| m.had_focus_last_frame(other) && m.has_focus(other))
-        });
-        let action = last.action;
+        last.neighbor = last.neighbor.and_then(|neighbor| neighbor.focused(ui, id));
+        let neighbor = last.neighbor;
         let local = TabOrder::resolve(ui, [self]);
         let response = local.draw(
             ui,
@@ -113,11 +163,12 @@ impl PublicInput {
             |_, response| response,
         );
         if let Some(last) = self.last_shown.as_mut() {
-            last.action = action;
-            last.tabbed_out = local.destination == Some((id, FocusDirection::Next));
-            if last.tabbed_out {
-                ui.ctx().plugin_or_default::<TabTarget>().lock().pending = true;
-            }
+            last.neighbor = match local.destination {
+                Some((source, direction)) if source == id && direction != FocusDirection::None => {
+                    Some(TabTarget::observe(ui, direction))
+                }
+                _ => neighbor,
+            };
         }
         response
     }
@@ -148,8 +199,7 @@ impl PublicInput {
             galley: output.galley,
             origin: output.galley_pos,
             rect: output.response.interact_rect,
-            action: None,
-            tabbed_out: false,
+            neighbor: None,
         });
         // egui only locks arrows after a full frame of focus. A selection
         // just after a click must not also move focus to another field.
@@ -233,22 +283,28 @@ impl TabOrder {
                 .as_ref()
                 .filter(|last| last.pass + 1 == pass)
         });
-        // Include the control immediately after the last field.
-        let field_id = |index: usize| {
-            if index == N {
-                shown.last().copied().flatten()?.action
+        // Slots 1..=N are the editors. Their immediate neighbors need
+        // no id to recognize a pair of opposite Tabs within one pass.
+        let editor = |slot: usize| shown.get(slot.checked_sub(1)?)?.map(|last| last.id);
+        let neighbor = |field: Option<&Presentation>, direction| field?.neighbor?.at(direction);
+        let control = |slot: usize| {
+            if slot == 0 {
+                neighbor(*shown.first()?, FocusDirection::Previous)
+            } else if slot == N + 1 {
+                neighbor(*shown.last()?, FocusDirection::Next)
             } else {
-                shown.get(index)?.map(|last| last.id)
+                editor(slot)
             }
         };
         let mut current =
-            ui.memory(|m| (0..=N).find(|&i| field_id(i).is_some_and(|id| m.has_focus(id))));
+            ui.memory(|m| (0..=N + 1).find(|&i| control(i).is_some_and(|id| m.has_focus(id))));
         ui.input(|input| {
             for (index, event) in input.events.iter().enumerate() {
                 if let Some(click) = press(event) {
                     current = shown
                         .iter()
-                        .position(|last| last.is_some_and(|last| last.rect.contains(click.pos)));
+                        .position(|last| last.is_some_and(|last| last.rect.contains(click.pos)))
+                        .map(|i| i + 1);
                     order.destination = None;
                 } else if let Event::Key {
                     key: Key::Tab,
@@ -257,16 +313,30 @@ impl TabOrder {
                     ..
                 } = event
                     && let Some(i) = current
-                    && let Some(source) = field_id(i)
                 {
-                    current = i.checked_add_signed(if modifiers.shift { -1 } else { 1 });
-                    let target = current.and_then(|i| shown.get(i)?.map(|last| last.id));
+                    current = i
+                        .checked_add_signed(if modifiers.shift { -1 } else { 1 })
+                        .filter(|&i| i <= N + 1);
+                    let target = current.and_then(editor);
+                    let destination = if let Some(target) = target {
+                        (target, FocusDirection::None)
+                    } else if let Some(source) = control(i) {
+                        (
+                            source,
+                            if modifiers.shift {
+                                FocusDirection::Previous
+                            } else {
+                                FocusDirection::Next
+                            },
+                        )
+                    } else {
+                        continue;
+                    };
                     order.steps.push(Tab { index, target });
-                    order.destination = Some(match target {
-                        Some(id) => (id, FocusDirection::None),
-                        None if modifiers.shift => (source, FocusDirection::Previous),
-                        None => (source, FocusDirection::Next),
-                    });
+                    order.destination = Some(destination);
+                } else if current.is_some_and(|i| control(i).is_none()) && is_edit(event) {
+                    // An intervening edit ends an inferred round trip.
+                    current = None;
                 }
             }
         });
@@ -334,7 +404,10 @@ pub(crate) fn public_form<const N: usize>(
     if let Some((_, field)) = fields.last_mut()
         && let Some(last) = &mut field.last_shown
     {
-        last.action = Some(response.default_id);
+        last.neighbor = Some(Neighbor {
+            direction: FocusDirection::Next,
+            id: Some(response.default_id),
+        });
     }
     response
 }
@@ -401,6 +474,18 @@ fn press(event: &Event) -> Option<Click> {
         }),
         _ => None,
     }
+}
+
+fn is_edit(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::Copy
+            | Event::Ime(egui::ImeEvent::Commit(_))
+            | Event::Key { pressed: true, .. }
+    )
 }
 
 struct Segment {
@@ -474,12 +559,7 @@ fn segments(
                 },
                 None,
             ),
-            Event::Text(_)
-            | Event::Paste(_)
-            | Event::Cut
-            | Event::Copy
-            | Event::Ime(egui::ImeEvent::Commit(_))
-            | Event::Key { pressed: true, .. } => {
+            event if is_edit(event) => {
                 editing = true;
                 continue;
             }

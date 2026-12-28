@@ -1277,23 +1277,26 @@ pub fn signer_delete_buttons(
     );
     let cancel = cancel?;
     let previous = press.take();
-    // A release and the next click can share a frame. Carry a held press
-    // only while egui considers it a potential click on one of these buttons.
-    if let Some(held) = [&cancel, &delete]
-        .into_iter()
-        .find(|b| b.enabled() && b.is_pointer_button_down_on())
-    {
-        *press = ui.input(|input| {
+    // Any earlier release in the frame clears the button's down flag.
+    // Use the final press origin while egui still considers it a click.
+    *press = ui
+        .input(|input| {
             let pointer = &input.pointer;
             pointer.press_origin().filter(|&pos| {
                 (pointer.primary_pressed() || previous == Some(pos))
                     && pointer.primary_down()
                     && pointer.has_pointer()
                     && pointer.could_any_button_be_click()
-                    && held.interact_rect.contains(pos)
+                    && [&cancel, &delete]
+                        .iter()
+                        .any(|b| b.enabled() && b.interact_rect.contains(pos))
+            })
+        })
+        .filter(|&pos| {
+            ui.memory(|m| {
+                m.is_above_modal_layer(ui.layer_id()) && m.layer_id_at(pos) == Some(ui.layer_id())
             })
         });
-    }
 
     // egui hit-tests at the final pointer position. Recover an earlier Cancel,
     // but never turn raw pointer events alone into a destructive action.
@@ -1932,7 +1935,7 @@ mod tests {
             ("Delete", Hover("Blank"), true, None),
             ("Cancel", Hover("Blank"), true, Some(Cancel)),
         ] {
-            for split in [false, true] {
+            for (split, prefix) in [(false, false), (true, false), (true, true)] {
                 let ctx = test_ui::context();
                 let screen = || test_ui::screen(400., 120.);
                 let mut press = None;
@@ -1941,7 +1944,7 @@ mod tests {
                         let action = signer_delete_buttons(ui, enabled, &mut press);
                         assert_eq!(
                             action, expected,
-                            "{first} then {next:?}, split={split}, enabled={enabled}"
+                            "{first} then {next:?}, split={split}, prefix={prefix}, enabled={enabled}"
                         );
                     })
                 };
@@ -1951,6 +1954,9 @@ mod tests {
                     _ => test_ui::text_rect(&out, label).center(),
                 };
                 let mut input = screen();
+                if prefix {
+                    test_ui::click(&mut input, pos("Blank"));
+                }
                 test_ui::click(&mut input, pos(first));
                 if split {
                     let release = input.events.pop().unwrap();

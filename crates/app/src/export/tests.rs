@@ -183,8 +183,9 @@ impl Board for FakeBoard {
     }
 }
 
-fn publish(board: &impl Board) -> Publication {
-    clipboard::publish(
+#[track_caller]
+fn live_lease(board: &FakeBoard) -> clipboard::Lease {
+    let publication = clipboard::publish(
         board,
         1,
         b"public test",
@@ -192,15 +193,17 @@ fn publish(board: &impl Board) -> Publication {
         || Ok(NOW),
         |_| Ok(()),
     )
-    .unwrap()
+    .unwrap();
+    let Publication::Live(lease) = publication else {
+        panic!("expected a live publication")
+    };
+    lease
 }
 
 #[test]
 fn cleanup_preserves_replacements_and_rejects_stale_timers() {
     let board = FakeBoard::default();
-    let Publication::Live(mut lease) = publish(&board) else {
-        panic!("publish failed")
-    };
+    let mut lease = live_lease(&board);
     assert_eq!(lease.deadline, Duration::from_secs(30));
     assert!(!lease.clean(&board, 2, Ok(())));
     assert!(!board.types.borrow().is_empty());
@@ -213,9 +216,7 @@ fn cleanup_preserves_replacements_and_rejects_stale_timers() {
 #[test]
 fn failed_cleanup_remains_a_failure_after_retry() {
     let board = FakeBoard::default();
-    let Publication::Live(mut lease) = publish(&board) else {
-        panic!("publish failed")
-    };
+    let mut lease = live_lease(&board);
     board.fail_clear.set(true);
     assert!(!lease.clean(&board, 1, Ok(())));
     board.fail_clear.set(false);
@@ -224,41 +225,57 @@ fn failed_cleanup_remains_a_failure_after_retry() {
     assert_eq!(board.writes.get(), 1);
 }
 
+// The first guard sample starts the clipboard deadline.
+const BEFORE_PREPARE: usize = 2;
+const AFTER_PREPARE: usize = 3;
+const AFTER_WRITE: usize = 4;
+
+#[track_caller]
+fn assert_stopped_at(sample: usize, bytes: &[u8], stop: Result<Duration>, expected: Error) {
+    let board = FakeBoard::default();
+    let initial = board.count();
+    let mut calls = 0;
+    let result = clipboard::publish(
+        &board,
+        1,
+        bytes,
+        Duration::from_secs(10),
+        || {
+            calls += 1;
+            if calls == sample { stop } else { Ok(NOW) }
+        },
+        |_| Ok(()),
+    );
+    let after_write = sample == AFTER_WRITE;
+    if after_write {
+        let Ok(Publication::Finished(outcome)) = result else {
+            panic!("expected completed cleanup after {expected:?}")
+        };
+        assert_eq!(outcome, Err(expected));
+    } else {
+        assert_eq!(result.err(), Some(expected), "guard {sample}");
+    }
+    let prepared = board.count() != initial;
+    assert_eq!(prepared, sample != BEFORE_PREPARE, "guard {sample}");
+    assert_eq!(
+        board.writes.get(),
+        usize::from(after_write),
+        "guard {sample}"
+    );
+    assert!(board.types.borrow().is_empty(), "guard {sample}");
+}
+
 #[test]
 fn cancellation_after_prepare_or_during_write_never_retries() {
-    for interrupt in [3, 4] {
-        let board = FakeBoard::default();
-        let mut calls = 0;
-        let result = clipboard::publish(
-            &board,
-            1,
-            b"test",
-            Duration::from_secs(10),
-            || {
-                calls += 1;
-                if calls == interrupt {
-                    Err(Error::Interrupted)
-                } else {
-                    Ok(NOW)
-                }
-            },
-            |_| Ok(()),
-        );
-        assert!(matches!(
-            result,
-            Err(Error::Interrupted) | Ok(Publication::Finished(Err(Error::Interrupted)))
-        ));
-        assert!(board.types.borrow().is_empty());
-        assert_eq!(board.writes.get(), usize::from(interrupt == 4));
+    for sample in [AFTER_PREPARE, AFTER_WRITE] {
+        assert_stopped_at(sample, b"test", Err(Error::Interrupted), Error::Interrupted);
     }
 }
 
 #[test]
 fn clearing_the_board_elsewhere_is_not_a_cleanup_failure() {
     let board = FakeBoard::default();
-    let Publication::Live(mut lease) = publish(&board) else {
-        panic!("publish failed")
-    };
+    let mut lease = live_lease(&board);
     let cleared = board.clear();
     assert!(lease.clean(&board, 1, Ok(())));
     assert_eq!(board.count(), cleared);
@@ -268,9 +285,7 @@ fn clearing_the_board_elsewhere_is_not_a_cleanup_failure() {
 #[test]
 fn unreadable_metadata_and_replayed_marker_never_authorize_cleanup() {
     let board = FakeBoard::default();
-    let Publication::Live(mut lease) = publish(&board) else {
-        panic!("publish failed")
-    };
+    let mut lease = live_lease(&board);
     board.unreadable.set(true);
     assert!(!lease.clean(&board, 1, Ok(())));
     board.unreadable.set(false);
@@ -304,34 +319,9 @@ fn export_cli_requires_one_name_and_no_output_options() {
 
 #[test]
 fn expiry_before_write_blocks_publication_and_expiry_during_write_cleans_immediately() {
-    for (sample, seconds) in [(2, 10), (3, 10), (4, 30)] {
-        let board = FakeBoard::default();
-        let mut calls = 0;
-        let result = clipboard::publish(
-            &board,
-            1,
-            b"public test",
-            Duration::from_secs(10),
-            || {
-                calls += 1;
-                Ok(if calls == sample {
-                    Duration::from_secs(seconds)
-                } else {
-                    NOW
-                })
-            },
-            |_| Ok(()),
-        );
-        if sample == 4 {
-            assert!(matches!(
-                result,
-                Ok(Publication::Finished(Err(Error::Timeout)))
-            ));
-        } else {
-            assert!(matches!(result, Err(Error::Timeout)));
-        }
-        assert_eq!(board.writes.get(), usize::from(sample == 4));
-        assert!(board.types.borrow().is_empty());
+    for (sample, seconds) in [(BEFORE_PREPARE, 10), (AFTER_PREPARE, 10), (AFTER_WRITE, 30)] {
+        let expired = Ok(Duration::from_secs(seconds));
+        assert_stopped_at(sample, b"public test", expired, Error::Timeout);
     }
 }
 

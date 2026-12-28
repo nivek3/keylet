@@ -43,6 +43,11 @@ impl AccountSelection {
     }
 }
 
+enum AccountFeedback {
+    Validation(&'static str),
+    Copy(String),
+}
+
 pub(super) struct AccountView {
     curve: Curve,
     mode: AccountsViewMode,
@@ -54,7 +59,7 @@ pub(super) struct AccountView {
     pub(super) cached: WalletSummary,
     /// The address most recently copied from this row.
     copied: Option<String>,
-    message: String,
+    feedback: Option<AccountFeedback>,
 }
 
 impl Default for AccountView {
@@ -68,12 +73,20 @@ impl Default for AccountView {
             path: ETH_DERIVATION_PATH.into(),
             cached: WalletSummary::default(),
             copied: None,
-            message: String::new(),
+            feedback: None,
         }
     }
 }
 
 impl AccountView {
+    fn message(&self) -> &str {
+        match &self.feedback {
+            Some(AccountFeedback::Validation(text)) => text,
+            Some(AccountFeedback::Copy(text)) => text,
+            None => "",
+        }
+    }
+
     pub(super) fn copied_address(&self) -> Option<&str> {
         self.copied.as_deref()
     }
@@ -150,7 +163,7 @@ impl AccountView {
                 theme::text_field(ui, &mut self.index, 96.0)
             };
             if network.changed() || mode.changed() || field.changed() {
-                self.message.clear();
+                self.feedback = None;
             }
             let request = self.request().ok();
             if !self.full_path {
@@ -201,14 +214,14 @@ impl AccountView {
         if !row.clicked() {
             return None;
         }
-        self.message.clear();
+        self.feedback = None;
         if request.is_none() {
-            self.message = if self.full_path {
+            let hint = if self.full_path {
                 "Enter a valid derivation path. End each hardened index with ' or h. Solana requires all indices to be hardened."
             } else {
                 "Enter a whole-number index from 0 to 2147483647."
-            }
-            .into();
+            };
+            self.feedback = Some(AccountFeedback::Validation(hint));
         }
         request
     }
@@ -325,6 +338,9 @@ impl AccountView {
             if self.mode == AccountsViewMode::Custom {
                 if theme::secondary_compact(ui, "Back to 0–9").clicked() {
                     self.mode = AccountsViewMode::AllCached;
+                    if matches!(self.feedback, Some(AccountFeedback::Validation(_))) {
+                        self.feedback = None;
+                    }
                 }
             } else {
                 let prev = self.curve;
@@ -336,7 +352,7 @@ impl AccountView {
                 );
                 if self.curve != prev {
                     self.path = account_path(self.curve, 0).into();
-                    self.message.clear();
+                    self.feedback = None;
                 }
             }
         });
@@ -404,10 +420,12 @@ impl WalletApp {
     pub(super) fn derived_account(&mut self, ui: &mut egui::Ui) {
         let copied = self.copied == Some("Address") && self.clipboard.has_copy();
         if let Some(request) = self.account_view.show_section(ui, copied) {
-            self.account_view.message = self.copy_wallet_address(&request, "Address");
+            let message = self.copy_wallet_address(&request, "Address");
+            self.account_view.feedback = Some(AccountFeedback::Copy(message));
         }
-        if !self.account_view.message.is_empty() {
-            theme::footnote(ui, &self.account_view.message);
+        let message = self.account_view.message();
+        if !message.is_empty() {
+            theme::footnote(ui, message);
         }
     }
 }
@@ -646,8 +664,42 @@ mod tests {
         let (edited, action) = edit_and_copy(&mut view, crate::model::SOL_DERIVATION_PATH, "x");
         assert_address(&edited, None);
         assert!(action.is_none());
-        assert!(view.message.contains("valid derivation path"));
+        assert!(view.message().contains("valid derivation path"));
         assert!(view.selection().is_err());
+    }
+
+    #[test]
+    fn back_to_accounts_dismisses_custom_validation_but_keeps_the_draft() {
+        for (full_path, draft) in [(true, "m/x"), (false, "x")] {
+            let mut view = custom_view();
+            view.full_path = full_path;
+            if full_path {
+                view.set_cached(indexed_summary(""));
+                view.path = draft.into();
+            } else {
+                view.index = draft.into();
+            }
+            navigate(&mut view, "Copy");
+            assert_ne!(view.message(), "");
+
+            navigate(&mut view, "Back to 0–9");
+            assert!(view.selection().is_ok());
+            assert_eq!(view.message(), "");
+
+            navigate(&mut view, "Custom Derivation Path…");
+            let (output, action) = click(&mut view, "Copy");
+            test_ui::text_rect(&output, draft);
+            assert!(action.is_none());
+        }
+    }
+
+    #[test]
+    fn back_to_accounts_keeps_copy_feedback() {
+        let mut view = custom_view();
+        let warning = "The verified address could not be cached for next time.";
+        view.feedback = Some(AccountFeedback::Copy(warning.into()));
+        navigate(&mut view, "Back to 0–9");
+        assert_eq!(view.message(), warning);
     }
 
     #[test]
@@ -707,20 +759,20 @@ mod tests {
             let mut submit = screen();
             test_ui::click(&mut submit, copy);
             draw(&mut view, submit);
-            assert!(view.message.contains("whole-number index"));
+            assert!(view.message().contains("whole-number index"));
 
             let mut input = screen();
             test_ui::click(&mut input, target);
             draw(&mut view, input);
             if target == field {
-                assert_ne!(view.message, "");
+                assert_ne!(view.message(), "");
                 let mut edit = screen();
                 test_ui::press(&mut edit, egui::Key::Backspace);
                 draw(&mut view, edit);
                 assert_eq!(view.index.complete().unwrap(), "");
                 assert!(view.selection().is_err());
             }
-            assert_eq!(view.message, "");
+            assert_eq!(view.message(), "");
         }
         assert_eq!(view.curve, Curve::Ed25519);
         assert!(view.full_path);
@@ -874,9 +926,9 @@ mod tests {
             Curve::Secp256k1,
             "m/44'/60'/0'/0/2",
         );
-        view.message = "Address copied.".into();
+        view.feedback = Some(AccountFeedback::Copy("Address copied.".into()));
         view.set_cached(WalletSummary::named("second".into()));
-        assert_eq!(view.message, "");
+        assert_eq!(view.message(), "");
         navigate(&mut view, "Custom Derivation Path…");
         let (output, action) = click(&mut view, "Copy");
         assert_address(&output, None);

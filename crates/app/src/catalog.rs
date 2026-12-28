@@ -1250,7 +1250,6 @@ mod tests {
             if let Some(raw) = initial {
                 fs::write(&catalog.path, raw).unwrap();
             }
-            let before = catalog.load().unwrap();
             let stale = catalog.sync(|_| {
                 let deleted = signer("a", 1);
                 let updated = catalog.remove_after("a", |cached| {
@@ -1261,32 +1260,40 @@ mod tests {
                 Ok(vec![deleted])
             });
             assert_eq!(stale, Err(WalletError::CatalogChanged));
-            assert_eq!(catalog.load().unwrap(), before);
             if let Some(raw) = initial {
                 assert_eq!(fs::read_to_string(&catalog.path).unwrap(), raw);
+            } else {
+                assert_eq!(catalog.load().unwrap(), []);
             }
         }
     }
 
     #[test]
-    fn uncached_signer_deletion_warns_and_preserves_concurrent_writes() {
-        for name in ["a", "other"] {
+    fn signer_deletion_warns_and_preserves_concurrent_writes_even_with_identical_bytes() {
+        for (name, prior) in [
+            ("a", None),
+            ("other", None),
+            ("other", Some(2)), // Same bytes, new revision.
+            ("a", Some(1)),
+        ] {
             let (_dir, catalog) = signer_fixture();
-            let replacement = signer(name, 2);
+            if let Some(byte) = prior {
+                catalog.upsert(signer(name, byte)).unwrap();
+            }
+            let mut replacement = signer(name, 2);
             let updated = catalog.remove_after("a", |cached| {
-                assert_eq!(cached, None);
+                assert_eq!(cached.is_some(), name == "a" && prior.is_some());
                 catalog.upsert(replacement.clone())
             });
             assert_eq!(updated, Ok(false));
-            assert_eq!(
-                catalog.selection(name).unwrap().unwrap().public_key,
-                replacement.public_key
-            );
+            replacement.state = crate::model::record::State::Cached;
+            assert_eq!(catalog.selection(name), Ok(Some(replacement.clone())));
+            assert_eq!(catalog.load().unwrap(), [replacement]);
         }
     }
 
     #[test]
-    fn signer_cache_removal_keeps_replacements_and_failed_deletions() {
+    fn failed_signer_deletion_leaves_the_cache_unchanged() {
         let (_dir, catalog) = signer_fixture();
         catalog.upsert(signer("a", 1)).unwrap();
         let before = fs::read(&catalog.path).unwrap();
@@ -1295,14 +1302,6 @@ mod tests {
             Err(WalletError::Corrupt)
         );
         assert_eq!(fs::read(&catalog.path).unwrap(), before);
-        let saved = catalog
-            .remove_after("a", |_| catalog.upsert(signer("a", 2)))
-            .unwrap();
-        assert!(!saved);
-        assert_eq!(
-            catalog.load().unwrap()[0].public_key,
-            signer("a", 2).public_key
-        );
     }
 
     #[test]

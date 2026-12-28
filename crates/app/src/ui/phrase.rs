@@ -347,7 +347,7 @@ impl ImportPhrase {
         }
     }
 
-    pub(super) fn remove_words(&mut self, removal: WordRemoval) {
+    pub(super) fn remove_words(&mut self, removal: &WordRemoval) {
         self.words.truncate(removal.keep);
     }
 

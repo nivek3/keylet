@@ -62,7 +62,7 @@ impl ImportDraft {
         if let Some(removal) = self.removal.take()
             && confirmed
         {
-            self.mnemonic.remove_words(removal);
+            self.mnemonic.remove_words(&removal);
         }
     }
 

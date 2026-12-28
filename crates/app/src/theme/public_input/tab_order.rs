@@ -394,50 +394,6 @@ struct Activation {
     index: usize,
 }
 
-// Only the last click survives in egui's pointer snapshot. For an
-// earlier Submit press, require a matching release on the same layer
-// and reject drags even if they end back inside the button.
-fn submit_click(ui: &Ui, rect: egui::Rect) -> Option<usize> {
-    if !ui.input(|i| i.pointer.primary_pressed())
-        || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
-    {
-        return None;
-    }
-    let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let (index, origin, pos) = ui.input(|input| {
-        let mut down = None;
-        for (index, event) in input.events.iter().enumerate() {
-            match event {
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pos,
-                    pressed,
-                    ..
-                } => {
-                    if *pressed {
-                        down = rect.contains(*pos).then_some(*pos);
-                    } else if let Some(origin) = down.take()
-                        && rect.contains(*pos)
-                        && pos.distance(origin) <= max_dist
-                    {
-                        return Some((index, origin, *pos));
-                    }
-                }
-                Event::PointerMoved(pos) if down.is_some_and(|p| pos.distance(p) > max_dist) => {
-                    down = None;
-                }
-                Event::PointerGone => down = None,
-                _ => {}
-            }
-        }
-        None
-    })?;
-    [origin, pos]
-        .iter()
-        .all(|&p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
-        .then_some(index)
-}
-
 #[derive(Default)]
 struct TabOrder {
     steps: Vec<Tab>,
@@ -481,7 +437,7 @@ impl TabOrder {
                 ui.memory(|m| stops.iter().position(|s| m.has_focus(s.id())))
                     .and_then(|i| isize::try_from(i).ok())
             });
-        let click = submit.and_then(|rect| submit_click(ui, rect));
+        let click = submit.and_then(|rect| theme::primary_click(ui, rect));
         let mut submitted = None;
         if start > 0 {
             current = Some(end);

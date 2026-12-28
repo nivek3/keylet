@@ -1,8 +1,8 @@
 mod public_input;
 use crate::model::WalletSetup;
 use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
-    TextStyle, Ui,
+    self, Align, Color32, Event, FontFamily, FontId, Frame, Layout, Margin, PointerButton,
+    RichText, Sense, Stroke, TextStyle, Ui,
 };
 pub(crate) use public_input::{
     PublicInput, TabControls, TabGroup, reset_search, search_editor, search_returning_tab,
@@ -875,15 +875,71 @@ impl<'a> Action<'a> {
     }
 }
 
+// Only the last click survives in egui's pointer snapshot. For an
+// earlier button press, require a matching release on the same layer
+// and reject drags even if they end back inside the button.
+fn primary_click(ui: &Ui, rect: egui::Rect) -> Option<usize> {
+    if !ui.input(|i| i.pointer.primary_pressed())
+        || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+    {
+        return None;
+    }
+    let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let (index, origin, pos) = ui.input(|input| {
+        let mut down = None;
+        for (index, event) in input.events.iter().enumerate() {
+            match event {
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pos,
+                    pressed,
+                    ..
+                } => {
+                    if *pressed {
+                        down = rect.contains(*pos).then_some(*pos);
+                    } else if let Some(origin) = down.take()
+                        && rect.contains(*pos)
+                        && pos.distance(origin) <= max_dist
+                    {
+                        return Some((index, origin, *pos));
+                    }
+                }
+                Event::PointerMoved(pos) if down.is_some_and(|p| pos.distance(p) > max_dist) => {
+                    down = None;
+                }
+                Event::PointerGone => down = None,
+                _ => {}
+            }
+        }
+        None
+    })?;
+    [origin, pos]
+        .iter()
+        .all(|&p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+        .then_some(index)
+}
+
 pub struct ButtonClicks {
     default_button: egui::Response,
+    secondary_rect: Option<egui::Rect>,
     pub default: bool,
     pub secondary: bool,
     pub leading: bool,
 }
 
+impl ButtonClicks {
+    /// Give Cancel priority even if a later click on the default button hid it.
+    pub fn cancelled(&self, ui: &Ui) -> bool {
+        self.secondary
+            || (self.default_button.clicked_by(PointerButton::Primary)
+                && self
+                    .secondary_rect
+                    .is_some_and(|rect| primary_click(ui, rect).is_some()))
+    }
+}
+
 /// Draw the optional leading action first, then the default and secondary buttons
-/// from right to left. Each click is retained even if two occur in one frame.
+/// from right to left.
 pub fn button_bar(
     ui: &mut Ui,
     leading: Option<Action<'_>>,
@@ -898,11 +954,14 @@ pub fn button_bar(
         let leading = leading.is_some_and(|action| draw(ui, action).clicked());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let response = draw(ui, default);
+            let secondary = secondary.map(|label| draw(ui, Action::secondary(label)));
             ButtonClicks {
                 default: response.clicked(),
                 default_button: response,
-                secondary: secondary
-                    .is_some_and(|label| draw(ui, Action::secondary(label)).clicked()),
+                secondary: secondary.as_ref().is_some_and(egui::Response::clicked),
+                secondary_rect: secondary
+                    .filter(egui::Response::enabled)
+                    .map(|button| button.interact_rect),
                 leading,
             }
         })
@@ -1792,6 +1851,30 @@ pub fn focus_ring(ui: &Ui, rect: egui::Rect, focused: bool) {
 mod tests {
     use super::*;
     use crate::test_ui;
+
+    #[test]
+    fn cancel_takes_priority_over_a_destructive_click_in_either_order() {
+        for (first, last, cancelled) in [
+            ("Cancel", "Delete", true),
+            ("Delete", "Cancel", true),
+            ("Delete", "Delete", false),
+        ] {
+            let ctx = test_ui::context();
+            let mut input = test_ui::screen(400., 120.);
+            let buttons = |ui: &mut Ui| destructive_buttons(ui, "Cancel", "Delete", true);
+            let out = test_ui::panel(&ctx, input.clone(), |ui| {
+                buttons(ui);
+            });
+            for label in [first, last] {
+                test_ui::click(&mut input, test_ui::text_rect(&out, label).center());
+            }
+            test_ui::panel(&ctx, input, |ui| {
+                let clicks = buttons(ui);
+                assert_eq!(clicks.cancelled(ui), cancelled);
+                assert!(clicks.default || cancelled);
+            });
+        }
+    }
 
     #[test]
     fn add_wallet_choices_fit_side_by_side_at_narrow_width() {

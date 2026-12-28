@@ -313,7 +313,7 @@ impl WalletApp {
     }
 
     fn wipe_draft(&mut self) {
-        self.signer_view.clear_import();
+        self.signer_view.wipe_draft();
         self.import.lose_focus(&mut self.wallet_edits);
         self.wallet_edits.discard_form();
         self.account_view = accounts::AccountView::default();
@@ -858,7 +858,7 @@ mod tests {
 
     use super::phrase::phrase_actions;
     use super::setup::saved_message;
-    use crate::model::StoredWallet;
+    use crate::model::{StoredWallet, record::Policy};
     use crate::test_ui::{self, labels};
     use eframe::egui::{Id, TextBuffer, TextEdit};
     use zeroize::Zeroize;
@@ -1643,7 +1643,6 @@ mod tests {
 
     #[test]
     fn signer_form_defaults_to_sign_only_and_resets_on_source_and_curve_changes() {
-        use crate::model::record::Policy;
         let ctx = test_ui::context();
         let mut app = test_app();
         app.wallets = vec![WalletSummary::named("test".into())];
@@ -1690,36 +1689,40 @@ mod tests {
         test_ui::text_rect(&output, "New Signer");
     }
 
-    #[test]
-    fn backup_row_routes_export_and_keeps_sign_only_read_only() {
+    pub(super) fn signer_fixture(name: &str, byte: u8, policy: Option<Policy>) -> SignerSummary {
         use crate::model::{
             SignerOrigin,
-            record::{Identity, Policy, Source, State},
+            record::{Identity, Source, State},
         };
-        let verified = |policy| {
-            State::Verified(Identity {
-                instance: [1; 16],
-                policy,
-                source: Source::Random,
-            })
-        };
-        for (state, busy) in [
-            (State::Cached, false),
-            (verified(Policy::Exportable), false),
-            (verified(Policy::Exportable), true),
-            (verified(Policy::SignOnly), false),
+        let key = format!("{byte:02x}").repeat(32);
+        SignerSummary {
+            name: name.into(),
+            curve: Some(Curve::Ed25519),
+            state: policy.map_or(State::Cached, |policy| {
+                State::Verified(Identity {
+                    instance: [byte; 16],
+                    policy,
+                    source: Source::Random,
+                })
+            }),
+            origin: Some(SignerOrigin::Random),
+            public_key: Some(format!("0x{key}")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn backup_row_routes_export_and_keeps_sign_only_read_only() {
+        for (policy, busy) in [
+            (None, false),
+            (Some(Policy::Exportable), false),
+            (Some(Policy::Exportable), true),
+            (Some(Policy::SignOnly), false),
         ] {
             let ctx = test_ui::context();
             let mut app = test_app();
             app.stage = Stage::Signers;
-            app.signers.push(SignerSummary {
-                name: "demo".into(),
-                curve: Some(Curve::Ed25519),
-                state,
-                origin: Some(SignerOrigin::Random),
-                public_key: Some(format!("0x{}", "11".repeat(32))),
-                ..Default::default()
-            });
+            app.signers.push(signer_fixture("demo", 0x11, policy));
             if busy {
                 app.clipboard.copy("public fixture").unwrap();
             }
@@ -1729,7 +1732,7 @@ mod tests {
             };
             let first = draw(&mut app, screen());
             let count = |label: &str| labels(&first).filter(|&text| text == label).count();
-            let sign_only = state == verified(Policy::SignOnly);
+            let sign_only = policy == Some(Policy::SignOnly);
             let export = crate::lab::ENABLED && !sign_only;
             assert_eq!(count("Signer · Ed25519 · Random on this Mac"), 1);
             assert_eq!(count("Permission"), 0);
@@ -1757,39 +1760,12 @@ mod tests {
         }
     }
 
-    fn click_signer_action(app: &mut WalletApp, ctx: &egui::Context, label: &str) {
+    pub(super) fn click_signer_action(app: &mut WalletApp, ctx: &egui::Context, label: &str) {
         let mut draw = |input| test_ui::padded_panel(ctx, input, 16, |ui| app.signer_detail(ui));
         let mut click = test_ui::screen(560., 560.);
         let out = draw(click.clone());
         test_ui::click(&mut click, test_ui::text_rect(&out, label).center());
         draw(click);
-    }
-
-    #[test]
-    fn signer_delete_requires_cached_public_key_before_confirmation() {
-        let mut app = test_app();
-        app.stage = Stage::Signers;
-        app.signers = vec![SignerSummary {
-            name: "unverified-bot".into(),
-            ..Default::default()
-        }];
-        app.selected_signer = Some("unverified-bot".into());
-
-        let ctx = test_ui::context();
-        click_signer_action(&mut app, &ctx, "Delete Signer…");
-
-        assert_eq!(app.stage, Stage::Signers);
-        assert!(app.signer_view.delete_target.is_none());
-        assert!(app.message.contains("Verify"));
-
-        // Even if DeleteSigner were reached directly without a public key, it refuses.
-        app.signer_view.delete_target = app.signers.first().cloned();
-        app.stage = Stage::DeleteSigner;
-        test_ui::padded_panel(&ctx, test_ui::screen(560.0, 560.0), 16, |ui| {
-            app.show_delete_signer(ui, true);
-        });
-        assert_eq!(app.stage, Stage::Signers);
-        assert!(app.signer_view.delete_target.is_none());
     }
 
     #[test]

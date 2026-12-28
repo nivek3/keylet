@@ -1,6 +1,5 @@
 use super::editor_input::EditorInput;
-use super::phrase::{set_cursor, track_secret_edit};
-use super::secret_input::{SecretInput, secret_input_field};
+use super::secret_input::{SecretInput, secret_input_field, set_cursor, track_secret_edit};
 use crate::{
     model::{MAX_SECRET_BYTES, Result, WalletError, WalletSetup, check_passphrase},
     theme,

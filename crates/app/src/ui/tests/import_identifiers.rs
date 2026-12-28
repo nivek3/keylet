@@ -62,7 +62,7 @@ fn import_checks_supplied_identifiers_before_saving() {
         let mut app = import_details(curve);
         app.stage = Stage::Secrets;
         click_label(&mut app, &test_ui::context(), "No passphrase");
-        app.import.paste_phrase(0, Some(WORDS)).unwrap();
+        app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
         app.prepare_wallet().unwrap();
         assert_eq!(app.identifier, expected);
         app.expected = expected.into();

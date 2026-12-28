@@ -269,7 +269,8 @@ fn toolbar_back_from_import_clears_secrets_and_preserves_the_passphrase_choice()
             import_phrase::type_passphrases(&mut app, &ctx, ["fixture"; 2]);
         }
         app.import
-            .paste_phrase(0, Some(import_phrase::WORDS))
+            .mnemonic
+            .paste(0, Some(import_phrase::WORDS))
             .unwrap();
         let mut input = test_ui::screen(920., 740.);
         let form = browser(&mut app, &ctx, input.clone());
@@ -280,7 +281,7 @@ fn toolbar_back_from_import_clears_secrets_and_preserves_the_passphrase_choice()
         test_ui::text_rect(&out, "Wallet name");
         assert_eq!(app.import.passphrase.values(), ["", ""]);
         assert_eq!(app.import.passphrase.validated().is_ok(), no_passphrase);
-        assert!(app.import.mnemonic.words.iter().all(|word| word.is_empty()));
+        assert!(app.import.mnemonic.words().iter().all(|w| w.is_empty()));
     }
 }
 

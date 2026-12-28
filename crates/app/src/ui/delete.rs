@@ -10,12 +10,15 @@ impl WalletApp {
         let Some(plan) = &mut self.deletion else {
             return;
         };
-        let single = plan.remaining.len() == 1;
-        let title = match plan.remaining.as_slice() {
+        let remaining = plan.remaining();
+        let deleted = plan.deleted();
+        let mut confirmed = plan.confirmed;
+        let count = remaining.len();
+        let title = match remaining {
             [name] => format!("Delete \u{201c}{name}\u{201d}?"),
-            names => format!("Delete {} wallets?", names.len()),
+            _ => format!("Delete {count} wallets?"),
         };
-        let body = if single {
+        let body = if count == 1 {
             "Its seed phrase will be removed from Keychain on this Mac. \
              Only your offline backup can restore it."
         } else {
@@ -26,39 +29,31 @@ impl WalletApp {
         let clicks = theme::alert(
             ui,
             |ui| {
-                if let [name] = plan.remaining.as_slice() {
+                if let [name] = remaining {
                     theme::wallet_alert_icon(ui, name, Some(p.danger));
                 } else {
-                    let count = plan.remaining.len().to_string();
-                    theme::alert_icon(ui, p.muted, &count, Some(p.danger));
+                    theme::alert_icon(ui, p.muted, &count.to_string(), Some(p.danger));
                 }
             },
             &title,
             body,
             |ui| {
-                if plan.deleted > 0 {
-                    theme::hint(
-                        ui,
-                        &format!(
-                            "{} deleted · {} remaining",
-                            plan.deleted,
-                            plan.remaining.len()
-                        ),
-                    );
+                if deleted > 0 {
+                    theme::hint(ui, &format!("{deleted} deleted · {count} remaining"));
                 }
-                if !single {
-                    for name in &plan.remaining {
+                if count > 1 {
+                    for name in remaining {
                         ui.label(egui::RichText::new(name).color(p.muted));
                     }
                 }
                 ui.checkbox(
-                    &mut plan.confirmed,
+                    &mut confirmed,
                     "I have an offline backup and understand deletion is permanent.",
                 );
-                let ready = focused && plan.confirmed;
-                theme::destructive_buttons(ui, "Cancel", "Delete", ready)
+                theme::destructive_buttons(ui, "Cancel", "Delete", focused && confirmed)
             },
         );
+        plan.confirmed = confirmed;
         if clicks.secondary {
             if self.session == Session::Delete {
                 self.cli_result.set(Some(Err(WalletError::Cancelled)));
@@ -119,11 +114,13 @@ fn delete_wallets(
         return (Err(WalletError::Input), false);
     };
     let mut index_failed = false;
-    let result = plan.execute(|name| {
+    let (result, deleted) = plan.execute(|name| {
         index_failed |= !Catalog::remove_after(catalog, name, &mut delete)?;
-        wallets.retain(|entry| entry.name != name);
         Ok(())
     });
+    if !deleted.is_empty() {
+        wallets.retain(|entry| deleted.binary_search(&entry.name).is_err());
+    }
     (result, index_failed)
 }
 
@@ -131,36 +128,68 @@ fn delete_wallets(
 mod tests {
     use super::*;
 
+    fn row(name: &str) -> WalletSummary {
+        WalletSummary::named(name.into())
+    }
+
+    fn assert_rejected(plan: Option<&mut DeletePlan>) {
+        let mut wallets = vec![row("a")];
+        let outcome = delete_wallets(plan, None, &mut wallets, |_| panic!("unexpected deletion"));
+        assert_eq!(outcome, (Err(WalletError::Input), false));
+        assert_eq!(wallets, [row("a")]);
+    }
+
     #[test]
-    fn wallet_deletion_keeps_progress_and_cache_warning_on_cancellation() {
-        let mut plan = DeletePlan::new(vec!["a".into(), "b".into(), "c".into()]).unwrap();
-        let mut wallets: Vec<_> = plan
-            .remaining
-            .iter()
-            .cloned()
-            .map(WalletSummary::named)
-            .collect();
+    fn cancelling_immediately_keeps_the_wallet_without_a_cache_warning() {
+        let mut plan = DeletePlan::new(vec!["kept".into()]).unwrap();
+        let mut wallets = vec![row("kept")];
         plan.confirmed = true;
-        let mut calls = Vec::new();
-        let (result, index_failed) = delete_wallets(Some(&mut plan), None, &mut wallets, |name| {
-            calls.push(name.to_owned());
-            if name == "b" {
-                return Err(WalletError::Cancelled);
-            }
-            Ok(())
-        });
-        assert_eq!(result, Err(WalletError::Cancelled));
-        assert!(index_failed);
-        assert_eq!(calls, ["a", "b"]);
-        assert_eq!(plan.deleted, 1);
-        assert_eq!(plan.remaining, ["b", "c"]);
+        let error = WalletError::Cancelled;
+        let outcome = delete_wallets(Some(&mut plan), None, &mut wallets, |_| Err(error));
+        assert_eq!(outcome, (Err(error), false));
+        assert_eq!(wallets, [row("kept")]);
+        assert_eq!(plan.deleted(), 0);
+        assert_eq!(plan.remaining(), ["kept"]);
         assert!(!plan.confirmed);
-        assert_eq!(
-            wallets,
-            [
-                WalletSummary::named("b".into()),
-                WalletSummary::named("c".into())
-            ]
-        );
+    }
+
+    #[test]
+    fn retry_requires_confirmation_and_only_deletes_remaining_wallets() {
+        assert_rejected(None);
+        for error in [WalletError::Cancelled, WalletError::Authentication] {
+            let mut plan =
+                DeletePlan::new(vec!["c".into(), "a".into(), "b".into(), "a".into()]).unwrap();
+            let mut wallets = vec![row("z"), row("c"), row("a"), row("b"), row("x")];
+            assert_rejected(Some(&mut plan));
+            plan.confirmed = true;
+            let mut calls = Vec::new();
+            let outcome = delete_wallets(Some(&mut plan), None, &mut wallets, |name| {
+                calls.push(name.to_owned());
+                if name == "b" { Err(error) } else { Ok(()) }
+            });
+            assert_eq!(outcome, (Err(error), true));
+            assert_eq!(calls, ["a", "b"]);
+            assert_eq!(wallets, [row("z"), row("c"), row("b"), row("x")]);
+            assert_eq!(plan.deleted(), 1);
+            assert_eq!(plan.remaining(), ["b", "c"]);
+            assert!(!plan.confirmed);
+            assert_rejected(Some(&mut plan));
+
+            wallets.push(row("a")); // Recreated between attempts.
+            plan.confirmed = true;
+            let outcome = delete_wallets(Some(&mut plan), None, &mut wallets, |name| {
+                calls.push(name.to_owned());
+                Ok(())
+            });
+            assert_eq!(outcome, (Ok(()), true));
+            assert_eq!(calls, ["a", "b", "b", "c"]);
+            assert_eq!(wallets, [row("z"), row("x"), row("a")]);
+            assert_eq!(plan.deleted(), 3);
+            assert!(plan.remaining().is_empty());
+            assert!(!plan.confirmed);
+            plan.confirmed = true;
+            assert_rejected(Some(&mut plan));
+            assert!(!plan.confirmed);
+        }
     }
 }

@@ -68,8 +68,8 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 pub struct DeletePlan {
-    pub remaining: Vec<String>,
-    pub deleted: usize,
+    names: Box<[String]>,
+    deleted: usize,
     pub confirmed: bool,
 }
 
@@ -81,27 +81,38 @@ impl DeletePlan {
         for name in &names {
             validate_name(name)?;
         }
-        names.sort();
+        names.sort_unstable();
         names.dedup();
         Ok(Self {
-            remaining: names,
+            names: names.into_boxed_slice(),
             deleted: 0,
             confirmed: false,
         })
     }
 
-    pub fn execute(&mut self, mut delete: impl FnMut(&str) -> Result<()>) -> Result<()> {
-        if !self.confirmed || self.remaining.is_empty() {
-            return Err(WalletError::Input);
+    pub fn deleted(&self) -> usize {
+        self.deleted
+    }
+
+    pub fn remaining(&self) -> &[String] {
+        &self.names[self.deleted..]
+    }
+
+    /// Return this attempt's successful names even when a later deletion fails.
+    pub fn execute(
+        &mut self,
+        mut delete: impl FnMut(&str) -> Result<()>,
+    ) -> (Result<()>, &[String]) {
+        if !std::mem::take(&mut self.confirmed) || self.remaining().is_empty() {
+            return (Err(WalletError::Input), &[]);
         }
-        self.confirmed = false;
-        // Keep the confirmed snapshot; a failure stops before touching any later names.
-        while let Some(name) = self.remaining.first() {
+        let start = self.deleted;
+        let result = self.names[start..].iter().try_for_each(|name| {
             delete(name)?;
-            self.remaining.remove(0);
             self.deleted += 1;
-        }
-        Ok(())
+            Ok(())
+        });
+        (result, &self.names[start..self.deleted])
     }
 }
 
@@ -719,53 +730,9 @@ mod tests {
     }
 
     #[test]
-    fn deletion_requires_confirmation_and_stops_at_first_failure() {
+    fn deletion_requires_valid_targets() {
         assert!(DeletePlan::new(vec![]).is_err());
-        assert!(DeletePlan::new(vec!["invalid name".into()]).is_err());
-        let mut plan =
-            DeletePlan::new(vec!["c".into(), "a".into(), "b".into(), "a".into()]).unwrap();
-        let mut called = Vec::new();
-        assert_eq!(
-            plan.execute(|_| panic!("unconfirmed deletion")),
-            Err(WalletError::Input)
-        );
-        plan.confirmed = true;
-        assert_eq!(
-            plan.execute(|name| {
-                called.push(name.to_owned());
-                if name == "b" {
-                    Err(WalletError::Authentication)
-                } else {
-                    Ok(())
-                }
-            }),
-            Err(WalletError::Authentication)
-        );
-        assert_eq!(called, ["a", "b"]);
-        assert_eq!(plan.deleted, 1);
-        assert_eq!(plan.remaining, ["b", "c"]);
-        assert!(!plan.confirmed);
-        assert_eq!(
-            plan.execute(|_| panic!("retry requires new confirmation")),
-            Err(WalletError::Input)
-        );
-        plan.confirmed = true;
-        plan.execute(|name| {
-            called.push(name.to_owned());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(called, ["a", "b", "b", "c"]);
-        assert_eq!(plan.deleted, 3);
-        assert_eq!(plan.remaining, Vec::<String>::new());
-        let mut cancelled = DeletePlan::new(vec!["kept".into()]).unwrap();
-        cancelled.confirmed = true;
-        assert_eq!(
-            cancelled.execute(|_| Err(WalletError::Cancelled)),
-            Err(WalletError::Cancelled)
-        );
-        assert_eq!(cancelled.remaining, ["kept"]);
-        assert_eq!(cancelled.deleted, 0);
+        assert!(DeletePlan::new(vec!["ok".into(), "invalid name".into()]).is_err());
     }
 
     fn request(curve: Curve, path: &str) -> KeyRequest {

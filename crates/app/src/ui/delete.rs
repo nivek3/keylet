@@ -164,94 +164,100 @@ fn delete_wallets(
 mod tests {
     use super::*;
     use crate::test_ui;
+    use Session::{Browse, Delete};
+    use egui::{FullOutput, RawInput};
+    use theme::Confirmation::{self, Cancel, Confirm};
+
+    const BACKUP: &str = "I have an offline backup and understand deletion is permanent.";
+
+    fn screen() -> RawInput {
+        test_ui::screen(540., 400.)
+    }
+
+    // Observe the prompt's decision without invoking the deletion handler.
+    fn wallet_prompt() -> impl FnMut(RawInput, Session, Option<Confirmation>) -> FullOutput {
+        let ctx = test_ui::context();
+        let mut prompt = WalletDeletion {
+            plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
+            buttons: theme::ConfirmationButtons::default(),
+        };
+        move |input, session, expected| {
+            let focused = input.focused;
+            test_ui::panel(&ctx, input, |ui| {
+                assert_eq!(prompt.show(ui, session, focused), expected);
+            })
+        }
+    }
 
     #[test]
     fn wallet_deletion_ignores_presses_on_a_previously_disabled_button() {
         for refocus in [false, true] {
-            let ctx = test_ui::context();
-            let screen = || test_ui::screen(540., 400.);
-            let mut prompt = WalletDeletion {
-                plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
-                buttons: theme::ConfirmationButtons::default(),
-            };
-            let mut render = |input: egui::RawInput, expected| {
-                let focused = input.focused;
-                test_ui::panel(&ctx, input, |ui| {
-                    assert_eq!(prompt.show(ui, Session::Browse, focused), expected);
-                })
-            };
-            let out = render(screen(), None);
+            let mut render = wallet_prompt();
+            let out = render(screen(), Browse, None);
             let delete = test_ui::text_rect(&out, "Delete").center();
             let mut prepare = screen();
             if refocus {
-                let label = "I have an offline backup and understand deletion is permanent.";
-                test_ui::click(&mut prepare, test_ui::text_rect(&out, label).center());
-                render(prepare, None);
+                test_ui::click(&mut prepare, test_ui::text_rect(&out, BACKUP).center());
+                render(prepare, Browse, None);
                 prepare = screen();
                 prepare.focused = false;
             } else {
                 test_ui::press(&mut prepare, egui::Key::Tab);
             }
-            render(prepare, None);
+            render(prepare, Browse, None);
             let mut down = screen();
-            test_ui::click(&mut down, delete);
-            let mut up = screen();
-            up.events.push(down.events.pop().unwrap());
+            test_ui::pointer_down(&mut down, delete);
             if !refocus {
                 test_ui::press(&mut down, egui::Key::Space);
             }
-            render(down, None);
+            render(down, Browse, None);
+            let mut up = screen();
+            test_ui::pointer_up(&mut up, delete);
             test_ui::click(&mut up, egui::pos2(10., 350.));
             up.events.push(egui::Event::PointerMoved(delete));
-            render(up, None);
+            render(up, Browse, None);
             let mut click = screen();
             test_ui::click(&mut click, delete);
-            render(click, Some(theme::Confirmation::Confirm));
+            render(click, Browse, Some(Confirm));
         }
     }
 
     #[test]
     fn wallet_deletion_requires_an_explicit_click_after_checking() {
-        use theme::Confirmation::{Cancel, Confirm};
-        let ctx = test_ui::context();
-        let screen = || test_ui::screen(540., 400.);
-        let mut prompt = WalletDeletion {
-            plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
-            buttons: theme::ConfirmationButtons::default(),
-        };
-        // Observe the prompt's decision without invoking the deletion handler.
-        let mut render = |input, session, expected| {
-            test_ui::panel(&ctx, input, |ui| {
-                assert_eq!(prompt.show(ui, session, true), expected);
-            })
-        };
-        let out = render(screen(), Session::Browse, None);
+        let mut render = wallet_prompt();
+        let out = render(screen(), Browse, None);
         let pos = |label| test_ui::text_rect(&out, label).center();
+        let delete = pos("Delete");
         let click = |label| {
             let mut input = screen();
             test_ui::click(&mut input, pos(label));
             input
         };
-        render(click("Delete"), Session::Browse, None);
-        let label = "I have an offline backup and understand deletion is permanent.";
-        render(click(label), Session::Browse, None);
+        render(click("Delete"), Browse, None);
+        render(click(BACKUP), Browse, None);
+
         let mut hover = click("Delete “demo”?");
-        hover.events.push(egui::Event::PointerMoved(pos("Delete")));
-        render(hover, Session::Browse, None);
-        let mut drag = click("Delete");
-        drag.events
-            .insert(2, egui::Event::PointerMoved(pos("Cancel")));
-        render(drag, Session::Browse, None);
+        hover.events.push(egui::Event::PointerMoved(delete));
+        render(hover.clone(), Browse, None);
+        let mut drag = screen();
+        test_ui::pointer_down(&mut drag, delete);
+        drag.events.push(egui::Event::PointerMoved(pos("Cancel")));
+        test_ui::pointer_up(&mut drag, delete);
+        render(drag.clone(), Browse, None);
+        // A later blank click resets egui's drag state before we hover Delete.
+        drag.events.extend(hover.events);
+        render(drag, Browse, None);
+
         let mut conflict = click("Cancel");
-        test_ui::click(&mut conflict, pos("Delete"));
-        render(conflict, Session::Browse, Some(Cancel));
-        render(click("Delete"), Session::Browse, Some(Confirm));
+        test_ui::click(&mut conflict, delete);
+        render(conflict, Browse, Some(Cancel));
+        render(click("Delete"), Browse, Some(Confirm));
 
         // Only the browser has an Escape-to-Back shortcut.
         let mut escape = click("Delete");
         test_ui::press(&mut escape, egui::Key::Escape);
-        render(escape.clone(), Session::Browse, None);
-        render(escape, Session::Delete, Some(Confirm));
+        render(escape.clone(), Browse, None);
+        render(escape, Delete, Some(Confirm));
     }
 
     fn row(name: &str) -> WalletSummary {

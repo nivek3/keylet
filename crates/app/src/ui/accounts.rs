@@ -699,6 +699,7 @@ mod tests {
         let warning = "The verified address could not be cached for next time.";
         view.feedback = Some(AccountFeedback::Copy(warning.into()));
         navigate(&mut view, "Back to 0–9");
+        assert_eq!(view.mode, AccountsViewMode::AllCached);
         assert_eq!(view.message(), warning);
     }
 

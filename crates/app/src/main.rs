@@ -257,22 +257,27 @@ mod tests {
     use super::*;
     #[test]
     fn bridge_request_is_bounded_and_does_not_accept_secret_arguments() {
-        let request = b"{\"name\":\"public-test\",\"curve\":\"ed25519\",\"path\":\"m/0'\"}\n";
-        let mut input = request.as_slice();
-        assert!(read_request(&mut input).unwrap().is_some());
-        assert!(read_request(&mut input).unwrap().is_none());
-        assert!(read_request(&mut request[..request.len() - 1].as_ref()).is_err());
-        assert!(read_request(&mut vec![b' '; 2049].as_slice()).is_err());
+        let request = r#"{"name":"public-test","curve":"ed25519","path":"m/0'"}"#;
+        for size in [request.len(), 2048] {
+            let line = format!("{request:<size$}\n");
+            let mut input = line.as_bytes();
+            assert!(read_request(&mut input).unwrap().is_some(), "size={size}");
+            assert!(read_request(&mut input).unwrap().is_none());
+        }
+        assert!(read_request(&mut request.as_bytes()).is_err());
         for frame in [
             "{}",
+            &format!("{request:<2049}"),
             r#"{"name":"test","curve":"ed25519","path":"m/0'/1"}"#,
             r#"{"name":"test","curve":"ed25519","path":"m/0'","extra":true}"#,
             r#"{"name":"a","name":"test","curve":"ed25519","path":"m/0'"}"#,
             r#"["test","m/0'","ed25519"]"#,
         ] {
-            assert!(
-                read_request(&mut format!("{frame}\n").as_bytes()).is_err(),
-                "{frame}"
+            assert_eq!(
+                read_request(&mut format!("{frame}\n").as_bytes()).err(),
+                Some(WalletError::Input),
+                "{} bytes: {frame:.80}",
+                frame.len()
             );
         }
     }

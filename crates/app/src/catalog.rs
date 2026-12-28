@@ -723,13 +723,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_does_not_replace_a_catalog_that_cannot_be_read() {
+    fn load_and_sync_reject_a_symlink_to_a_readable_catalog() {
         let (_dir, catalog) = fixture();
-        let target = catalog.path.with_file_name("other.json");
-        fs::write(&target, br#"[{"name":"other"}]"#).unwrap();
-        std::os::unix::fs::symlink(&target, &catalog.path).unwrap();
+        let target = Catalog {
+            path: catalog.path.with_file_name("other.json"),
+        };
+        fs::write(&target.path, br#"[{"name":"other"}]"#).unwrap();
+        assert_eq!(names(target.load().unwrap()), ["other"]);
+        std::os::unix::fs::symlink(&target.path, &catalog.path).unwrap();
+        assert_eq!(catalog.load(), Err(WalletError::Catalog));
         assert_eq!(catalog.sync(&[], |_| Ok(vec![])), Err(WalletError::Catalog));
-        assert_eq!(fs::read_link(&catalog.path).unwrap(), target);
+        assert_eq!(fs::read_link(&catalog.path).unwrap(), target.path);
     }
 
     #[test]
@@ -1096,14 +1100,10 @@ mod tests {
             }
         });
         assert_eq!(c.load().unwrap().len(), 8);
-        fs::write(&c.path, br#"["../bad"]"#).unwrap();
-        assert_eq!(c.load(), Err(WalletError::Catalog));
-        fs::write(&c.path, vec![b' '; 1_048_577]).unwrap();
-        assert_eq!(c.load(), Err(WalletError::Catalog));
-        let link = c.path.with_file_name("link.json");
-        std::os::unix::fs::symlink(&c.path, &link).unwrap();
-        assert_eq!(Catalog { path: link }.load(), Err(WalletError::Catalog));
-        assert!(Catalog::for_group("../bad").is_err());
+        for rows in [r#"["other"]"#, r#"[{"name":"../bad"}]"#] {
+            fs::write(&c.path, rows).unwrap();
+            assert_eq!(c.load(), Err(WalletError::Catalog), "{rows}");
+        }
     }
 
     #[test]

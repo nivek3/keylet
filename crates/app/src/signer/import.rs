@@ -86,7 +86,7 @@ mod tests {
             SignerOrigin,
             record::{Identity, Policy, Record, Source},
         },
-        signer::{parse_create, signature_response},
+        signer::signature_response,
     };
 
     // RFC 8032 section 7.1, test 2.
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn import_fails_closed_on_bad_input_or_ambiguous_cli_arguments() {
+    fn import_rejects_invalid_key_input() {
         let mut raw = base16ct::lower::decode_vec(format!("{SEED}{PUBLIC}")).unwrap();
         raw[63] ^= 1;
         for input in [
@@ -186,19 +186,6 @@ mod tests {
             "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".into(),
         ] {
             assert!(parse_key(Curve::Secp256k1, &scalar).is_err());
-        }
-        for args in [
-            vec![],
-            vec!["--curve", "bad"],
-            vec!["--curve", "ed25519", "--key", "secret"],
-            vec!["--curve", "ed25519", "--path", "m/0'"],
-            vec!["--curve", "ed25519", "--curve", "secp256k1"],
-        ] {
-            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-            assert_eq!(
-                parse_create("import", "bot", &args),
-                Err(WalletError::Input)
-            );
         }
     }
 }

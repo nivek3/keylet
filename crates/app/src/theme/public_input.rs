@@ -293,7 +293,6 @@ fn is_edit(event: &Event) -> bool {
             | Event::Paste(_)
             | Event::Cut
             | Event::Copy
-            | Event::Ime(egui::ImeEvent::Commit(_))
             | Event::Key { pressed: true, .. }
     )
 }
@@ -627,10 +626,10 @@ fn ordered_editor(
             m.focused(),
         )
     });
-    // Even reading a previous response can surrender focus on a later
-    // click. Let egui resolve the preceding Tab first on both fields.
+    // A button can hand focus to this editor on its first Tab. Resolve
+    // that handoff before routing preedit or reading a later click.
     let tab_target = tabs.steps.is_empty()
-        && ui.input(|i| i.key_pressed(Key::Tab) && i.pointer.primary_pressed())
+        && ui.input(|i| i.key_pressed(Key::Tab))
         && ui.memory_mut(|m| {
             m.interested_in_focus(id, ui.layer_id());
             m.has_focus(id)
@@ -763,6 +762,41 @@ mod tests {
         assert_eq!(field.complete(), Ok(""));
         assert_eq!(field.insert_text("新", 0), 1);
         assert_eq!(field.complete(), Ok("新"));
+    }
+
+    #[test]
+    fn first_tab_into_a_field_can_start_a_composition() {
+        use crate::test_ui;
+        for split in [false, true] {
+            let ctx = test_ui::context();
+            let mut draft = PublicInput::from("x");
+            let mut draw = |events| {
+                let mut raw = test_ui::screen(480., 320.);
+                raw.events = events;
+                let mut ids = None;
+                test_ui::panel(&ctx, raw, |ui| {
+                    ids = Some((
+                        ui.button("Before").id,
+                        crate::theme::public_field(ui, "Name", &mut draft),
+                    ));
+                });
+                ids.unwrap()
+            };
+            let (before, name) = draw(vec![]);
+            ctx.memory_mut(|m| m.request_focus(before));
+            let mut events = vec![
+                test_ui::key_event(Key::Tab, egui::Modifiers::NONE),
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("wen".into())),
+            ];
+            if split {
+                draw(std::mem::take(&mut events));
+            }
+            events.push(Event::Ime(ImeEvent::Commit("文".into())));
+            draw(events);
+            assert!(ctx.memory(|m| m.has_focus(name)));
+            assert_eq!(draft.complete(), Ok("x文"));
+        }
     }
 
     #[test]

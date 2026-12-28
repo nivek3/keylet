@@ -78,7 +78,14 @@ impl Composition {
         if let Some(state) = ctx.data_mut(|data| data.remove_temp::<PublicIme>(Id::NULL))
             && matches!(self, Self::Idle)
         {
-            *self = match state.outgoing {
+            // The sidebar may already have drawn this pass. The protected
+            // router replays the whole pass, so start before those events.
+            let incoming = if state.pass == ctx.cumulative_pass_nr() {
+                state.incoming
+            } else {
+                state.outgoing
+            };
+            *self = match incoming {
                 Self::Editing(owner) if !fields.any(|field| field == owner) => Self::Discarded,
                 other => other,
             };

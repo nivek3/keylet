@@ -166,6 +166,51 @@ mod tests {
     use crate::test_ui;
 
     #[test]
+    fn wallet_deletion_ignores_presses_on_a_previously_disabled_button() {
+        for refocus in [false, true] {
+            let ctx = test_ui::context();
+            let screen = || test_ui::screen(540., 400.);
+            let mut prompt = WalletDeletion {
+                plan: DeletePlan::new(vec!["demo".into()]).unwrap(),
+                buttons: theme::ConfirmationButtons::default(),
+            };
+            let mut render = |input: egui::RawInput, expected| {
+                let focused = input.focused;
+                test_ui::panel(&ctx, input, |ui| {
+                    assert_eq!(prompt.show(ui, Session::Browse, focused), expected);
+                })
+            };
+            let out = render(screen(), None);
+            let delete = test_ui::text_rect(&out, "Delete").center();
+            let mut prepare = screen();
+            if refocus {
+                let label = "I have an offline backup and understand deletion is permanent.";
+                test_ui::click(&mut prepare, test_ui::text_rect(&out, label).center());
+                render(prepare, None);
+                prepare = screen();
+                prepare.focused = false;
+            } else {
+                test_ui::press(&mut prepare, egui::Key::Tab);
+            }
+            render(prepare, None);
+            let mut down = screen();
+            test_ui::click(&mut down, delete);
+            let mut up = screen();
+            up.events.push(down.events.pop().unwrap());
+            if !refocus {
+                test_ui::press(&mut down, egui::Key::Space);
+            }
+            render(down, None);
+            test_ui::click(&mut up, egui::pos2(10., 350.));
+            up.events.push(egui::Event::PointerMoved(delete));
+            render(up, None);
+            let mut click = screen();
+            test_ui::click(&mut click, delete);
+            render(click, Some(theme::Confirmation::Confirm));
+        }
+    }
+
+    #[test]
     fn wallet_deletion_requires_an_explicit_click_after_checking() {
         use theme::Confirmation::{Cancel, Confirm};
         let ctx = test_ui::context();

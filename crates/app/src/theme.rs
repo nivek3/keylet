@@ -886,7 +886,8 @@ fn primary_click(ui: &Ui, rect: egui::Rect, previous: Option<egui::Pos2>) -> Opt
     }
     let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
     let (index, origin, pos) = ui.input(|input| {
-        let mut down = previous.filter(|&pos| rect.contains(pos));
+        // A carried press was already hit-tested on this action when painted.
+        let mut down = previous;
         for (index, event) in input.events.iter().enumerate() {
             match event {
                 Event::PointerButton {
@@ -1251,7 +1252,7 @@ pub enum Confirmation {
 #[derive(Default)]
 pub struct ConfirmationButtons {
     last_layout: Option<(u64, egui::Rect, egui::Rect)>,
-    press: Option<egui::Pos2>,
+    press: Option<(Confirmation, egui::Pos2)>,
 }
 
 impl ConfirmationButtons {
@@ -1273,23 +1274,25 @@ impl ConfirmationButtons {
         // A reused dialog can still receive a click aimed at its previous
         // contents. Paint it before accepting input, including on extra passes.
         let frame = ui.ctx().cumulative_frame_nr();
+        let active = |button: &egui::Response| {
+            if button.enabled() {
+                button.interact_rect
+            } else {
+                egui::Rect::NOTHING
+            }
+        };
         let (last_frame, last_cancel, last_confirm) =
             self.last_layout
-                .replace((frame, cancel.interact_rect, confirm.interact_rect))?;
-        // Input targets the last painted layout. A resize must not move
-        // another action under a press, including while the button is held.
-        let cancel_rect = cancel.interact_rect.intersect(last_cancel);
-        let confirm_rect = confirm.interact_rect.intersect(last_confirm);
-        let over_button = |&pos: &egui::Pos2| {
-            (cancel.enabled() && cancel_rect.contains(pos))
-                || (confirm.enabled() && confirm_rect.contains(pos))
-        };
+                .replace((frame, active(&cancel), active(&confirm)))?;
         if last_frame == frame {
-            // Layout can move again on an extra pass without new input.
-            self.press = self.press.filter(over_button);
             return None;
         }
-        let previous = self.press.take();
+        // Only the last pass was painted. A resize cannot transfer a held
+        // press to another action or turn a disabled button into a target.
+        let previous = self
+            .press
+            .take()
+            .filter(|&(action, pos)| action == Confirmation::Cancel || last_confirm.contains(pos));
         // egui shares the press origin and drag threshold across buttons. Only
         // a new primary press can start (or restart) a click after interruption.
         self.press = ui
@@ -1304,17 +1307,25 @@ impl ConfirmationButtons {
                         pressed: true,
                         pos,
                         ..
-                    }) => Some(*pos),
+                    }) => {
+                        if last_cancel.contains(*pos) {
+                            Some((Confirmation::Cancel, *pos))
+                        } else {
+                            last_confirm
+                                .contains(*pos)
+                                .then_some((Confirmation::Confirm, *pos))
+                        }
+                    }
                     None => previous,
                     _ => None,
                 };
-                origin.filter(over_button).filter(|_| {
+                origin.filter(|_| {
                     pointer.primary_down()
                         && pointer.has_pointer()
                         && pointer.could_any_button_be_click()
                 })
             })
-            .filter(|&pos| {
+            .filter(|&(_, pos)| {
                 ui.memory(|m| {
                     m.is_above_modal_layer(ui.layer_id())
                         && m.layer_id_at(pos) == Some(ui.layer_id())
@@ -1323,16 +1334,21 @@ impl ConfirmationButtons {
 
         // Honor Cancel where it was visible even if layout moved in this
         // pass. Confirmation also needs egui activation and the current hit.
-        let pointer_click = |rect| primary_click(ui, rect, previous).is_some();
+        let pointer_click = |action, rect| {
+            let origin = previous.and_then(|(held, pos)| (held == action).then_some(pos));
+            primary_click(ui, rect, origin).is_some()
+        };
+        let confirm_rect = confirm.interact_rect.intersect(last_confirm);
         if cancel.enabled()
             && ((cancel.clicked() && !cancel.clicked_by(PointerButton::Primary))
-                || pointer_click(last_cancel))
+                || pointer_click(Confirmation::Cancel, last_cancel))
         {
             Some(Confirmation::Cancel)
         } else if enabled
             && confirm.clicked()
             && (!confirm.clicked_by(PointerButton::Primary)
-                || (confirm.contains_pointer() && pointer_click(confirm_rect)))
+                || (confirm.contains_pointer()
+                    && pointer_click(Confirmation::Confirm, confirm_rect)))
         {
             Some(Confirmation::Confirm)
         } else {
@@ -2015,6 +2031,42 @@ mod tests {
         test_ui::click(&mut conflict, cancel + egui::vec2(32., 0.));
         test_ui::click(&mut conflict, delete);
         draw(conflict, Some(Confirmation::Cancel));
+    }
+
+    #[test]
+    fn cancel_follows_the_painted_button_across_layout_passes() {
+        for shift in [0., 2.] {
+            let ctx = test_ui::context();
+            let screen = |width| test_ui::screen(width, 120.);
+            let mut buttons = ConfirmationButtons::default();
+            let mut draw = |input, resize, expected| {
+                test_ui::panel(&ctx, input, |ui| {
+                    ui.vertical(|ui| {
+                        if resize && ctx.current_pass_index() == 0 {
+                            ui.set_width(270.);
+                            ctx.request_discard("measure narrow layout");
+                        }
+                        assert_eq!(buttons.show(ui, "Cancel", "Delete", true), expected);
+                    });
+                })
+            };
+            let out = draw(screen(400.), false, None);
+            let cancel = test_ui::text_rect(&out, "Cancel").center();
+            let delete = test_ui::text_rect(&out, "Delete").center();
+            let edge = cancel - egui::vec2(39., 0.);
+            let mut down = screen(400.);
+            test_ui::click(&mut down, edge);
+            let mut up = screen(400. + shift);
+            let mut release = down.events.pop().unwrap();
+            draw(down, false, None);
+            draw(screen(400. + shift), true, None);
+            if let Event::PointerButton { pos, .. } = &mut release {
+                pos.x += shift;
+            }
+            up.events.push(release);
+            test_ui::click(&mut up, delete);
+            draw(up, false, Some(Confirmation::Cancel));
+        }
     }
 
     #[test]

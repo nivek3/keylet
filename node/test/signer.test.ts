@@ -166,13 +166,27 @@ test('signWithSigner signs the first and only payload read, including class and 
   assert.deepEqual(actual, expected);
   assert.deepEqual(starts(name), ['session sol-snapshot --ttl 60']);
 
+  let nameReads = 0;
   class Request {
-    name = 'sol-snapshot';
+    get name() { nameReads++; return name; }
     get payload() { return '0x2A'; }
   }
   assert.deepEqual(await signWithSigner(new Request()), expected);
-  const hidden = Object.defineProperty({ name, payload: Buffer.of(42) }, 'payload', { enumerable: false });
+  assert.equal(nameReads, 1);
+  const hidden = Object.defineProperties({ name, payload: Buffer.of(42) }, {
+    name: { enumerable: false },
+    payload: { enumerable: false },
+  });
   assert.deepEqual(await signWithSigner(hidden), expected);
+  const inherited = Object.assign(Object.create({ extra: true }), { name, payload: '0x2a' });
+  assert.deepEqual(await signWithSigner(inherited), expected);
+
+  class MutableRequest {
+    name = name;
+    payload = Uint8Array.of(42);
+    get authTTL() { this.payload[0] = 43; return 60; }
+  }
+  assert.deepEqual(await signWithSigner(new MutableRequest()), expected);
 });
 
 test('signWithSigner distinguishes omitted authTTL from zero and reads each getter once', macOnly, async (t) => {
@@ -200,6 +214,7 @@ test('signWithSigner distinguishes omitted authTTL from zero and reads each gett
 test('signWithSigner preserves caller exceptions and forwards unknown fields for validation', macOnly, async (t) => {
   mockSigner(t);
   const request = { name: 'sol-extra', payload: '0xff' };
+  const before = log('starts');
   const error = Object.assign(new TypeError('caller'), { code: 'InvalidArg' });
   for (const field of ['name', 'payload', 'authTTL', 'unknown']) {
     const throwing = Object.defineProperty({ ...request }, field, { enumerable: true, get() { throw error; } });
@@ -211,6 +226,7 @@ test('signWithSigner preserves caller exceptions and forwards unknown fields for
   await assert.rejects(signWithSigner(invalidTTL), { message: 'Invalid signer request' });
   const extra = { ...request, helperPath: 'extra' };
   await assert.rejects(signWithSigner(extra), { message: 'Invalid signer request' });
+  assert.deepEqual(log('starts'), before);
 });
 
 test('signWithSigner rejects invalid request shapes and payloads before calling the bridge', macOnly, async (t) => {

@@ -86,9 +86,30 @@ async function call<T>(invalid: string, request: () => Promise<T>): Promise<T> {
   }
 }
 
+function snapshotRequest<T extends object>(request: T, invalid: string): T {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error(invalid);
+  return { ...request }; // Keep enumerable extras for native validation.
+}
+
+// Fill only fields spread missed, without re-reading getters or adding absent options.
+function copyMissing<T extends object>(input: T, request: T, ...fields: (keyof T)[]): void {
+  for (const field of fields) {
+    if (!Object.hasOwn(input, field) && field in request) input[field] = request[field];
+  }
+}
+
 export async function getKeyPair(selection: WalletSelection): Promise<KeyPair> {
   const native = loadBridge();
-  return call('Invalid wallet selection', () => native.getKeyPair(selection));
+  const invalid = 'Invalid wallet selection';
+  const input = snapshotRequest(selection, invalid);
+  copyMissing(input, selection, 'name', 'curve', 'index', 'path', 'authTTL');
+  // The wallet bridge also validates inherited enumerable properties.
+  for (const field in selection) {
+    if (!Object.hasOwn(input, field)) {
+      Object.defineProperty(input, field, { enumerable: true, value: Reflect.get(selection, field) });
+    }
+  }
+  return call(invalid, () => native.getKeyPair(input));
 }
 
 // Mirrors wallet_crypto::MAX_SIGNER_PAYLOAD_BYTES so invalid sizes never cross N-API.
@@ -120,13 +141,13 @@ function payloadHex(payload: unknown): string {
  */
 export async function signWithSigner(request: SignRequest): Promise<SignerSignature> {
   const native = loadBridge();
-  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid signer request');
-  const snapshot = { ...request };
-  // Spread omits class getters and non-enumerable properties.
-  const payload = Object.hasOwn(snapshot, 'payload') ? snapshot.payload : request.payload;
-  const input = { ...snapshot, payload: payloadHex(payload) };
-  if (!Object.hasOwn(input, 'authTTL') && 'authTTL' in request) input.authTTL = request.authTTL;
-  return call('Invalid signer request', () => native.signWithSigner(input));
+  const invalid = 'Invalid signer request';
+  const snapshot = snapshotRequest(request, invalid);
+  copyMissing(snapshot, request, 'payload');
+  // Capture the bytes before a class getter can mutate a caller-owned view.
+  const input = { ...snapshot, payload: payloadHex(snapshot.payload) };
+  copyMissing(input, request, 'name', 'authTTL');
+  return call(invalid, () => native.signWithSigner(input));
 }
 
 /** Reads a local signer's public key. The app asks for macOS authentication. */

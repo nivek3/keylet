@@ -857,7 +857,7 @@ mod tests {
     use super::setup::saved_message;
     use crate::model::StoredWallet;
     use crate::test_ui::{self, labels};
-    use eframe::egui::{Id, TextEdit};
+    use eframe::egui::{Id, TextBuffer, TextEdit};
     use zeroize::Zeroize;
 
     #[test]
@@ -954,7 +954,7 @@ mod tests {
         }
         let order = confirmation.order;
         for index in order {
-            confirmation.words[index].push_str(phrase.split_whitespace().nth(index).unwrap());
+            confirmation.words[index].insert_text(phrase.split_whitespace().nth(index).unwrap(), 0);
         }
         assert_eq!(confirmation.order, order);
         let mut pending = PendingWallet::new(
@@ -973,7 +973,7 @@ mod tests {
         assert!(pending.for_save().is_err());
         for input in ["", "two words", "word1", "toooolong"] {
             confirmation.words[0].zeroize();
-            confirmation.words[0].push_str(input);
+            confirmation.words[0].insert_text(input, 0);
             assert!(confirmation.phrase().is_err());
         }
         confirmation.shuffle();

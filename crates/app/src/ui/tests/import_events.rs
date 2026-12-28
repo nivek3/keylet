@@ -655,3 +655,75 @@ fn wallet_editor_ignores_composition_started_while_losing_focus() {
         assert_eq!(app.search, "beta");
     }
 }
+
+#[test]
+fn backup_rejects_truncated_words_until_replaced() {
+    let mut app = backup_app(WORDS);
+    app.stage = Stage::Confirm;
+    let ctx = test_ui::context();
+    draw(&mut app, &ctx, screen());
+    let edit = |app: &mut WalletApp, index, events| {
+        ctx.memory_mut(|m| m.request_focus(Id::new(BackupConfirmation::field_name(index))));
+        let mut raw = screen();
+        raw.events = events;
+        draw(app, &ctx, raw)
+    };
+    let mut words = WORDS.split_whitespace();
+    let last = words.next_back().unwrap();
+    for (index, word) in words.enumerate() {
+        edit(&mut app, index, vec![Event::Text(word.into())]);
+    }
+    let verify = |app: &mut WalletApp| {
+        let phrase = app.backup_confirmation.phrase()?;
+        app.pending.as_mut().unwrap().confirm(&phrase)
+    };
+    let padded = format!("{last:<4096}");
+    let out = edit(&mut app, 11, vec![Event::Text(format!("{padded} wrong"))]);
+    assert!(!labels(&out).any(|label| label.contains(last)));
+    assert_eq!(verify(&mut app), Err(WalletError::Input));
+    let cmd = |key| test_ui::key_event(key, Modifiers::COMMAND);
+    let delete = || test_ui::key_event(Key::Backspace, Modifiers::NONE);
+    // Removing padding below the limit cannot restore a lost suffix.
+    edit(&mut app, 0, vec![]);
+    edit(&mut app, 11, vec![delete(); 5]);
+    assert_eq!(verify(&mut app), Err(WalletError::Input));
+
+    // One excess byte is retained for editing, but must count before trimming.
+    edit(
+        &mut app,
+        11,
+        vec![cmd(Key::A), Event::Text(format!("{padded} "))],
+    );
+    assert_eq!(verify(&mut app), Err(WalletError::Input));
+    edit(&mut app, 11, vec![delete()]);
+    assert!(verify(&mut app).is_ok());
+
+    edit(
+        &mut app,
+        11,
+        vec![
+            cmd(Key::A),
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Commit(format!(
+                "{last}{}wrong",
+                "\u{3000}".repeat(4200)
+            ))),
+            Event::Ime(ImeEvent::Disabled),
+            cmd(Key::Z),
+            cmd(Key::Y),
+        ],
+    );
+    assert_eq!(verify(&mut app), Err(WalletError::Input));
+    edit(&mut app, 11, vec![cmd(Key::A), Event::Text(last.into())]);
+    assert!(verify(&mut app).is_ok());
+
+    edit(&mut app, 0, vec![Event::Text("x".repeat(8192))]);
+    app.return_to_wallets();
+    assert!(app.pending.is_none());
+    assert!(
+        app.backup_confirmation
+            .words
+            .iter()
+            .all(|word| word.complete().is_ok_and(str::is_empty))
+    );
+}

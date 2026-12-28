@@ -25,34 +25,14 @@ use wallet_crypto::{
 /// A session frame `{"payload":"0x…"}` holding the largest payload.
 const MAX_FRAME_BYTES: usize = 2 * MAX_SIGNER_PAYLOAD_BYTES + 64;
 
-/// Parse `--key value` pairs, rejecting unknown and repeated keys.
-fn parse_options<'a>(args: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>> {
-    if !args.len().is_multiple_of(2) {
-        return Err(WalletError::Input);
-    }
-    let mut options: Vec<(&str, &str)> = Vec::new();
-    for pair in args.chunks(2) {
-        let key = pair[0].strip_prefix("--").ok_or(WalletError::Input)?;
-        if !allowed.contains(&key) || options.iter().any(|(seen, _)| *seen == key) {
-            return Err(WalletError::Input);
+fn parse_session_ttl(args: &[String]) -> Result<u64> {
+    match args {
+        [] => Ok(u64::MAX), // Follow the app setting.
+        [flag, value] if flag == "--ttl" && value.bytes().all(|b| b.is_ascii_digit()) => {
+            value.parse().map_err(|_| WalletError::Input)
         }
-        options.push((key, &pair[1]));
+        _ => Err(WalletError::Input),
     }
-    Ok(options)
-}
-
-fn option<'a>(options: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
-    options
-        .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, value)| *value)
-}
-
-fn parse_seconds(text: &str) -> Result<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(WalletError::Input);
-    }
-    text.parse().map_err(|_| WalletError::Input)
 }
 
 fn read_payload(input: impl Read) -> Result<Vec<u8>> {
@@ -91,32 +71,40 @@ fn public_info(name: &str, key: &SignerKey) -> Result<serde_json::Value> {
 }
 
 pub(crate) fn parse_create(operation: &str, name: &str, args: &[String]) -> Result<Create> {
-    let allowed: &[&str] = match operation {
-        "create" | "import" => &["curve", "exportable"],
-        "derive" => &["curve", "exportable", "wallet", "path"],
-        _ => return Err(WalletError::Input),
+    let (pairs, []) = args.as_chunks::<2>() else {
+        return Err(WalletError::Input);
     };
-    let opts = parse_options(args, allowed)?;
-    let need = |key: &str| option(&opts, key).ok_or(WalletError::Input);
-    let policy = match option(&opts, "exportable") {
+    let (mut curve, mut exportable, mut wallet, mut path) = (None, None, None, None);
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--curve" => &mut curve,
+            "--exportable" => &mut exportable,
+            "--wallet" => &mut wallet,
+            "--path" => &mut path,
+            _ => return Err(WalletError::Input),
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return Err(WalletError::Input);
+        }
+    }
+    let policy = match exportable {
         Some("yes") => Policy::Exportable,
         None | Some("no") => Policy::SignOnly,
         _ => return Err(WalletError::Input),
     };
-    let curve = match option(&opts, "curve") {
+    let curve = match curve {
         None if operation == "create" => Curve::Ed25519,
         Some(s) => s.parse().map_err(|_| WalletError::Input)?,
         None => return Err(WalletError::Input),
     };
-    let origin = if operation == "derive" {
-        SignerOrigin::Derived {
-            wallet: need("wallet")?.into(),
-            path: need("path")?.into(),
-        }
-    } else if operation == "import" {
-        SignerOrigin::Imported
-    } else {
-        SignerOrigin::Random
+    let origin = match (operation, wallet, path) {
+        ("create", None, None) => SignerOrigin::Random,
+        ("import", None, None) => SignerOrigin::Imported,
+        ("derive", Some(wallet), Some(path)) => SignerOrigin::Derived {
+            wallet: wallet.into(),
+            path: path.into(),
+        },
+        _ => return Err(WalletError::Input),
     };
     let request = Create {
         name: name.into(),
@@ -247,8 +235,8 @@ fn session(vault: &Vault, name: &str, requested_ttl: u64) -> Result<()> {
 
 pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Result<()> {
     model::validate_name(name)?;
-    match operation {
-        "create" | "derive" | "import" => {
+    match (operation, args) {
+        ("create" | "derive" | "import", args) => {
             let request = parse_create(operation, name, args)?;
             if request.policy == Policy::Exportable || operation == "derive" {
                 macos::require_graphics()?;
@@ -268,8 +256,7 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
             }
             emit(&response)
         }
-        "public-key" => {
-            parse_options(args, &[])?;
+        ("public-key", []) => {
             macos::initialize_accessory()?;
             let context =
                 AuthContext::new(&format!("read the public key of signer \"{name}\""), false);
@@ -278,22 +265,15 @@ pub fn run(vault: &Vault, operation: &str, name: &str, args: &[String]) -> Resul
                 &Selection::default().read(vault, name, &context)?,
             )?)
         }
-        "sign" => {
-            parse_options(args, &[])?;
+        ("sign", []) => {
             let payload = read_payload(std::io::stdin().lock())?;
             macos::initialize_accessory()?;
             let context = AuthContext::new(&sign_reason(name, &payload), false);
             let key = Selection::default().read(vault, name, &context)?;
             emit(&signature_response(name, &key, &payload)?)
         }
-        "session" => {
-            let options = parse_options(args, &["ttl"])?;
-            // Without --ttl, follow the app setting.
-            let ttl = option(&options, "ttl").map_or(Ok(u64::MAX), parse_seconds)?;
-            session(vault, name, ttl)
-        }
-        "delete" => {
-            parse_options(args, &[])?;
+        ("session", args) => session(vault, name, parse_session_ttl(args)?),
+        ("delete", []) => {
             macos::require_graphics()?;
             macos::initialize_accessory()?;
             let updated = SignerCatalog::for_group(&vault.group)?
@@ -365,43 +345,60 @@ mod tests {
         assert!(session.accept("other", original(), None).is_err());
     }
 
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
     #[test]
-    fn strict_creation_options_reject_bad_export_choices_before_any_prompt() {
+    fn creation_defaults_and_export_choices_ignore_option_order() {
+        let default = parse_create("create", "bot", &[]).unwrap();
+        assert_eq!(default.curve, Curve::Ed25519);
+        assert_eq!(default.policy, Policy::SignOnly);
         for (op, base) in [
-            ("create", vec![]),
-            ("import", vec!["--curve", "ed25519"]),
-            (
-                "derive",
-                vec!["--wallet", "test", "--curve", "ed25519", "--path", "m/0'"],
-            ),
+            ("create", "--curve secp256k1"),
+            ("import", "--curve secp256k1"),
+            ("derive", "--path m/0 --curve secp256k1 --wallet test"),
         ] {
-            for bad in [
-                vec!["--exportable"],
-                vec!["--exportable", ""],
-                vec!["--exportable", "YES"],
-                vec!["--exportable", "true"],
-                vec!["--exportable", "yes "],
-                vec!["--exportable", "--curve"],
-                vec!["--exportable", "yes", "--exportable", "no"],
-                vec!["--exportable", "no", "--exportable", "no"],
-                vec!["--exportable=yes"],
-                vec!["--policy", "yes"],
-            ] {
-                let args = base
-                    .iter()
-                    .copied()
-                    .chain(bad)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                assert_eq!(parse_create(op, "agent", &args), Err(WalletError::Input));
+            let export = |choice: &str| {
+                let mut options = vec!["--exportable".into(), choice.into()];
+                options.extend(args(base));
+                parse_create(op, "bot", &options)
+            };
+            let request = export("yes").unwrap();
+            assert_eq!(request.curve, Curve::Secp256k1);
+            assert_eq!(request.policy, Policy::Exportable);
+            assert_eq!(export("no").unwrap().policy, Policy::SignOnly);
+            for bad in ["", "YES", "true", "yes ", "--curve"] {
+                assert_eq!(export(bad), Err(WalletError::Input), "{op} {bad:?}");
             }
         }
-        assert_eq!(
-            parse_create("create", "bot", &[]).unwrap().policy,
-            Policy::SignOnly
-        );
-        assert_eq!(parse_create("derive", "bot", &[]), Err(WalletError::Input));
-        assert_eq!(parse_create("export", "bot", &[]), Err(WalletError::Input));
+    }
+
+    #[test]
+    fn creation_rejects_invalid_options_and_requests() {
+        for (op, line) in [
+            ("export", ""),
+            ("create", "curve ed25519"),
+            ("create", "--curve"),
+            ("create", "--curve bad"),
+            ("create", "--policy yes"),
+            ("create", "--exportable=yes"),
+            ("create", "--exportable yes --exportable no"),
+            ("create", "--exportable no --exportable no"),
+            ("create", "--wallet test"),
+            ("create", "--path m/0'"),
+            ("import", ""),
+            ("import", "--curve ed25519 --wallet test"),
+            ("import", "--curve ed25519 --curve secp256k1"),
+            ("derive", "--path m/0' --wallet test"),
+            ("derive", "--path m/0' --curve ed25519"),
+            ("derive", "--wallet test --curve ed25519"),
+            ("derive", "--wallet test --curve ed25519 --path m/0"),
+            ("derive", "--wallet --test --curve ed25519 --path m/0'"),
+        ] {
+            let result = parse_create(op, "bot", &args(line));
+            assert_eq!(result, Err(WalletError::Input), "{op} {line}");
+        }
     }
 
     #[test]
@@ -503,27 +500,29 @@ mod tests {
     }
 
     #[test]
-    fn options_reject_unknown_repeated_and_dangling_keys() {
-        let args = |list: &[&str]| {
-            list.iter()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>()
-        };
-        let given = args(&["--curve", "secp256k1"]);
-        let options = parse_options(&given, &["curve"]).unwrap();
-        assert_eq!(option(&options, "curve"), Some("secp256k1"));
-        assert_eq!(option(&options, "path"), None);
-        for invalid in [
-            args(&["--curve"]),
-            args(&["curve", "ed25519"]),
-            args(&["--path", "m/0"]),
-            args(&["--curve", "ed25519", "--curve", "secp256k1"]),
-        ] {
-            assert!(parse_options(&invalid, &["curve"]).is_err());
+    fn commands_without_options_reject_extra_arguments() {
+        let vault = Vault { group: "".into() };
+        for op in ["public-key", "sign", "delete"] {
+            for line in ["extra", "--ttl 1"] {
+                let result = run(&vault, op, "bot", &args(line));
+                assert_eq!(result, Err(WalletError::Input), "{op} {line}");
+            }
         }
-        assert_eq!(parse_seconds("300"), Ok(300));
-        for invalid in ["", "-1", "1.5", "+3", "99999999999999999999"] {
-            assert!(parse_seconds(invalid).is_err());
+    }
+
+    #[test]
+    fn session_ttl_defaults_to_app_limit_or_accepts_one_decimal_u64() {
+        assert_eq!(parse_session_ttl(&[]), Ok(u64::MAX));
+        let ttl = |s: &str| parse_session_ttl(&["--ttl".into(), s.into()]);
+        assert_eq!(ttl("0"), Ok(0));
+        assert_eq!(ttl("00300"), Ok(300));
+        assert_eq!(ttl("18446744073709551615"), Ok(u64::MAX));
+        for bad in ["", "-1", "1.5", "+3", " 1", "１", "18446744073709551616"] {
+            assert_eq!(ttl(bad), Err(WalletError::Input), "{bad:?}");
+        }
+        for line in ["--ttl", "--other 1", "--ttl 1 extra", "--ttl 1 --ttl 2"] {
+            let result = parse_session_ttl(&args(line));
+            assert_eq!(result, Err(WalletError::Input), "{line}");
         }
     }
 

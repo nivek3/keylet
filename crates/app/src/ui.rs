@@ -1894,7 +1894,6 @@ mod tests {
         use crate::model::SignerOrigin;
 
         let mut app = test_app();
-        // “bot” matches another wallet. Only a match on the source should keep the query.
         app.wallets = ["bot", "trading"]
             .map(|name| WalletSummary::named(name.into()))
             .into();
@@ -1909,7 +1908,8 @@ mod tests {
                 path: "m/44'/501'/0'/0'".into(),
             }),
         }];
-        for (query, retained) in [("bot", ""), (" TrAd ", " TrAd ")] {
+        // All queries match the signer. Only the last also matches its source wallet.
+        for (query, retained) in [("ed25519", ""), ("bot", ""), (" TrAd ", " TrAd ")] {
             app.search = query.into();
             app.stage = Stage::Signers;
             app.selected_signer = Some("bot".into());

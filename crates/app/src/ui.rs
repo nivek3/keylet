@@ -599,7 +599,7 @@ impl WalletApp {
             WalletSetup::Create => "New wallet",
             WalletSetup::Import => "Import wallet",
         };
-        let (title, wallet) = match self.stage {
+        let (title, badge) = match self.stage {
             // Detail pages and deletion prompts have their own headings.
             Stage::Wallets
             | Stage::Signers
@@ -607,7 +607,7 @@ impl WalletApp {
             | Stage::Delete
             | Stage::DeleteSigner => return,
             Stage::Settings if !self.message.is_empty() => return,
-            Stage::Settings => (Self::SETTINGS_TITLE, None),
+            Stage::Settings => (Self::SETTINGS_TITLE, Some(crate::BUILD_INFO)),
             Stage::Welcome => ("Add to Keylet", None),
             Stage::NewSigner => ("New Signer", None),
             Stage::Secrets if self.session == Session::Import => {
@@ -627,7 +627,7 @@ impl WalletApp {
             }
             Stage::Fatal => ("Unable to open the wallet", None),
         };
-        theme::page_header(ui, title, wallet);
+        theme::page_header(ui, title, badge);
     }
 
     fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {

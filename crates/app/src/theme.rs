@@ -1047,19 +1047,19 @@ pub fn footnote_action(ui: &mut Ui, text: &str, action: &str) -> egui::Response 
     .inner
 }
 
-pub fn page_header(ui: &mut Ui, title: &str, wallet: Option<&str>) -> egui::Response {
+pub fn page_header(ui: &mut Ui, title: &str, badge: Option<&str>) -> egui::Response {
     let p = palette(ui);
     let response = ui
         .horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(title).heading()).wrap());
-            if let Some(wallet) = wallet {
+            if let Some(badge) = badge {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     Frame::new()
                         .fill(p.selected)
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(wallet).size(12.0)).truncate());
+                            ui.add(egui::Label::new(RichText::new(badge).size(12.0)).truncate());
                         });
                 });
             }

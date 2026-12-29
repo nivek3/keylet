@@ -1,27 +1,22 @@
 //! Embed the checked-out revision in the app and its command-line helper.
-use std::process::Command;
+use std::path::Path;
+use vergen_gitcl::{Emitter, Gitcl};
 
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let git = Gitcl::builder().sha(true).build();
+    let mut emitter = Emitter::default();
+    if emitter.fail_on_error().add_instructions(&git).is_err() {
+        println!("cargo::rustc-env=VERGEN_GIT_SHA=unknown");
+        return Ok(());
     }
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
-}
 
-fn revision() -> Option<String> {
-    // HEAD changes on checkout, but a commit updates only the branch ref.
-    // Ask Git for both paths so linked worktrees work too.
-    let head = git(&["rev-parse", "--git-path", "HEAD"])?;
-    println!("cargo::rerun-if-changed={head}");
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        let path = git(&["rev-parse", "--git-path", &branch])?;
-        println!("cargo::rerun-if-changed={path}");
+    // In a linked worktree vergen only watches HEAD. Its reflog changes on each commit.
+    if let [head] = emitter.cargo_rerun_if_changed().as_slice() {
+        let log = Path::new(head).with_file_name("logs/HEAD");
+        if log.is_file() {
+            println!("cargo::rerun-if-changed={}", log.display());
+        }
     }
-    git(&["rev-parse", "--verify", "--short", "HEAD"])
-}
-
-fn main() {
-    let commit = revision().unwrap_or_else(|| "unknown".into());
-    println!("cargo::rustc-env=KEYLET_COMMIT={commit}");
+    emitter.emit()?;
+    Ok(())
 }

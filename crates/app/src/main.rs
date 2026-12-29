@@ -22,7 +22,7 @@ const BUILD_INFO: &str = concat!(
     "Keylet ",
     env!("CARGO_PKG_VERSION"),
     " (",
-    env!("KEYLET_COMMIT"),
+    env!("VERGEN_GIT_SHA"),
     ")"
 );
 

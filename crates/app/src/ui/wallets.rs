@@ -1075,7 +1075,7 @@ mod tests {
                 test_ui::click(&mut input, bar.right_center() - egui::vec2(16., 0.));
             }
             draw(&mut app, input);
-            assert!(app.search.is_empty());
+            assert_eq!(app.search, "");
             assert!(
                 selected_row_visible(&draw(&mut app, screen()), name),
                 "{name} after {clear:?}"

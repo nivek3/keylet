@@ -117,7 +117,7 @@ fn check_error_reveal(mut app: WalletApp, button: &str, width: f32, height: f32)
         let mut click = screen();
         test_ui::click(&mut click, test_ui::text_rect(&out, button).center());
         out = settle(&mut app, click);
-        assert!(!app.message.is_empty());
+        assert_ne!(app.message, "");
         assert!(visible(&out, &app.message), "{button} at {width}×{height}");
         out = settle(&mut app, scroll(48.));
         assert!(!visible(&out, &app.message));

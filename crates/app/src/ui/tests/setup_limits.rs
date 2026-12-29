@@ -58,10 +58,27 @@ fn submit_details(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInpu
 
 #[test]
 fn each_failed_continue_reveals_the_error_once_at_minimum_window_size() {
-    let ctx = test_ui::context();
     let mut app = import_details(Curve::Secp256k1);
     app.name = "My Wallet".into();
-    let screen = || test_ui::screen(660., 440.);
+    check_error_reveal(app, "Continue", 660., 440.);
+}
+
+#[test]
+fn each_failed_import_reveals_the_error_once() {
+    for (words, width, height) in [(24, 920., 640.), (12, 660., 440.)] {
+        let mut app = import_details(Curve::Secp256k1);
+        app.stage = Stage::Secrets;
+        app.import
+            .mnemonic
+            .paste(0, Some(&"abstract ".repeat(words)))
+            .unwrap();
+        check_error_reveal(app, "Import", width, height);
+    }
+}
+
+fn check_error_reveal(mut app: WalletApp, button: &str, width: f32, height: f32) {
+    let ctx = test_ui::context();
+    let screen = || test_ui::screen(width, height);
     let settle = |app: &mut WalletApp, input| {
         let mut draw =
             |raw| test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true));
@@ -79,19 +96,30 @@ fn each_failed_continue_reveals_the_error_once_at_minimum_window_size() {
             )
         })
     };
-    let mut out = settle(&mut app, screen());
-    for _ in 0..2 {
-        let mut click = screen();
-        click_continue(&mut click, &out);
-        out = settle(&mut app, click);
-        assert!(visible(&out, &app.message));
-        let mut scroll = screen();
-        scroll.events.push(Event::MouseWheel {
+    let scroll = |delta| {
+        let mut input = screen();
+        input
+            .events
+            .push(Event::PointerMoved(egui::pos2(width * 0.75, height * 0.5)));
+        input.events.push(Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0., 150.),
+            delta: egui::vec2(0., delta),
             modifiers: egui::Modifiers::NONE,
         });
-        out = settle(&mut app, scroll);
+        input
+    };
+    let mut out = settle(&mut app, screen());
+    if app.stage == Stage::Secrets {
+        out = settle(&mut app, scroll(-1000.));
+    }
+    for _ in 0..2 {
+        assert!(visible(&out, button));
+        let mut click = screen();
+        test_ui::click(&mut click, test_ui::text_rect(&out, button).center());
+        out = settle(&mut app, click);
+        assert_ne!(app.message, "");
+        assert!(visible(&out, &app.message), "{button} at {width}×{height}");
+        out = settle(&mut app, scroll(48.));
         assert!(!visible(&out, &app.message));
     }
 }

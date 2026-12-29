@@ -612,6 +612,7 @@ impl WalletApp {
         } else {
             &mut self.wallet_edits
         };
+        let was_filtered = !self.search.trim().is_empty();
         // An Escape can be followed by a new search in the same pass.
         let cleared = edits.clear_before_search(ui.ctx(), !self.search.is_empty());
         if cleared {
@@ -636,6 +637,12 @@ impl WalletApp {
         if cleared || escape || search.changed() {
             self.revealed.clear();
             self.clipboard.clear();
+        }
+        if was_filtered
+            && self.search.trim().is_empty()
+            && matches!(self.stage, Stage::Wallets | Stage::Signers)
+        {
+            self.reveal_sidebar_selection = true;
         }
         self.sync_search_selection();
         ui.add_space(12.0);
@@ -993,11 +1000,9 @@ mod tests {
         assert_eq!(app.selected_wallet.as_deref(), Some("beta"));
     }
 
-    #[test]
-    fn arrow_keys_scroll_the_selected_row_into_view_when_wrapping() {
-        let ctx = test_ui::context();
+    fn long_sidebar() -> WalletApp {
         let mut app = super::super::tests::test_app();
-        app.wallets = (1..=10)
+        app.wallets = (1..=12)
             .map(|i| WalletSummary::named(format!("Wallet {i}")))
             .collect();
         app.signers = ["Home", "Office", "Travel"]
@@ -1006,6 +1011,23 @@ mod tests {
                 ..Default::default()
             })
             .into();
+        app
+    }
+
+    fn selected_row_visible(output: &egui::FullOutput, name: &str) -> bool {
+        let label = test_ui::text_rect(output, name);
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+                egui::Shape::Rect(row) if row.fill == theme::palette_for(false).accent
+                    && row.rect.contains_rect(label) && shape.clip_rect.contains_rect(row.rect)
+            )
+        })
+    }
+
+    #[test]
+    fn arrow_keys_scroll_the_selected_row_into_view_when_wrapping() {
+        let ctx = test_ui::context();
+        let mut app = long_sidebar();
         let screen = || test_ui::screen(900., 600.);
         let mut draw =
             |input| test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true));
@@ -1016,14 +1038,61 @@ mod tests {
             draw(input);
             draw(screen());
             let output = draw(screen());
-            let label = test_ui::text_rect(&output, name);
             assert!(
-                output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Rect(row) if row.fill == theme::palette_for(false).accent
-                        && row.rect.contains_rect(label) && shape.clip_rect.contains_rect(row.rect)
-                )),
+                selected_row_visible(&output, name),
                 "selected sidebar row {name} should be fully visible"
             );
+        }
+    }
+
+    #[test]
+    fn clearing_search_reveals_the_selected_row_once() {
+        for (name, clear) in [
+            ("Travel", Some(Key::Escape)),
+            ("Travel", None),
+            ("Wallet 12", Some(Key::Backspace)),
+        ] {
+            let ctx = test_ui::context();
+            let mut app = long_sidebar();
+            app.search = format!(" {name} ");
+            let screen = || test_ui::screen(900., 600.);
+            let draw = |app: &mut WalletApp, input| {
+                test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+            };
+            let mut find = screen();
+            find.events.push(test_ui::shortcut(Key::F));
+            draw(&mut app, find);
+            assert!(selected_row_visible(&draw(&mut app, screen()), name));
+
+            let mut input = screen();
+            if let Some(key) = clear {
+                if key == Key::Backspace {
+                    input.events.push(test_ui::shortcut(Key::A));
+                }
+                test_ui::press(&mut input, key);
+            } else {
+                let bar = ctx.read_response(Id::new(SEARCH_BACKGROUND)).unwrap().rect;
+                test_ui::click(&mut input, bar.right_center() - egui::vec2(16., 0.));
+            }
+            draw(&mut app, input);
+            assert_eq!(app.search, "");
+            assert!(
+                selected_row_visible(&draw(&mut app, screen()), name),
+                "{name} after {clear:?}"
+            );
+
+            let mut scroll = screen();
+            scroll.events.extend([
+                Event::PointerMoved(egui::pos2(100., 300.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., 1000.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            draw(&mut app, scroll);
+            draw(&mut app, screen());
+            assert!(!selected_row_visible(&draw(&mut app, screen()), name));
         }
     }
 

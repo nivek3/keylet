@@ -551,7 +551,7 @@ impl WalletApp {
             Stage::DeleteSigner => self.show_delete_signer(ui, focused),
             Stage::Settings => self.show_settings(ui, ctx),
             Stage::Details => reveal_error = self.show_details(ui),
-            Stage::Secrets => self.show_secrets(ui, ctx, focused),
+            Stage::Secrets => reveal_error = self.show_secrets(ui, ctx, focused),
             Stage::Reveal => self.show_reveal(ui, focused),
             Stage::Backup => self.show_backup(ui, ctx, focused),
             Stage::Confirm => self.show_confirm(ui, focused),

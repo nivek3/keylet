@@ -2,10 +2,7 @@ use super::import_phrase::{import_details, key_input, screen, select_all_input};
 use super::*;
 
 fn draw(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
-    test_ui::padded_panel(ctx, input, 16, |ui| match app.stage {
-        Stage::NewSigner => app.show_new_signer(ui, true),
-        _ => app.show_details(ui),
-    })
+    test_ui::padded_panel(ctx, input, 16, |ui| app.content(ui, ctx, true))
 }
 
 fn paste(app: &mut WalletApp, ctx: &egui::Context, label: &str, value: &str) {
@@ -49,6 +46,69 @@ fn submit_details(app: &mut WalletApp, ctx: &egui::Context, input: egui::RawInpu
     draw(app, ctx, click);
 }
 
+#[test]
+fn each_failed_continue_reveals_the_error_once_at_minimum_window_size() {
+    let ctx = test_ui::context();
+    let mut app = import_details(Curve::Secp256k1);
+    app.name = "My Wallet".into();
+    let screen = || test_ui::screen(660., 440.);
+    let settle = |app: &mut WalletApp, input| {
+        let mut draw =
+            |raw| test_ui::padded_panel(&ctx, raw, 0, |ui| app.wallet_browser(ui, &ctx, true));
+        let mut out = draw(input);
+        for _ in 0..30 {
+            out = draw(screen());
+        }
+        out
+    };
+    let visible = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == label
+                    && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+            )
+        })
+    };
+    let mut out = settle(&mut app, screen());
+    for _ in 0..2 {
+        let mut click = screen();
+        test_ui::click(&mut click, test_ui::text_rect(&out, "Continue").center());
+        out = settle(&mut app, click);
+        assert!(visible(&out, &app.message));
+        let mut scroll = screen();
+        scroll.events.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., 150.),
+            modifiers: egui::Modifiers::NONE,
+        });
+        out = settle(&mut app, scroll);
+        assert!(!visible(&out, &app.message));
+    }
+}
+
+#[test]
+fn continue_explains_wallet_name_errors_before_other_fields() {
+    let ctx = test_ui::context();
+    let mut app = test_app();
+    app.start_wallet_setup(WalletSetup::Import);
+    app.path = "invalid".into();
+    app.expected = "0x123".into();
+    for (name, hint) in [
+        ("", "Enter a wallet name"),
+        ("My Wallet", "no spaces"),
+        ("_demo", "Start"),
+        (&"x".repeat(65), "64"),
+        (&"x".repeat(2048), "replace"),
+    ] {
+        paste(&mut app, &ctx, "Wallet name", name);
+        submit_details(&mut app, &ctx, screen());
+        assert_eq!(app.stage, Stage::Details);
+        assert!(app.message.contains(hint), "{}", app.message);
+        assert!(!app.message.contains("passphrase"));
+        assert!(name.is_empty() || !app.message.contains(name));
+    }
+}
+
 fn check_details(app: &mut WalletApp, ctx: &egui::Context, label: &str, valid: &str) {
     for (suffix, stage) in [
         ("xy", Stage::Details),
@@ -60,6 +120,41 @@ fn check_details(app: &mut WalletApp, ctx: &egui::Context, label: &str, valid: &
         submit_details(app, ctx, screen());
         assert_eq!(app.stage, stage, "{:?} {label}", app.setup);
         assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
+    }
+}
+
+#[test]
+fn continue_guides_path_then_identifier_corrections_for_each_curve() {
+    for (curve, expected, _) in IDENTIFIER_FIELDS {
+        let field = setup::path_label(curve);
+        let (hint, valid_path, identifier) = match curve {
+            Curve::Secp256k1 => ("Ethereum BIP-44", "m/44'/60'/0'/0/0", "Ethereum address"),
+            Curve::Ed25519 => (
+                "fully hardened Solana",
+                "m/44'/501'/0'/0'",
+                "Ed25519 public key",
+            ),
+        };
+        let ctx = test_ui::context();
+        let mut app = import_details(curve);
+        paste(&mut app, &ctx, expected, &"x".repeat(2048));
+        paste(&mut app, &ctx, field, &"x".repeat(2048));
+        submit_details(&mut app, &ctx, screen());
+        assert!(app.message.contains("path") && app.message.contains("replace"));
+
+        paste(&mut app, &ctx, field, "m/44'/60'/0'/0");
+        submit_details(&mut app, &ctx, screen());
+        assert!(app.message.contains(hint) && app.message.contains(valid_path));
+        paste(&mut app, &ctx, field, valid_path);
+        submit_details(&mut app, &ctx, screen());
+        assert!(app.message.contains(identifier) && app.message.contains("replace"));
+
+        paste(&mut app, &ctx, expected, "0x123");
+        submit_details(&mut app, &ctx, screen());
+        assert_eq!(
+            app.message,
+            format!("Enter a 0x-prefixed {identifier} or leave it blank.")
+        );
     }
 }
 
@@ -560,6 +655,10 @@ fn collapsing_advanced_keeps_path_edits_before_continue() {
         assert!(!app.advanced_details);
         assert_eq!(app.path.complete(), Ok(path));
         assert_eq!(app.stage, stage);
+        if stage == Stage::Details {
+            assert!(app.message.contains("Advanced preview options"));
+            assert!(app.message.contains("Ethereum BIP-44"));
+        }
         assert_eq!(app.message.is_empty(), stage == Stage::Secrets);
     }
 }

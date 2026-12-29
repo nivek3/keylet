@@ -1,5 +1,5 @@
 //! Embed the checked-out revision in the app and its command-line helper.
-use std::{path::Path, process::Command};
+use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
@@ -10,10 +10,6 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn revision() -> Option<String> {
-    // An unpacked source archive may be inside an unrelated repository.
-    if !Path::new("../../.git").exists() {
-        return None;
-    }
     // HEAD changes on checkout, but a commit updates only the branch ref.
     // Ask Git for both paths so linked worktrees work too.
     let head = git(&["rev-parse", "--git-path", "HEAD"])?;

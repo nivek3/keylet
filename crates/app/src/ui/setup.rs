@@ -386,7 +386,13 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_secrets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+    /// Return true to scroll this failed import's error into view.
+    pub(super) fn show_secrets(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        focused: bool,
+    ) -> bool {
         if self.session == Session::Import {
             self.path_hint(ui);
         } else {
@@ -445,7 +451,9 @@ impl WalletApp {
             && let Err(error) = self.submit_secrets()
         {
             self.message = error.user_message().into();
+            return self.setup == WalletSetup::Import;
         }
+        false
     }
 
     fn save_without_verification(&mut self) {

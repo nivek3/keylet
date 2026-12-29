@@ -190,6 +190,8 @@ The [Node.js](node/README.md#sign-with-a-local-signer) and [Python](python/READM
 
 In the default build, signer keys are device-local and sign-only. To permanently remove a key, run `"$keylet" signer delete <name>` and authenticate.
 
+If an older signer shows **Unavailable** after verification, choose **Review Legacy Signer…** in its details. Authenticate to check the legacy record against the public key cached on this Mac. Check the name and public key before ticking the confirmation box, clicking **Delete** and authenticating again. Keylet stops if the record is unrecognized, the matching cache is missing or the item changed. A random key may be the only copy. Deletion is permanent.
+
 **Keylet development builds with private key export enabled only.** In the signed app, select “Allow private key export” at creation or pass `--exportable yes` to `signer create`, `signer derive`, or `signer import`. Existing signers cannot opt in. Running `signer export <name>` with the development executable opens a verification window. The terminal never receives the private key. Each reveal or copy requires fresh authentication. The key is shown for up to 60 seconds. After 30 seconds the app attempts to clear its own clipboard entry. Other apps may retain copies. Use disposable test keys only.
 
 ## Development and documentation

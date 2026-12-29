@@ -196,13 +196,19 @@ impl<'a, T> FilteredList<'a, T> {
         ui: &mut egui::Ui,
         title: &str,
         selected: Option<ListItem<'_>>,
+        reveal_selection: bool,
         subtitle: impl Fn(&T) -> String,
     ) -> Option<String> {
         sidebar_heading(ui, title, self.visible().count());
         let mut clicked = None;
         for entry in self.visible() {
             let item = (self.item)(entry);
-            if theme::sidebar_row(ui, item, selected == Some(item), || subtitle(entry)).clicked() {
+            let is_selected = selected == Some(item);
+            let row = theme::sidebar_row(ui, item, is_selected, || subtitle(entry));
+            if is_selected && reveal_selection {
+                row.scroll_to_me(None);
+            }
+            if row.clicked() {
                 clicked = Some(item.name().to_owned());
             }
             ui.add_space(2.0);
@@ -233,13 +239,14 @@ impl WalletApp {
     }
 
     fn sidebar_rows(&mut self, ui: &mut egui::Ui) {
+        let reveal = std::mem::take(&mut self.reveal_sidebar_selection);
         let wallets = self.wallet_list();
         let selected = match (wallets.selected, self.stage) {
             (_, Stage::Signers | Stage::NewSigner | Stage::DeleteSigner) => None,
             (Some(name), stage) if stage != Stage::Wallets => Some(ListItem::Wallet(name)),
             _ => wallets.displayed_item(),
         };
-        if let Some(name) = wallets.rows(ui, "Wallets", selected, |entry| {
+        if let Some(name) = wallets.rows(ui, "Wallets", selected, reveal, |entry| {
             entry
                 .ethereum_address
                 .as_deref()
@@ -255,7 +262,7 @@ impl WalletApp {
             Stage::DeleteSigner => signers.selected.map(ListItem::Signer),
             _ => None,
         };
-        if let Some(name) = signers.rows(ui, "Signers", selected, signer_subtitle) {
+        if let Some(name) = signers.rows(ui, "Signers", selected, reveal, signer_subtitle) {
             self.select_signer(name);
         }
     }
@@ -634,6 +641,7 @@ impl WalletApp {
         ui.add_space(12.0);
         egui::ScrollArea::vertical()
             .id_salt("wallet-list")
+            .animated(false) // An immediate reverse step must not keep scrolling to the old row.
             .auto_shrink([false, false])
             .show(ui, |ui| self.sidebar_rows(ui));
     }
@@ -647,7 +655,7 @@ impl WalletApp {
             }
             items.next().or(Some(first))
         }
-        let next = {
+        let (next, changed) = {
             let wallets = self.wallet_list();
             let signers = self.signer_list();
             let mut items = wallets
@@ -659,17 +667,19 @@ impl WalletApp {
                 Stage::Signers => signers.displayed_item(),
                 _ => None,
             };
-            match current {
+            let next = match current {
                 Some(current) if forward => after(items, current),
                 Some(current) => after(items.rev(), current),
                 None => items.next(),
-            }
+            };
+            (next, next != current)
         };
         match next {
             Some(ListItem::Wallet(name)) => self.select_wallet(name.to_owned()),
             Some(ListItem::Signer(name)) => self.select_signer(name.to_owned()),
-            None => {}
+            None => return,
         }
+        self.reveal_sidebar_selection = self.sidebar_visible && changed;
     }
 
     fn browser_shortcuts(&mut self, ui: &egui::Ui) -> Option<PendingNavigation> {
@@ -824,6 +834,10 @@ impl WalletApp {
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                     self.step_selection(false);
                 }
+                // The sidebar has already rendered this pass.
+                if self.reveal_sidebar_selection {
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -977,6 +991,40 @@ mod tests {
         app.search = "missing".into();
         app.step_selection(true);
         assert_eq!(app.selected_wallet.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn arrow_keys_scroll_the_selected_row_into_view_when_wrapping() {
+        let ctx = test_ui::context();
+        let mut app = super::super::tests::test_app();
+        app.wallets = (1..=10)
+            .map(|i| WalletSummary::named(format!("Wallet {i}")))
+            .collect();
+        app.signers = ["Home", "Office", "Travel"]
+            .map(|name| SignerSummary {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into();
+        let screen = || test_ui::screen(900., 600.);
+        let mut draw =
+            |input| test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true));
+        draw(screen());
+        for (key, name) in [(Key::ArrowUp, "Travel"), (Key::ArrowDown, "Wallet 1")] {
+            let mut input = screen();
+            test_ui::press(&mut input, key);
+            draw(input);
+            draw(screen());
+            let output = draw(screen());
+            let label = test_ui::text_rect(&output, name);
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(row) if row.fill == theme::palette_for(false).accent
+                        && row.rect.contains_rect(label) && shape.clip_rect.contains_rect(row.rect)
+                )),
+                "selected sidebar row {name} should be fully visible"
+            );
+        }
     }
 
     #[test]

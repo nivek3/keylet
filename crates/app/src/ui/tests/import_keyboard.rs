@@ -2,13 +2,6 @@ use super::import_phrase::*;
 use super::*;
 use egui::ImeEvent;
 
-fn preedit(text: &str) -> [Event; 2] {
-    [
-        Event::Ime(ImeEvent::Enabled),
-        Event::Ime(ImeEvent::Preedit(text.into())),
-    ]
-}
-
 fn commit(text: impl Into<String>) -> [Event; 2] {
     [
         Event::Ime(ImeEvent::Commit(text.into())),
@@ -19,7 +12,7 @@ fn commit(text: impl Into<String>) -> [Event; 2] {
 fn secret_text(value: String, ime: bool) -> egui::RawInput {
     let mut input = screen();
     if ime {
-        input.events.extend(preedit("a"));
+        input.events.extend(test_ui::ime_preedit("a"));
         input.events.push(Event::Ime(ImeEvent::Commit(value)));
     } else {
         input.events.push(Event::Text(value));
@@ -95,13 +88,13 @@ fn ime_commit_after_click_or_reverse_selection_never_submits_the_candidate() {
                     let pos = test_ui::text_rect(&out, label).left_bottom();
                     test_ui::click(&mut input, pos + egui::vec2(50.0, 20.0));
                     if !initial.is_empty() {
-                        input.events.extend(select_all_input().events);
+                        input.events.push(shortcut(egui::Key::A));
                     }
                 } else {
                     ctx.memory_mut(|m| m.request_focus(Id::new(id)));
                     input = key_input(egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
                 }
-                input.events.extend(preedit("a"));
+                input.events.extend(test_ui::ime_preedit("a"));
                 if split {
                     let composing = import_frame(&mut app, &ctx, input);
                     assert!(composing.platform_output.ime.is_some());
@@ -138,7 +131,7 @@ fn long_ime_preedit_can_commit_a_passphrase_at_the_byte_limit() {
     for (id, split) in passphrase::PASSPHRASE_IDS.into_iter().zip([true, false]) {
         ctx.memory_mut(|m| m.request_focus(Id::new(id)));
         let mut input = screen();
-        input.events.extend(preedit("zhongguo"));
+        input.events.extend(test_ui::ime_preedit("zhongguo"));
         if split {
             import_frame(&mut app, &ctx, input);
             input = screen();
@@ -163,7 +156,7 @@ fn incomplete_passphrases_require_clearing_or_full_replacement() {
         test_ui::press(&mut edit, egui::Key::Backspace);
         if ime {
             // Ignoring a long candidate must not undo an earlier lost suffix.
-            edit.events.extend(preedit("zhongguo"));
+            edit.events.extend(test_ui::ime_preedit("zhongguo"));
             edit.events.extend(commit("中"));
             test_ui::press(&mut edit, egui::Key::Backspace);
         }

@@ -616,20 +616,12 @@ pub(crate) use tests::with_preferences_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{KeyRequest, StoredWallet, WalletSeed};
+    use crate::model::{KeyRequest, WalletSeed, fixtures};
     use std::os::unix::fs::PermissionsExt;
     use tempfile::{TempDir, tempdir};
 
-    fn public_wallet() -> StoredWallet {
-        StoredWallet {
-            version: 1,
-            mnemonic: "test test test test test test test test test test test junk".into(),
-            passphrase: String::new(),
-        }
-    }
-
     fn rederive_public_wallet(hints: &[WalletSummary]) -> Result<Vec<WalletSummary>> {
-        let wallet = public_wallet();
+        let wallet = fixtures::wallet("");
         Ok(vec![WalletSummary::refresh("public-test", &wallet, hints)?])
     }
 
@@ -643,12 +635,27 @@ mod tests {
         }
     }
 
+    // Keep the scope outside authentication so a timeout releases any held lock
+    // before the scope joins the writer.
+    fn write_during_authentication<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        write: impl FnOnce() -> Result<()> + Send + 'scope,
+    ) -> Result<()> {
+        let (send, receive) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = send.send(write());
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("authentication must not block catalog writers")
+    }
+
     #[test]
     fn address_refresh_preserves_accounts_saved_by_another_window() {
         let (_dir, catalog) = fixture();
         let window = rederive_public_wallet(&[]).unwrap().remove(0);
         catalog.upsert(window.clone()).unwrap();
-        let seed = WalletSeed::new(&public_wallet()).unwrap();
+        let seed = WalletSeed::new(&fixtures::wallet("")).unwrap();
         let refresh = |request: &KeyRequest| {
             Catalog::refresh_address(Some(&catalog), &window, |hints| {
                 seed.refresh_address(request, hints)
@@ -679,16 +686,8 @@ mod tests {
         let newer = rederive_public_wallet(&[]).unwrap().remove(0);
         let result = std::thread::scope(|scope| {
             Catalog::refresh_address(Some(&catalog), &window, |hints| {
-                let (send, receive) = std::sync::mpsc::channel();
-                let catalog = &catalog;
-                let entry = newer.clone();
-                scope.spawn(move || {
-                    let _ = send.send(catalog.upsert(entry));
-                });
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("authentication must not block catalog writers")?;
-                WalletSeed::new(&public_wallet())?.refresh_address(&request, hints)
+                write_during_authentication(scope, || catalog.upsert(newer.clone()))?;
+                WalletSeed::new(&fixtures::wallet(""))?.refresh_address(&request, hints)
             })
         })
         .unwrap();
@@ -736,15 +735,7 @@ mod tests {
         let result = std::thread::scope(|scope| {
             catalog.sync(&window, |hints| {
                 assert_eq!(hints, []);
-                let (send, receive) = std::sync::mpsc::channel();
-                let catalog = &catalog;
-                let entry = newer.clone();
-                scope.spawn(move || {
-                    let _ = send.send(catalog.upsert(entry));
-                });
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("a catalog writer must finish while sync waits for authentication")?;
+                write_during_authentication(scope, || catalog.upsert(newer.clone()))?;
                 Ok(vec![WalletSummary::named("stale-snapshot".into())])
             })
         });
@@ -1050,14 +1041,7 @@ mod tests {
             catalog.upsert(wallet.clone()).unwrap();
             let updated = std::thread::scope(|scope| {
                 Catalog::remove_after(Some(&catalog), "same", |_| {
-                    let (send, receive) = std::sync::mpsc::channel();
-                    let catalog = &catalog;
-                    scope.spawn(move || {
-                        let _ = send.send(catalog.upsert(write));
-                    });
-                    receive
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .expect("authentication must not block catalog writers")
+                    write_during_authentication(scope, || catalog.upsert(write))
                 })
             });
             assert_eq!(updated, Ok(false));
@@ -1497,15 +1481,7 @@ mod tests {
         let concurrent = std::thread::scope(|scope| {
             catalog.sync(|existing| {
                 assert_eq!(existing, []);
-                let (send, receive) = std::sync::mpsc::channel();
-                let catalog = &catalog;
-                let entry = cli_entry.clone();
-                scope.spawn(move || {
-                    let _ = send.send(catalog.upsert(entry));
-                });
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("concurrent CLI writer must finish while sync waits")?;
+                write_during_authentication(scope, || catalog.upsert(cli_entry.clone()))?;
                 let mut without_origin = cli_entry.clone();
                 without_origin.origin = None;
                 Ok(vec![without_origin])

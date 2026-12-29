@@ -564,7 +564,7 @@ mod tests {
                     "0"
                 };
                 let mut events = vec![
-                    test_ui::key_event(Key::A, Modifiers::COMMAND),
+                    test_ui::shortcut(Key::A),
                     Event::Paste(format!("{valid}89")),
                     test_ui::key_event(Key::Backspace, Modifiers::NONE),
                 ];
@@ -596,7 +596,7 @@ mod tests {
                 back(),
                 forward(),
                 forward(),
-                test_ui::key_event(Key::A, Modifiers::COMMAND),
+                test_ui::shortcut(Key::A),
                 Event::Text("x".into()),
             ],
         );
@@ -613,11 +613,13 @@ mod tests {
             ("000000000012345", false),
         ] {
             let mut view = custom_view();
-            let select_all = test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND);
             let (_, action) = edit_with_events(
                 &mut view,
                 "0",
-                vec![select_all, egui::Event::Paste(text.into())],
+                vec![
+                    test_ui::shortcut(egui::Key::A),
+                    egui::Event::Paste(text.into()),
+                ],
             );
             assert_eq!(
                 action.is_some(),
@@ -719,7 +721,7 @@ mod tests {
         draw(&mut view, focus);
         let mut edit = screen();
         edit.events.extend([
-            test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND),
+            test_ui::shortcut(egui::Key::A),
             egui::Event::Paste("44".into()),
         ]);
         test_ui::click(&mut edit, checkbox);

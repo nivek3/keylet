@@ -873,8 +873,12 @@ mod tests {
 
     use super::phrase::phrase_actions;
     use super::setup::saved_message;
-    use crate::model::{StoredWallet, record::Policy};
-    use crate::test_ui::{self, labels};
+    use crate::model::{
+        StoredWallet,
+        fixtures::{self, WORDS},
+        record::Policy,
+    };
+    use crate::test_ui::{self, labels, shortcut};
     use eframe::egui::{Id, TextBuffer, TextEdit};
     use zeroize::Zeroize;
 
@@ -1162,25 +1166,25 @@ mod tests {
         );
     }
 
-    fn backup_app(phrase: &str) -> WalletApp {
+    fn wallet_details(setup: WalletSetup) -> WalletApp {
+        let mut app = test_app();
+        app.start_wallet_setup(setup);
+        app.name = "demo".into();
+        app
+    }
+
+    fn backup_app() -> WalletApp {
         let mut app = test_app();
         app.stage = Stage::Reveal;
         app.setup = WalletSetup::Create;
-        app.pending = Some(PendingWallet::new(
-            StoredWallet {
-                version: 1,
-                mnemonic: phrase.into(),
-                passphrase: String::new(),
-            },
-            app.setup,
-        ));
+        app.pending = Some(PendingWallet::new(fixtures::wallet(""), app.setup));
         app
     }
 
     #[test]
     fn masked_backup_keeps_controls_in_place_and_requires_focus_to_skip() {
         for width in [332., 392., 420., 560.] {
-            let mut app = backup_app(import_phrase::WORDS);
+            let mut app = backup_app();
             let ctx = test_ui::context();
             let draw = |app: &mut WalletApp, click, focused| {
                 let mut input = test_ui::screen(width + 32., 500.);
@@ -1233,7 +1237,7 @@ mod tests {
     #[test]
     fn backup_requires_show_again_after_expiry_or_focus_loss() {
         let ctx = test_ui::context();
-        let mut app = backup_app(import_phrase::WORDS);
+        let mut app = backup_app();
         let screen = || test_ui::screen(590., 540.);
         let draw = |app: &mut WalletApp, mut input: egui::RawInput| {
             eframe::App::raw_input_hook(app, &ctx, &mut input);
@@ -1448,17 +1452,16 @@ mod tests {
                 });
             (app.search.clone(), copy)
         };
-        let select_all = || test_ui::key_event(egui::Key::A, egui::Modifiers::COMMAND);
         frame(Stage::Wallets, vec![]);
         ctx.memory_mut(|m| m.request_focus(Id::new(wallets::SEARCH_ID)));
-        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Copy]);
+        let (value, copy) = frame(Stage::Wallets, vec![shortcut(egui::Key::A), Event::Copy]);
         assert_eq!(value, "public fixture");
         assert_eq!(copy.as_deref(), Some("public fixture"));
         for stage in [Stage::Secrets, Stage::Confirm, Stage::ViewPhrase] {
             let (value, copy) = frame(
                 stage,
                 vec![
-                    select_all(),
+                    shortcut(egui::Key::A),
                     Event::Copy,
                     Event::Cut,
                     Event::Paste("blocked".into()),
@@ -1468,7 +1471,7 @@ mod tests {
             assert!(copy.is_none());
             assert!(ctx.memory(|m| m.has_focus(Id::new(wallets::SEARCH_ID))));
         }
-        let (value, copy) = frame(Stage::Wallets, vec![select_all(), Event::Cut]);
+        let (value, copy) = frame(Stage::Wallets, vec![shortcut(egui::Key::A), Event::Cut]);
         assert_eq!(value, "");
         assert_eq!(copy.as_deref(), Some("public fixture"));
         let (value, _) = frame(Stage::Wallets, vec![Event::Paste(copy.unwrap())]);

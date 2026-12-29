@@ -18,16 +18,12 @@ fn reverse_selection_must_not_save_the_ime_candidate_after_a_long_commit() {
             Event::Ime(ImeEvent::Preedit("15".into())),
         ]);
         form.draw(focus.events);
-        form.draw([
-            Event::Ime(ImeEvent::Disabled),
-            Event::Ime(ImeEvent::Commit("5".repeat(64 * 1024))),
-            Event::Ime(ImeEvent::Disabled),
-        ]);
+        form.draw(test_ui::delayed_commit("5".repeat(64 * 1024)));
         form.draw([test_ui::key_event(Key::Backspace, Modifiers::NONE)]);
         assert!(form.auth.save(&form.store).is_err());
         // Cancelling a candidate over a full selection is not a replacement.
         form.draw([
-            test_ui::key_event(Key::A, Modifiers::COMMAND),
+            shortcut(Key::A),
             Event::Ime(ImeEvent::Enabled),
             Event::Ime(ImeEvent::Preedit("3".into())),
             Event::Ime(ImeEvent::Disabled),
@@ -46,10 +42,7 @@ fn ime_can_commit_a_short_duration_after_a_long_candidate() {
     let mut focus = RawInput::default();
     test_ui::click(&mut focus, test_ui::text_rect(&initial, "1").right_center());
     form.draw(focus.events);
-    form.draw([
-        Event::Ime(ImeEvent::Enabled),
-        Event::Ime(ImeEvent::Preedit("a".repeat(1024))),
-    ]);
+    form.draw(test_ui::ime_preedit("a".repeat(1024)));
     assert_eq!(form.auth.signer_minutes.complete(), Ok("1"));
     let commit = vec![
         Event::Ime(ImeEvent::Commit("5".into())),
@@ -72,11 +65,8 @@ fn duration_composition_keeps_its_selection_when_the_other_row_gets_focus() {
             };
             test_ui::click(&mut input, test_ui::text_rect(&out, from).right_center());
             form.draw(take(&mut input.events));
-            input.events.extend([
-                test_ui::key_event(Key::A, Modifiers::COMMAND),
-                Event::Ime(ImeEvent::Enabled),
-                Event::Ime(ImeEvent::Preedit("candidate".into())),
-            ]);
+            input.events.push(shortcut(Key::A));
+            input.events.extend(test_ui::ime_preedit("candidate"));
             if split {
                 form.draw(take(&mut input.events));
             }
@@ -144,13 +134,9 @@ fn a_keyboard_preset_drops_only_the_previous_drafts_composition() {
         ]);
         test_ui::press(&mut raw, Key::Enter); // replace the draft with 5m
         test_ui::press(&mut raw, Key::Tab);
-        raw.events
-            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        raw.events.push(shortcut(Key::A));
         if fresh {
-            raw.events.extend([
-                Event::Ime(ImeEvent::Enabled),
-                Event::Ime(ImeEvent::Preedit("new".into())),
-            ]);
+            raw.events.extend(test_ui::ime_preedit("new"));
         }
         raw.events.extend([
             Event::Ime(ImeEvent::Disabled),
@@ -172,11 +158,8 @@ fn returning_after_save_keeps_only_the_surviving_drafts_composition() {
             let mut input = RawInput::default();
             test_ui::click(&mut input, test_ui::text_rect(&out, field).right_center());
             form.draw(take(&mut input.events));
-            input.events.extend([
-                test_ui::key_event(Key::A, Modifiers::COMMAND),
-                Event::Ime(ImeEvent::Enabled),
-                Event::Ime(ImeEvent::Preedit("candidate".into())),
-            ]);
+            input.events.push(shortcut(Key::A));
+            input.events.extend(test_ui::ime_preedit("candidate"));
             if !delayed {
                 input.events.push(Event::Ime(ImeEvent::Disabled));
             }

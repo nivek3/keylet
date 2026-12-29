@@ -1,4 +1,6 @@
-use eframe::egui::{self, CentralPanel, Context, Frame, FullOutput, Margin, RawInput, Ui};
+use eframe::egui::{
+    self, CentralPanel, Context, Event, Frame, FullOutput, ImeEvent, Margin, RawInput, Ui,
+};
 
 pub(crate) fn context() -> Context {
     let ctx = Context::default();
@@ -34,8 +36,8 @@ pub(crate) fn padded_panel(
     })
 }
 
-fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton {
+fn primary_button(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
@@ -44,7 +46,7 @@ fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
 }
 
 pub(crate) fn pointer_down(input: &mut RawInput, pos: egui::Pos2) {
-    input.events.push(egui::Event::PointerMoved(pos));
+    input.events.push(Event::PointerMoved(pos));
     input.events.push(primary_button(pos, true));
 }
 
@@ -61,8 +63,27 @@ pub(crate) fn press(input: &mut RawInput, key: egui::Key) {
     input.events.push(key_event(key, egui::Modifiers::NONE));
 }
 
-pub(crate) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
-    egui::Event::Key {
+pub(crate) fn shortcut(key: egui::Key) -> Event {
+    key_event(key, egui::Modifiers::COMMAND)
+}
+
+pub(crate) fn ime_preedit(text: impl Into<String>) -> [Event; 2] {
+    [
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit(text.into())),
+    ]
+}
+
+pub(crate) fn delayed_commit(text: impl Into<String>) -> [Event; 3] {
+    [
+        Event::Ime(ImeEvent::Disabled),
+        Event::Ime(ImeEvent::Commit(text.into())),
+        Event::Ime(ImeEvent::Disabled),
+    ]
+}
+
+pub(crate) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> Event {
+    Event::Key {
         key,
         physical_key: None,
         pressed: true,

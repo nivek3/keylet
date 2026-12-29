@@ -1,11 +1,7 @@
 use super::*;
 
-pub(super) const WORDS: &str = "test test test test test test test test test test test junk";
-
 pub(super) fn import_details(curve: Curve) -> WalletApp {
-    let mut app = test_app();
-    app.start_wallet_setup(WalletSetup::Import);
-    app.name = "demo".into();
+    let mut app = wallet_details(WalletSetup::Import);
     app.curve = curve;
     app.path = crate::model::account_path(curve, 0).into();
     app

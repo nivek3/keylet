@@ -1,5 +1,5 @@
 use super::import_phrase::{
-    WORDS, click_label, import_app, passphrase_errors, queue_paste, type_passphrases,
+    click_label, import_app, passphrase_errors, queue_paste, type_passphrases,
 };
 use super::*;
 use egui::{ImeEvent, Key, Modifiers};
@@ -51,8 +51,7 @@ fn pending_shortening_ignores_edits_and_shortcuts_until_escape_or_focus_loss() {
         queue_paste(&mut app, WORDS);
         let mut edit = screen();
         edit.events.push(Event::Text("x".into()));
-        edit.events
-            .push(test_ui::key_event(Key::N, Modifiers::COMMAND));
+        edit.events.push(shortcut(Key::N));
         test_ui::press(&mut edit, egui::Key::Tab);
         draw(&mut app, &ctx, edit);
         assert!(app.pending_navigation.is_none());
@@ -290,10 +289,7 @@ fn focus_bounce_drops_queued_and_native_pastes_but_keeps_failures() {
 
 fn begin_composition() -> egui::RawInput {
     let mut input = screen();
-    input.events.extend([
-        Event::Ime(ImeEvent::Enabled),
-        Event::Ime(ImeEvent::Preedit("candidate".into())),
-    ]);
+    input.events.extend(test_ui::ime_preedit("candidate"));
     input
 }
 
@@ -331,8 +327,7 @@ fn wallet_editor_keeps_private_edits_out_of_search_and_undo() {
             edit.events.push(Event::Text("alpha".into()));
         }
         if owner == word {
-            edit.events
-                .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+            edit.events.push(shortcut(Key::F));
         } else {
             let rect = ctx.read_response(search).unwrap().rect;
             let pos = if owner == backup {
@@ -346,11 +341,7 @@ fn wallet_editor_keeps_private_edits_out_of_search_and_undo() {
             draw(&mut app, &ctx, edit);
             draw(&mut app, &ctx, screen());
             edit = screen();
-            edit.events.extend([
-                Event::Ime(ImeEvent::Disabled),
-                Event::Ime(ImeEvent::Commit("alpha".into())),
-                Event::Ime(ImeEvent::Disabled),
-            ]);
+            edit.events.extend(test_ui::delayed_commit("alpha"));
         }
         edit.events.push(Event::Text("beta".into()));
         let out = draw(&mut app, &ctx, edit);
@@ -388,7 +379,7 @@ fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
                 test_ui::key_event(Key::Tab, Modifiers::NONE),
             ]);
         }
-        compose.events.extend(begin_composition().events);
+        compose.events.extend(test_ui::ime_preedit("candidate"));
         draw(&mut app, &ctx, compose);
         assert_eq!(app.import.has_pending_input(), queued);
         if leave {
@@ -400,15 +391,10 @@ fn wallet_editor_drops_old_compositions_without_blocking_a_fresh_search() {
             draw(&mut app, &ctx, blur);
         }
         let mut find = screen();
-        find.events
-            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        find.events.push(shortcut(Key::F));
         draw(&mut app, &ctx, find);
         let mut late = screen();
-        late.events.extend([
-            Event::Ime(ImeEvent::Disabled),
-            Event::Ime(ImeEvent::Commit("alpha".into())),
-            Event::Ime(ImeEvent::Disabled),
-        ]);
+        late.events.extend(test_ui::delayed_commit("alpha"));
         draw(&mut app, &ctx, late);
         assert_eq!(app.search, "");
         assert_eq!(
@@ -475,8 +461,7 @@ fn consecutive_clicks_do_not_steal_the_previous_edit() {
     let second = ctx.read_response(second).unwrap().rect.center();
     let mut edit = screen();
     for pos in [second, egui::pos2(2., 2.)] {
-        edit.events
-            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        edit.events.push(shortcut(Key::A));
         edit.events.push(Event::Text("beta".into()));
         test_ui::click(&mut edit, pos);
     }
@@ -499,8 +484,7 @@ fn wallet_focus_split_word_does_not_reclaim_focus_after_find() {
         } else {
             edit.events.push(Event::Text("alpha ".into()));
         }
-        edit.events
-            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        edit.events.push(shortcut(Key::F));
         edit.events.push(Event::Text("beta".into()));
         draw(&mut app, &ctx, edit);
         if delayed {
@@ -544,18 +528,15 @@ fn wallet_focus_click_places_the_caret_between_selection_and_find() {
         fill.events.push(Event::Text("alpha".into()));
         draw(&mut app, &ctx, fill);
         let mut edit = screen();
-        edit.events
-            .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+        edit.events.push(shortcut(Key::A));
         test_ui::click(
             &mut edit,
             ctx.read_response(field).unwrap().rect.left_center() + egui::vec2(1., 0.),
         );
         edit.events.push(Event::Text("x".into()));
         if find {
-            edit.events.extend([
-                test_ui::key_event(Key::F, Modifiers::COMMAND),
-                Event::Text("beta".into()),
-            ]);
+            edit.events
+                .extend([shortcut(Key::F), Event::Text("beta".into())]);
         }
         draw(&mut app, &ctx, edit);
         for _ in 0..3 {
@@ -618,7 +599,7 @@ fn wallet_focus_cli_find_has_no_search_to_receive_input() {
         &mut app,
         vec![
             Event::Text("alpha".into()),
-            test_ui::key_event(Key::F, Modifiers::COMMAND),
+            shortcut(Key::F),
             Event::Text("beta".into()),
         ],
     );
@@ -643,16 +624,11 @@ fn wallet_editor_ignores_composition_started_while_losing_focus() {
         draw(&mut app, &ctx, interrupted);
         app.pending_navigation = None;
         let mut find = screen();
-        find.events
-            .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+        find.events.push(shortcut(Key::F));
         draw(&mut app, &ctx, find);
         let mut late = screen();
-        late.events.extend([
-            Event::Ime(ImeEvent::Disabled),
-            Event::Ime(ImeEvent::Commit("alpha".into())),
-            Event::Ime(ImeEvent::Disabled),
-            Event::Text("beta".into()),
-        ]);
+        late.events.extend(test_ui::delayed_commit("alpha"));
+        late.events.push(Event::Text("beta".into()));
         draw(&mut app, &ctx, late);
         assert_eq!(app.import.passphrase.values(), [""; 2]);
         assert_eq!(app.search, "beta");
@@ -661,7 +637,7 @@ fn wallet_editor_ignores_composition_started_while_losing_focus() {
 
 #[test]
 fn backup_rejects_truncated_words_until_replaced() {
-    let mut app = backup_app(WORDS);
+    let mut app = backup_app();
     app.stage = Stage::Confirm;
     let ctx = test_ui::context();
     draw(&mut app, &ctx, screen());
@@ -684,7 +660,6 @@ fn backup_rejects_truncated_words_until_replaced() {
     let out = edit(&mut app, 11, vec![Event::Text(format!("{padded} wrong"))]);
     assert!(!labels(&out).any(|label| label.contains(last)));
     assert_eq!(verify(&mut app), Err(WalletError::Input));
-    let cmd = |key| test_ui::key_event(key, Modifiers::COMMAND);
     let delete = || test_ui::key_event(Key::Backspace, Modifiers::NONE);
     // Removing padding below the limit cannot restore a lost suffix.
     edit(&mut app, 0, vec![]);
@@ -695,7 +670,7 @@ fn backup_rejects_truncated_words_until_replaced() {
     edit(
         &mut app,
         11,
-        vec![cmd(Key::A), Event::Text(format!("{padded} "))],
+        vec![shortcut(Key::A), Event::Text(format!("{padded} "))],
     );
     assert_eq!(verify(&mut app), Err(WalletError::Input));
     edit(&mut app, 11, vec![delete()]);
@@ -705,19 +680,23 @@ fn backup_rejects_truncated_words_until_replaced() {
         &mut app,
         11,
         vec![
-            cmd(Key::A),
+            shortcut(Key::A),
             Event::Ime(ImeEvent::Enabled),
             Event::Ime(ImeEvent::Commit(format!(
                 "{last}{}wrong",
                 "\u{3000}".repeat(4200)
             ))),
             Event::Ime(ImeEvent::Disabled),
-            cmd(Key::Z),
-            cmd(Key::Y),
+            shortcut(Key::Z),
+            shortcut(Key::Y),
         ],
     );
     assert_eq!(verify(&mut app), Err(WalletError::Input));
-    edit(&mut app, 11, vec![cmd(Key::A), Event::Text(last.into())]);
+    edit(
+        &mut app,
+        11,
+        vec![shortcut(Key::A), Event::Text(last.into())],
+    );
     assert!(verify(&mut app).is_ok());
 
     edit(&mut app, 0, vec![Event::Text("x".repeat(8192))]);

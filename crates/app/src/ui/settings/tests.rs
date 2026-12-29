@@ -3,7 +3,7 @@ mod keyboard;
 mod window;
 
 use super::*;
-use crate::test_ui;
+use crate::test_ui::{self, shortcut};
 use egui::{Event, ImeEvent, Key, Modifiers, RawInput};
 use std::{cell::RefCell, mem::take};
 
@@ -227,9 +227,7 @@ fn minute_fields_never_accept_a_shorter_prefix_of_a_paste() {
             test_ui::click(&mut click, position);
             form.frame(click, no_save);
             let mut input = RawInput::default();
-            input
-                .events
-                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            input.events.push(shortcut(Key::A));
             input.events.push(Event::Paste(text.clone()));
             if let Some(modifiers) = correction {
                 input
@@ -267,10 +265,9 @@ fn clicking_a_preset_replaces_pending_edits_only_in_that_row() {
         let mut input = RawInput::default();
         test_ui::click(&mut input, test_ui::text_rect(&out, "77").center());
         form.draw(take(&mut input.events));
-        input.events.extend([
-            test_ui::key_event(Key::A, Modifiers::COMMAND),
-            Event::Paste("15".into()),
-        ]);
+        input
+            .events
+            .extend([shortcut(Key::A), Event::Paste("15".into())]);
         test_ui::click(&mut input, test_ui::text_rect(&out, preset).center());
         form.draw(input.events);
         form.auth.save(&form.store).unwrap();
@@ -336,13 +333,12 @@ fn saving_minutes_in_the_same_pass_as_entering_a_field() {
             if next.is_some() {
                 form.draw(take(&mut input.events));
             }
-            let select = test_ui::key_event(Key::A, Modifiers::COMMAND);
             let paste = if valid {
                 "15x".into()
             } else {
                 "x".repeat(2048)
             };
-            input.events.extend([select.clone(), Event::Paste(paste)]);
+            input.events.extend([shortcut(Key::A), Event::Paste(paste)]);
             test_ui::press(&mut input, Key::Backspace);
             if let Some(next) = next {
                 if next == "Tab" {
@@ -351,7 +347,9 @@ fn saving_minutes_in_the_same_pass_as_entering_a_field() {
                     test_ui::click(&mut input, test_ui::text_rect(&out, next).right_center());
                 }
                 if next != from {
-                    input.events.extend([select, Event::Text("33".into())]);
+                    input
+                        .events
+                        .extend([shortcut(Key::A), Event::Text("33".into())]);
                 }
             }
             test_ui::click(&mut input, test_ui::text_rect(&out, "Save").center());
@@ -379,10 +377,8 @@ fn edits_on_each_side_of_a_click_follow_their_own_duration() {
         test_ui::click(&mut focus, test_ui::text_rect(&out, from).center());
         form.draw(focus.events);
         let mut edit = RawInput::default();
-        edit.events.extend([
-            test_ui::key_event(Key::A, Modifiers::COMMAND),
-            Event::Ime(ImeEvent::Commit("15".into())),
-        ]);
+        edit.events
+            .extend([shortcut(Key::A), Event::Ime(ImeEvent::Commit("15".into()))]);
         test_ui::click(&mut edit, test_ui::text_rect(&out, to).right_center());
         edit.events.push(Event::Text("3".into()));
         form.draw(edit.events);
@@ -404,9 +400,7 @@ fn saving_minutes_applies_edits_before_the_click_or_tab_only_once() {
                 test_ui::click(&mut click, test_ui::text_rect(&initial, field).center());
                 let out = form.draw(click.events);
                 let mut submit = RawInput::default();
-                submit
-                    .events
-                    .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+                submit.events.push(shortcut(Key::A));
                 submit.events.push(Event::Paste(if valid {
                     "15x".into()
                 } else {
@@ -481,13 +475,11 @@ fn undo_cannot_restore_a_dropped_suffix_as_a_complete_duration() {
     test_ui::click(&mut focus, test_ui::text_rect(&initial, "88").center());
     form.draw(focus.events);
 
-    let select_all = || test_ui::key_event(Key::A, Modifiers::COMMAND);
-    let undo = || test_ui::key_event(Key::Z, Modifiers::COMMAND);
-    form.draw([select_all(), Event::Text("9".into()), undo()]);
+    form.draw([shortcut(Key::A), Event::Text("9".into()), shortcut(Key::Z)]);
     assert_eq!(form.auth.signer_minutes.complete(), Ok("88"));
 
     form.draw([
-        select_all(),
+        shortcut(Key::A),
         Event::Ime(ImeEvent::Enabled),
         Event::Ime(ImeEvent::Commit(format!("15 {}", "a".repeat(64 * 1024)))),
         Event::Ime(ImeEvent::Disabled),
@@ -500,12 +492,12 @@ fn undo_cannot_restore_a_dropped_suffix_as_a_complete_duration() {
     form.draw([Event::PointerMoved(badge)]);
     form.draw([]);
     assert!(has_hint(&form.draw([])));
-    form.draw([undo()]);
+    form.draw([shortcut(Key::Z)]);
     assert!(form.auth.save(&form.store).is_err());
     assert!(form.store.writes.borrow().is_empty());
     assert_eq!(form.auth.command_ttl(), 5280);
 
-    let corrected = form.draw([select_all(), Event::Paste("3".into()), undo()]);
+    let corrected = form.draw([shortcut(Key::A), Event::Paste("3".into()), shortcut(Key::Z)]);
     assert!(!test_ui::labels(&corrected).any(|text| text == "!"));
     assert_eq!(form.auth.save(&form.store), Ok(()));
     assert_eq!(form.store.writes.take(), [("node", 4620), ("signer", 180)]);
@@ -519,10 +511,7 @@ fn saving_minutes_uses_the_last_edit_after_returning_to_the_field() {
         let last = if valid { "5".into() } else { "x".repeat(2048) };
         for (label, value) in [("77", "15".into()), ("88", "33".into()), ("77", last)] {
             test_ui::click(&mut raw, test_ui::text_rect(&out, label).right_center());
-            raw.events.extend([
-                test_ui::key_event(Key::A, Modifiers::COMMAND),
-                Event::Paste(value),
-            ]);
+            raw.events.extend([shortcut(Key::A), Event::Paste(value)]);
         }
         if !valid {
             test_ui::press(&mut raw, Key::Backspace);
@@ -571,9 +560,8 @@ fn returning_to_the_field_after_save_edits_only_the_draft() {
         let mut raw = RawInput::default();
         test_ui::click(&mut raw, field);
         form.draw(take(&mut raw.events));
-        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
         raw.events.extend([
-            select(),
+            shortcut(Key::A),
             Event::Paste(if invalid {
                 "x".repeat(2048)
             } else {
@@ -589,7 +577,8 @@ fn returning_to_the_field_after_save_edits_only_the_draft() {
             raw.events
                 .push(test_ui::key_event(Key::Tab, Modifiers::SHIFT));
         }
-        raw.events.extend([select(), Event::Text("5".into())]);
+        raw.events
+            .extend([shortcut(Key::A), Event::Text("5".into())]);
         form.frame(raw, |saved| assert_eq!(saved.unwrap().is_err(), invalid));
         if invalid {
             assert_eq!(form.store.writes.take(), []);

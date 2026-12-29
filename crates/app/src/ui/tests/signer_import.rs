@@ -1,6 +1,6 @@
-use super::import_phrase::{key_input, select_all_input};
+use super::import_phrase::select_all_input;
 use super::*;
-use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
+use egui::ImeEvent::{Commit, Disabled};
 
 #[test]
 fn signer_import_masks_paste_previews_public_identity_and_discards_input() {
@@ -143,8 +143,7 @@ fn signer_edit_keeps_text_on_each_side_of_a_click_in_its_own_field() {
     test_ui::text_rect(&out, "Check the private key and selected curve.");
     draw_signer(&mut app, &ctx, vec![]);
     for (key, expected) in [(egui::Key::Z, "demo"), (egui::Key::Y, "demox")] {
-        let command = key_input(key, egui::Modifiers::COMMAND);
-        let out = draw_signer(&mut app, &ctx, command.events);
+        let out = draw_signer(&mut app, &ctx, vec![shortcut(key)]);
         test_ui::text_rect(&out, expected);
         assert!(!labels(&out).any(|s| s.contains("fixture")));
     }
@@ -182,9 +181,7 @@ fn signer_edit_composition_stays_with_its_origin_until_commit_or_cancellation() 
         for cancel in [false, true] {
             let (mut app, ctx, name) = signer_edit_form();
             let mut input = egui::RawInput::default();
-            input
-                .events
-                .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+            input.events.extend(test_ui::ime_preedit("candidate"));
             if split {
                 draw_signer(&mut app, &ctx, std::mem::take(&mut input.events));
             }
@@ -296,16 +293,10 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     input.events.push(Event::Text("icon".into()));
     test_ui::text_rect(&draw(input), "icon");
     let mut compose = screen();
-    compose
-        .events
-        .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+    compose.events.extend(test_ui::ime_preedit("candidate"));
     draw(compose);
     let mut escape = screen();
-    escape.events.extend([
-        Event::Ime(Disabled),
-        Event::Ime(Commit("v".into())),
-        Event::Ime(Disabled),
-    ]);
+    escape.events.extend(test_ui::delayed_commit("v"));
     test_ui::press(&mut escape, egui::Key::Escape);
     draw(escape);
     let cleared = draw(screen());
@@ -315,8 +306,7 @@ fn signer_edit_search_receives_only_the_text_after_the_click() {
     ctx.memory_mut(|m| m.request_focus(Id::new("signer-import")));
     let mut find = screen();
     find.events.push(Event::Text("x".into()));
-    find.events
-        .extend(key_input(egui::Key::F, egui::Modifiers::COMMAND).events);
+    find.events.push(shortcut(egui::Key::F));
     find.events.push(Event::Text("find".into()));
     test_ui::text_rect(&draw(find), "find");
     let mut typing = screen();
@@ -353,11 +343,7 @@ fn signer_edit_is_discarded_when_the_curve_changes_in_the_same_frame() {
 #[test]
 fn signer_edit_late_commit_after_focus_loss_is_discarded() {
     let (mut app, ctx, name) = signer_edit_form();
-    draw_signer(
-        &mut app,
-        &ctx,
-        vec![Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))],
-    );
+    draw_signer(&mut app, &ctx, test_ui::ime_preedit("candidate").into());
     let mut input = egui::RawInput::default();
     test_ui::click(&mut input, name);
     draw_signer(&mut app, &ctx, input.events);
@@ -366,16 +352,9 @@ fn signer_edit_late_commit_after_focus_loss_is_discarded() {
         &ctx,
         vec![Event::WindowFocused(false), Event::WindowFocused(true)],
     );
-    let out = draw_signer(
-        &mut app,
-        &ctx,
-        vec![
-            Event::Ime(Disabled),
-            Event::Ime(Commit("fixture".into())),
-            Event::Ime(Disabled),
-            Event::Text("x".into()),
-        ],
-    );
+    let mut late = Vec::from(test_ui::delayed_commit("fixture"));
+    late.push(Event::Text("x".into()));
+    let out = draw_signer(&mut app, &ctx, late);
     test_ui::text_rect(&out, "demox");
 }
 
@@ -403,9 +382,7 @@ fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
         let mut draw = signer_window(&ctx);
         ctx.memory_mut(|m| m.request_focus(Id::new(source)));
         let mut compose = screen();
-        compose
-            .events
-            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        compose.events.extend(test_ui::ime_preedit("candidate"));
         let out = draw(compose);
         let mut input = screen();
         test_ui::click(&mut input, test_ui::text_rect(&out, change).center());
@@ -414,12 +391,8 @@ fn signer_edit_delayed_commit_survives_only_for_an_existing_field() {
         test_ui::click(&mut input, widget_rect(&ctx, "wallet-search").center());
         draw(input);
         let mut late = screen();
-        late.events.extend([
-            Event::Ime(Disabled),
-            Event::Ime(Commit("fixture".into())),
-            Event::Ime(Disabled),
-            Event::Text("x".into()),
-        ]);
+        late.events.extend(test_ui::delayed_commit("fixture"));
+        late.events.push(Event::Text("x".into()));
         let out = draw(late);
         test_ui::text_rect(&out, expected);
         if change == "Random Key" {
@@ -447,9 +420,7 @@ fn signer_edit_escape_dismisses_an_empty_search_candidate_before_returning() {
         draw(key);
         ctx.memory_mut(|m| m.request_focus(Id::new("wallet-search")));
         let mut compose = screen();
-        compose
-            .events
-            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        compose.events.extend(test_ui::ime_preedit("candidate"));
         draw(compose);
         let mut cancel = screen();
         cancel.events.push(Event::Ime(Disabled));
@@ -477,9 +448,7 @@ fn signer_edit_clearing_search_ends_its_composition_before_a_new_key_commit() {
         query.events.push(Event::Text("query".into()));
         draw(query);
         let mut compose = screen();
-        compose
-            .events
-            .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+        compose.events.extend(test_ui::ime_preedit("candidate"));
         draw(compose);
         let mut clear = screen();
         if escape {
@@ -618,8 +587,7 @@ fn search_keeps_edits_before_the_first_caret_click() {
         draw(screen());
         let mut raw = screen();
         if find {
-            raw.events
-                .push(test_ui::key_event(egui::Key::F, egui::Modifiers::COMMAND));
+            raw.events.push(shortcut(egui::Key::F));
         } else {
             test_ui::click(&mut raw, search_left_padding(&ctx));
         }

@@ -6,11 +6,12 @@ use super::secret_input::SecretInput;
 use super::{PendingNavigation, Sdk, Stage, WalletApp};
 use crate::{
     catalog::SignerCatalog,
-    macos::AuthContext,
+    macos::{AuthContext, LegacySigner},
     model::{
         Curve, SOL_DERIVATION_PATH, SignerKey, SignerOrigin, SignerSummary, WalletError,
         account_path,
         record::{Policy, Source, State},
+        validate_name,
     },
     signer::{Create, parse_key},
     theme::{self, Action, PublicInput, RowValue},
@@ -57,8 +58,22 @@ fn validated_import(curve: Curve, text: &str) -> crate::model::Result<(SignerKey
     Ok((key, ImportPreview::Valid { label, value }))
 }
 
+enum DeletionTarget {
+    Verified(SignerSummary),
+    Legacy(LegacySigner),
+}
+
+impl DeletionTarget {
+    fn summary(&self) -> &SignerSummary {
+        match self {
+            Self::Verified(entry) => entry,
+            Self::Legacy(reviewed) => reviewed.summary(),
+        }
+    }
+}
+
 struct PendingDeletion {
-    target: SignerSummary,
+    target: DeletionTarget,
     confirmed: bool,
     buttons: theme::ConfirmationButtons,
 }
@@ -298,10 +313,25 @@ impl WalletApp {
         };
         if entry.state == State::Unavailable {
             theme::detail_header(ui, theme::ListItem::Signer(&entry.name), "Unavailable");
+            if validate_name(&entry.name).is_err() {
+                theme::footnote(
+                    ui,
+                    "This account cannot be identified safely. Nothing was changed.",
+                );
+                return;
+            }
             theme::footnote(
                 ui,
-                "This record could not be verified. The original item and cache were left untouched.",
+                "Authenticate to check whether this key was created by an older version of Keylet. Deletion requires a separate confirmation and authentication.",
             );
+            ui.add_space(16.0);
+            let review = theme::group(ui, |ui| {
+                theme::disclosure_row(ui, "Review Legacy Signer…", None, true)
+            });
+            if review.inner.clicked() {
+                let name = entry.name.clone();
+                self.review_legacy_signer(&name);
+            }
             return;
         }
         let subtitle = detail_subtitle(entry);
@@ -434,13 +464,7 @@ impl WalletApp {
                 ui.ctx().request_repaint();
             }
             DetailAction::Delete if deletion_key(&entry).is_some() => {
-                self.signer_view.deletion = Some(PendingDeletion {
-                    target: entry,
-                    confirmed: false,
-                    buttons: theme::ConfirmationButtons::default(),
-                });
-                self.message.clear();
-                self.stage = Stage::DeleteSigner;
+                self.begin_signer_deletion(DeletionTarget::Verified(entry));
             }
             DetailAction::Delete => self.reject_signer_deletion(),
         }
@@ -728,6 +752,37 @@ impl WalletApp {
         }
     }
 
+    fn begin_signer_deletion(&mut self, target: DeletionTarget) {
+        self.signer_view.deletion = Some(PendingDeletion {
+            target,
+            confirmed: false,
+            buttons: theme::ConfirmationButtons::default(),
+        });
+        self.message.clear();
+        self.stage = Stage::DeleteSigner;
+    }
+
+    fn review_legacy_signer(&mut self, name: &str) {
+        self.prepare_authentication();
+        let result = SignerCatalog::for_group(&self.vault.group).and_then(|catalog| {
+            let cached = catalog.selection(name)?.ok_or(WalletError::PublicKey)?;
+            self.vault.review_legacy_signer(name, &cached)
+        });
+        match result {
+            Ok(reviewed) => self.begin_signer_deletion(DeletionTarget::Legacy(reviewed)),
+            Err(error) => self.legacy_cleanup_error(error),
+        }
+    }
+
+    fn legacy_cleanup_error(&mut self, error: WalletError) {
+        self.message = match error {
+            WalletError::Cancelled => "Cancelled. Nothing was deleted.".into(),
+            WalletError::PublicKey => "The legacy signer does not match the saved public key or item. Nothing was deleted.".into(),
+            WalletError::Corrupt => "Keylet could not identify a supported legacy signer. Nothing was deleted.".into(),
+            _ => format!("Could not check the legacy signer ({error}). Nothing was deleted."),
+        };
+    }
+
     fn reject_signer_deletion(&mut self) {
         self.signer_view.deletion = None;
         self.message =
@@ -741,15 +796,29 @@ impl WalletApp {
             self.stage = Stage::Signers;
             return;
         };
-        let Some(expected_public_key) = deletion_key(&pending.target) else {
+        let (kind, public_key) = match &pending.target {
+            DeletionTarget::Verified(entry) => ("signer", deletion_key(entry)),
+            DeletionTarget::Legacy(reviewed) => {
+                ("legacy signer", reviewed.summary().public_key.as_deref())
+            }
+        };
+        let Some(expected_public_key) = public_key else {
             self.reject_signer_deletion();
             return;
         };
         let p = theme::palette(ui);
-        let title = format!("Delete signer “{}”?", pending.target.name);
-        let body = format!(
-            "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
-        );
+        let title = format!("Delete {kind} “{}”?", pending.target.summary().name);
+        let body = match &pending.target {
+            DeletionTarget::Legacy(reviewed) => {
+                let curve = reviewed.summary().curve.map_or("Legacy", curve_label);
+                format!(
+                    "{curve} public key\n{expected_public_key}\nDeleting this key is permanent. It may be the only copy. Authenticate again to delete it."
+                )
+            }
+            DeletionTarget::Verified(_) => format!(
+                "Public key {expected_public_key}\nThis action is permanent. Cached wallet details do not prove you have a backup."
+            ),
+        };
         let check_label = "I have verified the public key and understand deletion is permanent.";
         let Some(action) = theme::alert(
             ui,
@@ -773,14 +842,19 @@ impl WalletApp {
         {
             self.stage = Stage::Signers;
             self.prepare_authentication();
+            let name = &target.summary().name;
             match SignerCatalog::for_group(&self.vault.group).and_then(|catalog| {
-                catalog.remove_after(&target.name, |cached| {
-                    self.vault
-                        .delete_signer(&target.name, Some(&target), cached)
+                catalog.remove_after(name, |cached| match &target {
+                    DeletionTarget::Verified(entry) => {
+                        self.vault.delete_signer(name, Some(entry), cached)
+                    }
+                    DeletionTarget::Legacy(reviewed) => self
+                        .vault
+                        .delete_legacy_signer(reviewed, cached.ok_or(WalletError::PublicKey)?),
                 })
             }) {
                 Ok(updated) => {
-                    self.signers.retain(|s| s.name != target.name);
+                    self.signers.retain(|s| s.name != *name);
                     self.selected_signer = self.signers.first().map(|s| s.name.clone());
                     self.message = if updated {
                         String::new()
@@ -791,10 +865,13 @@ impl WalletApp {
                         self.stage = Stage::Wallets;
                     }
                 }
+                Err(error) if matches!(target, DeletionTarget::Legacy(_)) => {
+                    self.legacy_cleanup_error(error);
+                }
                 Err(WalletError::PublicKey) => {
                     self.message = "This signer changed in Keychain and was not deleted. Verify or sync to review the updated public key before trying again.".into();
                 }
-                Err(error) => self.signer_error(&target, error),
+                Err(error) => self.signer_error(target.summary(), error),
             }
         }
     }
@@ -803,6 +880,68 @@ impl WalletApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_signer_offers_only_legacy_review_for_a_valid_name() {
+        use crate::{test_ui, ui::tests::test_app};
+        for (name, eligible) in [("test-old", true), ("Invalid account #1", false)] {
+            let mut app = test_app();
+            app.signers.push(SignerSummary {
+                name: name.into(),
+                state: State::Unavailable,
+                ..SignerSummary::default()
+            });
+            app.stage = Stage::Signers;
+            app.message = "Unable to verify signer (INVALID_ITEM).".into();
+            let ctx = test_ui::context();
+            let out = test_ui::padded_panel(&ctx, test_ui::screen(660., 440.), 0, |ui| {
+                app.wallet_browser(ui, &ctx, true);
+            });
+            let labels: Vec<_> = test_ui::labels(&out).collect();
+            assert_eq!(labels.contains(&"Review Legacy Signer…"), eligible);
+            for forbidden in ["Delete Signer…", "Export", "Delete"] {
+                assert!(!labels.contains(&forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_confirmation_shows_the_authenticated_key_and_discards_consent_on_cancel() {
+        use crate::{test_ui, ui::tests::test_app};
+        let mut app = test_app();
+        app.signers.push(SignerSummary {
+            name: "test-old".into(),
+            state: State::Unavailable,
+            ..SignerSummary::default()
+        });
+        app.selected_signer = Some("test-old".into());
+        let reviewed = LegacySigner::fixture();
+        let public = reviewed.summary().public_key.clone().unwrap();
+        app.begin_signer_deletion(DeletionTarget::Legacy(reviewed));
+        let ctx = test_ui::context();
+        let screen = || test_ui::screen(660., 440.);
+        let draw = |app: &mut WalletApp, input| {
+            test_ui::padded_panel(&ctx, input, 0, |ui| app.wallet_browser(ui, &ctx, true))
+        };
+        let out = draw(&mut app, screen());
+        let labels: Vec<_> = test_ui::labels(&out).collect();
+        assert!(labels.contains(&"Delete legacy signer “test-old”?"));
+        assert!(labels.iter().any(|label| label.contains(&public)));
+        let click = |out, label| {
+            let mut input = screen();
+            test_ui::click(&mut input, test_ui::text_rect(out, label).center());
+            input
+        };
+        let out = draw(&mut app, click(&out, "Delete"));
+        assert!(!app.signer_view.deletion.as_ref().unwrap().confirmed);
+        let check = "I have verified the public key and understand deletion is permanent.";
+        let out = draw(&mut app, click(&out, check));
+        assert!(app.signer_view.deletion.as_ref().unwrap().confirmed);
+        draw(&mut app, click(&out, "Cancel"));
+        assert_eq!(app.stage, Stage::Signers);
+        assert!(app.signer_view.deletion.is_none());
+        assert_eq!(app.signers[0].state, State::Unavailable);
+    }
 
     #[test]
     fn signer_deletion_requires_verification_and_a_cached_key() {
@@ -827,7 +966,7 @@ mod tests {
             app.stage = Stage::DeleteSigner;
             app.message.clear();
             app.signer_view.deletion = Some(PendingDeletion {
-                target: app.signers.remove(0),
+                target: DeletionTarget::Verified(app.signers.remove(0)),
                 confirmed: true,
                 buttons: theme::ConfirmationButtons::default(),
             });

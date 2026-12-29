@@ -35,7 +35,7 @@ use security_framework_sys::{
     keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate},
     random::{SecRandomCopyBytes, kSecRandomDefault},
 };
-pub(crate) use signers::{CheckedSigner, confirm, require_graphics};
+pub(crate) use signers::{CheckedSigner, LegacySigner, confirm, require_graphics};
 use std::{
     cell::{Cell, RefCell},
     ptr::{self, NonNull},

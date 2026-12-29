@@ -1,4 +1,7 @@
 //! Data Protection Keychain boundary for Local Signers.
+mod legacy;
+pub(crate) use legacy::LegacySigner;
+
 use super::{
     AuthContext, CFBoolean, CFData, CFString, CFType, Dict, NSApplication, Result, SIGNER_SERVICE,
     SignerSummary, TCFType, Vault, WalletError, dictionary, status, symbol,
@@ -105,7 +108,7 @@ impl Vault {
         Ok(template)
     }
 
-    fn check_signer(&self, name: &str, item: &Dict) -> Result<CheckedSigner> {
+    fn signer_data(&self, name: &str, item: &Dict) -> Result<(CFData, CFData)> {
         let acl = Self::presence_acl()?;
         // SAFETY: Security exports these keys for the process lifetime. The returned
         // objects remain owned by the dictionary through validation and decoding.
@@ -154,10 +157,14 @@ impl Vault {
                 .find(symbol(kSecValueData))
                 .and_then(|v| v.downcast::<CFData>())
                 .ok_or(WalletError::Corrupt)?;
-            let reference = Self::persistent_reference(item)?;
-            let record = Record::decode(&self.group, SIGNER_SERVICE, name, data.bytes())?;
-            Ok(CheckedSigner { record, reference })
+            Ok((data, Self::persistent_reference(item)?))
         }
+    }
+
+    fn check_signer(&self, name: &str, item: &Dict) -> Result<CheckedSigner> {
+        let (data, reference) = self.signer_data(name, item)?;
+        let record = Record::decode(&self.group, SIGNER_SERVICE, name, data.bytes())?;
+        Ok(CheckedSigner { record, reference })
     }
 
     pub fn read_signer(&self, name: &str, context: &AuthContext) -> Result<CheckedSigner> {
@@ -191,13 +198,18 @@ impl Vault {
         if !crate::lab::ENABLED {
             return Err(WalletError::Configuration);
         }
+        // SAFETY: the caller owns this single-use LAContext.
+        unsafe { context.0.setInteractionNotAllowed(true) };
+        let item = Self::signer_by_reference(reference, context)?;
+        self.check_signer(name, &item)
+    }
+
+    fn signer_by_reference(reference: &CFData, context: &AuthContext) -> Result<Dict> {
         if reference.is_empty() {
             return Err(WalletError::Corrupt);
         }
-        // SAFETY: the caller owns this single-use LAContext, and Security keys
-        // remain valid for the whole process. The query retains its values.
+        // SAFETY: Security keys remain valid for the whole process. The query retains its values.
         let query = unsafe {
-            context.0.setInteractionNotAllowed(true);
             let yes = CFBoolean::true_value().as_CFType();
             vec![
                 (symbol(super::kSecValuePersistentRef), reference.as_CFType()),
@@ -209,11 +221,10 @@ impl Vault {
             ]
         };
         let item = dictionary(&Self::copy_item(&query)?)?;
-        let checked = self.check_signer(name, &item)?;
-        if checked.reference != *reference {
+        if Self::persistent_reference(&item)? != *reference {
             return Err(WalletError::Corrupt);
         }
-        Ok(checked)
+        Ok(item)
     }
 
     pub fn refresh_signer(
@@ -261,7 +272,11 @@ impl Vault {
                 "Delete",
             )
         })?;
-        let query = Self::reference_query(&reference, &context);
+        Self::delete_signer_reference(&reference, &context)
+    }
+
+    fn delete_signer_reference(reference: &CFData, context: &AuthContext) -> Result<()> {
+        let query = Self::reference_query(reference, context);
         // SAFETY: query owns its attributes. There is no fallback to an account lookup.
         status(unsafe { SecItemDelete(query.as_concrete_TypeRef()) })
     }
@@ -368,6 +383,61 @@ mod tests {
             ));
         }
         pairs
+    }
+
+    #[test]
+    fn legacy_review_matches_the_old_format_without_enabling_normal_reads() {
+        use crate::model::SignerOrigin;
+        use sha3::{Digest, Sha3_256};
+
+        let vault = vault();
+        // SAFETY: these are process-lifetime Security keys. All item data is synthetic.
+        let (data, generic, acl) = unsafe {
+            (
+                symbol(kSecValueData),
+                symbol(super::super::kSecAttrGeneric),
+                symbol(kSecAttrAccessControl),
+            )
+        };
+        for (curve, tag) in [(Curve::Ed25519, 0), (Curve::Secp256k1, 1)] {
+            let key = SignerKey {
+                curve,
+                secret: Zeroizing::new([17; 32]),
+            };
+            let cached = SignerSummary::from_key("bot", &key, Some(SignerOrigin::Random)).unwrap();
+            let check = |pairs: &[_]| {
+                vault.check_legacy_signer("bot", &cached, &Dict::from_CFType_pairs(pairs))
+            };
+            let mut pairs = attributes(&vault);
+            assert!(check(&pairs).is_err(), "current format must never qualify");
+            pairs.retain(|(k, _)| k != &data);
+            let mut bytes = [17; 33];
+            bytes[0] = tag;
+            for invalid in [&bytes[..32], &[2; 33][..], &[0; 33][..], &[1; 34][..]] {
+                pairs.push((data.clone(), CFData::from_buffer(invalid).as_CFType()));
+                assert!(check(&pairs).is_err());
+                pairs.pop();
+            }
+            pairs.push((data.clone(), CFData::from_buffer(&bytes).as_CFType()));
+            let item = Dict::from_CFType_pairs(&pairs);
+            assert!(vault.check_signer("bot", &item).is_err());
+            assert!(vault.check_legacy_signer("other", &cached, &item).is_err());
+            let mut mismatch = cached.clone();
+            mismatch.public_key = None;
+            assert!(vault.check_legacy_signer("bot", &mismatch, &item).is_err());
+            let reviewed = check(&pairs).unwrap();
+            assert_eq!(reviewed.summary().public_key, cached.public_key);
+            assert_eq!(reviewed.summary().state, State::Cached);
+            let digest = Sha3_256::digest(serde_json::to_vec(&cached).unwrap());
+            pairs.push((generic.clone(), CFData::from_buffer(&digest).as_CFType()));
+            assert!(check(&pairs).is_ok());
+            pairs.pop();
+            pairs.push((generic.clone(), CFData::from_buffer(&[0; 32]).as_CFType()));
+            assert!(check(&pairs).is_err());
+            pairs.pop();
+            pairs.retain(|(k, _)| k != &acl);
+            assert!(check(&pairs).is_err());
+        }
     }
 
     #[test]

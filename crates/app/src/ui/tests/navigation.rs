@@ -1001,3 +1001,118 @@ fn returning_from_the_search_clear_button_accepts_a_direct_commit() {
     assert!(ctx.memory(|m| m.has_focus(search)));
     assert_eq!(app.search, "x文");
 }
+
+#[test]
+fn phrase_auth_returns_to_the_original_window_then_hides_on_any_switch() {
+    for split in [true, false] {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::ViewPhrase;
+        app.name = "demo".into();
+        let masked = |out: &egui::FullOutput| {
+            assert_eq!(labels(out).filter(|s| *s == "••••••").count(), 12);
+            assert!(!labels(out).any(|s| s == "mockword" || s == "Hide"));
+        };
+        masked(&app_frame(&mut app, &ctx, screen()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.revealed.begin("demo", rx, |_, _| {
+            Ok(Some(StoredWallet {
+                version: 1,
+                mnemonic: "mockword ".repeat(12),
+                passphrase: String::new(),
+            }))
+        });
+        tx.send((Ok(()), std::time::SystemTime::now())).unwrap();
+        let switch = |app: &mut WalletApp| {
+            let mut input = screen();
+            input.events.push(Event::WindowFocused(false));
+            if split {
+                input.focused = false;
+            } else {
+                input.events.push(Event::WindowFocused(true));
+            }
+            masked(&app_frame(app, &ctx, input));
+        };
+        switch(&mut app);
+        let mut back = screen();
+        back.events.push(Event::WindowFocused(true));
+        let shown = app_frame(&mut app, &ctx, back.clone());
+        assert_eq!(labels(&shown).filter(|s| *s == "mockword").count(), 12);
+        test_ui::text_rect(&shown, "Hide");
+        switch(&mut app);
+        assert!(app.revealed.phrase.is_empty());
+        masked(&app_frame(&mut app, &ctx, back));
+    }
+}
+
+#[test]
+fn phrase_auth_does_not_read_on_failure_expiry_or_navigation() {
+    use std::time::SystemTime;
+    for case in ["failed", "cancelled", "expired", "other wallet", "back"] {
+        let ctx = test_ui::context();
+        let mut app = test_app();
+        app.stage = Stage::ViewPhrase;
+        app.name = "demo".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.revealed
+            .begin("demo", rx, |_, _| panic!("unexpected read"));
+        let waiting = app_frame(&mut app, &ctx, screen());
+        assert!(labels(&waiting).any(|s| s.starts_with("Waiting for macOS")));
+        assert!(app.revealed.phrase.is_empty());
+        let now = SystemTime::now();
+        let reply = match case {
+            "failed" => (Err(WalletError::Authentication), now),
+            "cancelled" => (Err(WalletError::Cancelled), now),
+            "expired" => (Ok(()), now - Duration::from_secs(3)),
+            "other wallet" => {
+                app.name = "other".into();
+                (Ok(()), now)
+            }
+            _ => {
+                app.return_to_wallets();
+                assert!(tx.send((Ok(()), now)).is_err());
+                assert!(!app.revealed.pending());
+                continue;
+            }
+        };
+        tx.send(reply).unwrap();
+        let out = app_frame(&mut app, &ctx, screen());
+        assert!(labels(&out).any(|s| s.starts_with("Seed phrase not shown")));
+        assert!(!app.revealed.pending());
+        assert!(app.revealed.phrase.is_empty());
+        test_ui::text_rect(&out, "Show");
+    }
+}
+
+#[test]
+fn phrase_auth_waits_for_native_focus_and_consumes_approval_once() {
+    let ctx = test_ui::context();
+    let mut app = test_app();
+    app.stage = Stage::ViewPhrase;
+    app.name = "demo".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let active = Rc::new(Cell::new(false));
+    let native_focus = Rc::clone(&active);
+    app.revealed.begin("demo", rx, move |_, name| {
+        assert_eq!(name, "demo");
+        Ok(native_focus.get().then(|| fixtures::wallet("")))
+    });
+    tx.send((Ok(()), std::time::SystemTime::now())).unwrap();
+    let pending = app_frame(&mut app, &ctx, screen());
+    let show = test_ui::text_rect(&pending, "Show");
+    app_frame(&mut app, &ctx, click_label(&pending, "Show"));
+    assert!(app.revealed.pending());
+    assert!(app.revealed.phrase.is_empty());
+    active.set(true);
+    let shown = app_frame(&mut app, &ctx, screen());
+    test_ui::text_rect(&shown, "junk");
+    assert!(!app.revealed.pending());
+    assert!(
+        show.center()
+            .distance(test_ui::text_rect(&shown, "Hide").center())
+            < 0.5
+    );
+    app_frame(&mut app, &ctx, click_label(&shown, "Hide"));
+    assert!(app.revealed.phrase.is_empty());
+    test_ui::text_rect(&app_frame(&mut app, &ctx, screen()), "Show");
+}

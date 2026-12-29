@@ -4,12 +4,15 @@ use super::{
     secret_input::{SecretInput, set_cursor, show_secret_edit, track_secret_edit},
 };
 use crate::{
-    macos::Clipboard,
-    model::{MAX_SECRET_BYTES, Result, WalletError},
+    macos::{self, Clipboard, Vault},
+    model::{MAX_SECRET_BYTES, Result, StoredWallet, WalletError},
     theme,
 };
 use eframe::egui::{self, Id, TextBuffer, TextEdit};
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant, SystemTime},
+};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const REVEAL_DURATION: Duration = Duration::from_secs(60);
@@ -107,13 +110,83 @@ pub(super) fn backup_fields(
         });
 }
 
+type ReadWhenFocused = dyn Fn(&Vault, &str) -> Result<Option<StoredWallet>>;
+
+struct PendingReveal {
+    name: String,
+    reply: Option<Receiver<(Result<()>, SystemTime)>>,
+    deadline: SystemTime,
+    read: Box<ReadWhenFocused>,
+}
+
+impl PendingReveal {
+    fn poll(&mut self, vault: &Vault, name: &str, focused: bool) -> Result<Option<StoredWallet>> {
+        if name != self.name || SystemTime::now() >= self.deadline {
+            return Err(WalletError::Cancelled);
+        }
+        if let Some(rx) = &self.reply {
+            match rx.try_recv() {
+                Ok((result, when)) => {
+                    result?;
+                    self.reply = None;
+                    // Bound the handoff from the system prompt even if rendering paused.
+                    self.deadline = when + Duration::from_secs(2);
+                }
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Err(WalletError::Authentication),
+            }
+        }
+        if SystemTime::now() >= self.deadline {
+            return Err(WalletError::Cancelled);
+        }
+        if !focused {
+            return Ok(None);
+        }
+        let wallet = (self.read)(vault, name)?;
+        if SystemTime::now() >= self.deadline {
+            return Err(WalletError::Cancelled);
+        }
+        Ok(wallet)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PhraseReveal {
+    pending: Option<PendingReveal>,
     pub(super) phrase: Zeroizing<String>,
     pub(super) deadline: Option<Instant>,
 }
 
 impl PhraseReveal {
+    pub(super) fn begin(
+        &mut self,
+        name: &str,
+        reply: Receiver<(Result<()>, SystemTime)>,
+        read: impl Fn(&Vault, &str) -> Result<Option<StoredWallet>> + 'static,
+    ) {
+        self.clear();
+        self.pending = Some(PendingReveal {
+            name: name.to_owned(),
+            reply: Some(reply),
+            deadline: SystemTime::now() + REVEAL_DURATION,
+            read: Box::new(read),
+        });
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn advance(&mut self, vault: &Vault, name: &str, focused: bool) -> Result<()> {
+        if let Some(mut request) = self.pending.take() {
+            match request.poll(vault, name, focused)? {
+                Some(mut wallet) => self.show(std::mem::take(&mut wallet.mnemonic), Instant::now()),
+                None => self.pending = Some(request),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn show(&mut self, phrase: String, now: Instant) {
         self.clear();
         self.phrase = Zeroizing::new(phrase);
@@ -121,12 +194,14 @@ impl PhraseReveal {
     }
 
     pub(super) fn clear(&mut self) {
+        self.pending = None;
         self.phrase.zeroize();
         self.deadline = None;
     }
 
     pub(super) fn visible(&mut self, now: Instant, focused: bool) -> Option<&str> {
-        if !focused || self.deadline.is_none_or(|deadline| now >= deadline) {
+        let deadline = self.deadline?;
+        if !focused || now >= deadline {
             self.clear();
             return None;
         }
@@ -608,12 +683,37 @@ impl WalletApp {
         }
     }
 
+    fn reveal_wallet(&mut self, ctx: &egui::Context) -> Result<()> {
+        self.wipe_draft();
+        let name = self.name.complete()?;
+        self.secure_input.set(true)?;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let read = macos::authorize_phrase(name, move |result| {
+            let _ = tx.send((result, SystemTime::now()));
+            ctx.request_repaint();
+        })?;
+        self.revealed.begin(name, rx, read);
+        self.message.clear();
+        Ok(())
+    }
+
     pub(super) fn show_view_phrase(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         focused: bool,
     ) {
+        if self.revealed.pending()
+            && let Err(error) = self.revealed.advance(
+                &self.vault,
+                self.name.complete().unwrap_or_default(),
+                focused,
+            )
+        {
+            self.message = format!("Seed phrase not shown ({error}).");
+        }
+        let pending = self.revealed.pending();
         let now = Instant::now();
         let remaining = self.revealed.remaining(now);
         let phrase = self.revealed.visible(now, focused);
@@ -664,9 +764,15 @@ impl WalletApp {
             .clipboard
             .remaining(now)
             .filter(|_| self.copied == Some("Seed phrase"));
-        let action = phrase_actions(ui, shown, clipboard.is_some());
+        let action = ui
+            .add_enabled_ui(!pending, |ui| {
+                phrase_actions(ui, shown, clipboard.is_some())
+            })
+            .inner;
         if !self.message.is_empty() {
             theme::footnote_tinted(ui, &self.message, theme::palette(ui).danger_ink);
+        } else if pending {
+            theme::footnote(ui, "Waiting for macOS authentication and window focus…");
         } else if shown && !Clipboard::CAN_COPY_PHRASE {
             theme::footnote(ui, PREVIEW_BACKUP_NOTICE);
         } else if let Some(time) = clipboard {
@@ -691,7 +797,8 @@ impl WalletApp {
         );
         if show
             && focused
-            && let Err(error) = self.reveal_wallet()
+            && !pending
+            && let Err(error) = self.reveal_wallet(ctx)
         {
             self.message = format!("Seed phrase not shown ({error}).");
         }

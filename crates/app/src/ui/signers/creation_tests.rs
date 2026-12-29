@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{
-        ETH_DERIVATION_PATH, Result, SignerKey, StoredWallet, derive_signer,
+        ETH_DERIVATION_PATH, Result, SignerKey, derive_signer, fixtures,
         record::{Identity, Record},
     },
     signer::{CreationVault, parse_create},
@@ -47,12 +47,7 @@ impl CreationVault for FakeVault {
                 if self.stop == Some(WalletError::Authentication) {
                     return Err(WalletError::Authentication);
                 }
-                let public_fixture = StoredWallet {
-                    version: 1,
-                    mnemonic: "test test test test test test test test test test test junk".into(),
-                    passphrase: String::new(),
-                };
-                derive_signer(&public_fixture, request.curve, path)
+                derive_signer(&fixtures::wallet(""), request.curve, path)
             }
         }
     }

@@ -1272,7 +1272,7 @@ mod tests {
 
     #[test]
     fn find_routes_only_the_edits_after_the_shortcut_to_search() {
-        use egui::{ImeEvent::*, Modifiers};
+        use egui::ImeEvent::{Commit, Disabled};
 
         for composing in [false, true] {
             let mut name = theme::PublicInput::from("demo");
@@ -1291,19 +1291,13 @@ mod tests {
             draw(click, &mut name, &mut search);
 
             let mut input = screen();
-            input
-                .events
-                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            input.events.push(test_ui::shortcut(Key::A));
             if composing {
-                input
-                    .events
-                    .extend([Event::Ime(Enabled), Event::Ime(Preedit("candidate".into()))]);
+                input.events.extend(test_ui::ime_preedit("candidate"));
             } else {
                 input.events.push(Event::Text("alpha".into()));
             }
-            input
-                .events
-                .push(test_ui::key_event(Key::F, Modifiers::COMMAND));
+            input.events.push(test_ui::shortcut(Key::F));
             if composing {
                 input
                     .events
@@ -1319,7 +1313,7 @@ mod tests {
 
     #[test]
     fn search_keeps_its_marked_range_after_focusing_a_draft() {
-        use egui::{ImeEvent::*, Modifiers};
+        use egui::ImeEvent::{Commit, Disabled};
         let mut name = theme::PublicInput::from("demo");
         let mut search = String::from("prefix");
         let ctx = test_ui::context();
@@ -1332,11 +1326,8 @@ mod tests {
             })
         };
         draw(vec![]);
-        draw(vec![test_ui::key_event(Key::F, Modifiers::COMMAND)]);
-        let page = draw(vec![
-            Event::Ime(Enabled),
-            Event::Ime(Preedit("candidate".into())),
-        ]);
+        draw(vec![test_ui::shortcut(Key::F)]);
+        let page = draw(test_ui::ime_preedit("candidate").into());
         let mut click = egui::RawInput::default();
         test_ui::click(&mut click, test_ui::text_rect(&page, "demo").right_center());
         draw(click.events);
@@ -1351,8 +1342,6 @@ mod tests {
 
     #[test]
     fn clearing_search_resets_pending_composition() {
-        use egui::{Event, ImeEvent};
-
         let ctx = test_ui::context();
         let mut search = String::new();
         let screen = || test_ui::screen(240.0, 120.0);
@@ -1363,10 +1352,7 @@ mod tests {
         };
         let compose = |text: &str| {
             let mut input = screen();
-            input.events.extend([
-                Event::Ime(ImeEvent::Enabled),
-                Event::Ime(ImeEvent::Preedit(text.into())),
-            ]);
+            input.events.extend(test_ui::ime_preedit(text));
             input
         };
         let focus = || ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));

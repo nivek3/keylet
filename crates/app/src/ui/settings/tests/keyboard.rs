@@ -24,9 +24,8 @@ fn tabbing_away_and_back_cannot_save_the_previous_duration() {
             let mut raw = RawInput::default();
             test_ui::click(&mut raw, test_ui::text_rect(&out, field).center());
             form.draw(take(&mut raw.events));
-            let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
             raw.events.extend([
-                select(),
+                shortcut(Key::A),
                 Event::Text("15".into()),
                 test_ui::key_event(Key::Tab, leave),
             ]);
@@ -39,7 +38,7 @@ fn tabbing_away_and_back_cannot_save_the_previous_duration() {
             raw.events.extend(while_away.clone());
             raw.events.extend([
                 test_ui::key_event(Key::Tab, back),
-                select(),
+                shortcut(Key::A),
                 Event::Paste("x".repeat(2048)),
             ]);
             test_ui::press(&mut raw, Key::Backspace);
@@ -70,8 +69,8 @@ fn tabbing_across_presets_validates_the_destination_before_saving() {
         let (mut form, out) = minute_form();
         let mut raw = RawInput::default();
         test_ui::click(&mut raw, test_ui::text_rect(&out, "77").center());
-        let select = || test_ui::key_event(Key::A, Modifiers::COMMAND);
-        raw.events.extend([select(), Event::Text("15".into())]);
+        raw.events
+            .extend([shortcut(Key::A), Event::Text("15".into())]);
         // Two steps back and forward return to Node. Four forward
         // cross the three Signer presets to reach the second field.
         for step in 0..4 {
@@ -86,7 +85,7 @@ fn tabbing_across_presets_validates_the_destination_before_saving() {
             }
         }
         raw.events
-            .extend([select(), Event::Paste("x".repeat(2048))]);
+            .extend([shortcut(Key::A), Event::Paste("x".repeat(2048))]);
         test_ui::press(&mut raw, Key::Backspace);
         test_ui::click(&mut raw, test_ui::text_rect(&out, "Save").center());
         form.frame(raw, |saved| assert!(matches!(saved, Some(Err(_)))));
@@ -143,8 +142,7 @@ fn save_checks_edits_after_the_last_keyboard_preset() {
             test_ui::press(&mut raw, Key::Tab);
         }
         if let Some(text) = replacement {
-            raw.events
-                .push(test_ui::key_event(Key::A, Modifiers::COMMAND));
+            raw.events.push(shortcut(Key::A));
             raw.events.push(Event::Paste(text));
             test_ui::press(&mut raw, Key::Backspace);
         }
@@ -193,10 +191,8 @@ fn each_save_uses_the_draft_before_the_next_correction() {
         let (mut form, out) = minute_form();
         let mut raw = RawInput::default();
         test_ui::click(&mut raw, test_ui::text_rect(&out, "88").center());
-        raw.events.extend([
-            test_ui::key_event(Key::A, Modifiers::COMMAND),
-            Event::Paste(seed.into()),
-        ]);
+        raw.events
+            .extend([shortcut(Key::A), Event::Paste(seed.into())]);
         form.draw(take(&mut raw.events));
         for _ in 0..2 {
             test_ui::press(&mut raw, Key::Tab);

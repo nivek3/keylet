@@ -705,16 +705,24 @@ impl PendingWallet {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    const WORDS: &str = "test test test test test test test test test test test junk";
-    fn wallet(passphrase: &str) -> StoredWallet {
+pub(crate) mod fixtures {
+    use super::StoredWallet;
+
+    pub(crate) const WORDS: &str = "test test test test test test test test test test test junk";
+
+    pub(crate) fn wallet(passphrase: &str) -> StoredWallet {
         StoredWallet {
             version: 1,
             mnemonic: WORDS.into(),
             passphrase: passphrase.into(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{WORDS, wallet};
+    use super::*;
 
     #[test]
     fn address_copy_requires_a_matching_wallet_fingerprint_and_path() {
@@ -813,10 +821,7 @@ mod tests {
 
     #[test]
     fn remembered_accounts_are_rederived_not_copied() {
-        let stored: StoredWallet = serde_json::from_str(&format!(
-            r#"{{"version":1,"mnemonic":"{WORDS}","passphrase":""}}"#
-        ))
-        .unwrap();
+        let stored = wallet("");
         let saved = |curve, path: &str, address: &str| SavedAccount {
             curve,
             path: path.into(),

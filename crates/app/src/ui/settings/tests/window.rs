@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn settings_shows_the_build_at_minimum_window_size() {
+    let mut app = crate::ui::tests::test_app();
+    app.stage = Stage::Settings;
+    let ctx = test_ui::context();
+    let out = test_ui::padded_panel(&ctx, test_ui::screen(660., 440.), 0, |ui| {
+        app.wallet_browser(ui, &ctx, true);
+    });
+    for label in ["Settings", crate::BUILD_INFO, "Save"] {
+        assert!(fully_visible(&out, label), "{label}");
+    }
+}
+
+#[test]
 fn settings_errors_and_save_are_visible_at_minimum_window_size() {
     let check = |app: &mut WalletApp| {
         let ctx = test_ui::context();

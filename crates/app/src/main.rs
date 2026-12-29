@@ -18,6 +18,14 @@ use std::{
     os::fd::{AsFd, AsRawFd, FromRawFd},
 };
 
+const BUILD_INFO: &str = concat!(
+    "Keylet ",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("KEYLET_COMMIT"),
+    ")"
+);
+
 fn emit(value: &serde_json::Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, value).map_err(|_| WalletError::Transport)?;
@@ -182,6 +190,10 @@ fn main_impl() -> export::Result<()> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| WalletError::Input))
         .collect::<Result<Vec<_>>>()?;
+    if args == ["--version"] || args == ["-V"] {
+        println!("{BUILD_INFO}");
+        return Ok(());
+    }
     let vault = macos::Vault::new()?;
     if let Some(name) = export_name(&args)? {
         return export::run(vault, name.to_owned());

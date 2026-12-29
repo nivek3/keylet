@@ -542,6 +542,7 @@ impl WalletApp {
     }
 
     fn content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, focused: bool) {
+        let mut reveal_error = false;
         match self.stage {
             Stage::Welcome => self.show_welcome(ui),
             Stage::Wallets => self.wallet_detail(ui),
@@ -549,7 +550,7 @@ impl WalletApp {
             Stage::NewSigner => self.show_new_signer(ui, focused),
             Stage::DeleteSigner => self.show_delete_signer(ui, focused),
             Stage::Settings => self.show_settings(ui, ctx),
-            Stage::Details => self.show_details(ui),
+            Stage::Details => reveal_error = self.show_details(ui),
             Stage::Secrets => self.show_secrets(ui, ctx, focused),
             Stage::Reveal => self.show_reveal(ui, focused),
             Stage::Backup => self.show_backup(ui, ctx, focused),
@@ -571,13 +572,16 @@ impl WalletApp {
         {
             let p = theme::palette(ui);
             ui.add_space(12.0);
-            egui::Frame::new()
+            let error = egui::Frame::new()
                 .fill(p.danger_soft)
                 .corner_radius(8)
                 .inner_margin(12)
                 .show(ui, |ui| {
                     ui.colored_label(p.danger_ink, &self.message);
                 });
+            if reveal_error {
+                error.response.scroll_to_me(None);
+            }
         }
     }
 

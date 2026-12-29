@@ -26,9 +26,9 @@ fn back_to_details_keeps_only_the_no_passphrase_choice_until_a_new_import() {
     assert!(app.import.mnemonic.words().iter().all(|w| w.is_empty()));
     assert!(!app.import_blocked());
     let mut input = test_ui::screen(460., 670.);
-    let out = test_ui::panel(&ctx, input.clone(), |ui| app.show_details(ui));
+    let out = test_ui::panel(&ctx, input.clone(), |ui| app.content(ui, &ctx, true));
     test_ui::click(&mut input, test_ui::text_rect(&out, "Continue").center());
-    test_ui::panel(&ctx, input, |ui| app.show_details(ui));
+    test_ui::panel(&ctx, input, |ui| app.content(ui, &ctx, true));
     assert_eq!(app.stage, Stage::Secrets);
     app.import.mnemonic.paste(0, Some(WORDS)).unwrap();
     assert_eq!(app.prepare_wallet().unwrap().passphrase, "");

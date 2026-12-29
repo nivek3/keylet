@@ -15,6 +15,7 @@ use crate::{
 use eframe::egui::{self, Id, ViewportCommand};
 use std::ops::ControlFlow;
 use std::time::Instant;
+use wallet_crypto::{MAX_DERIVATION_PATH_LENGTH, MAX_WALLET_NAME_LENGTH};
 
 const MAX_IDENTIFIER_BYTES: usize = 127;
 const CREATE_STEPS: &[&str] = &["Setup", "Passphrase", "Backup", "Verify"];
@@ -260,7 +261,46 @@ impl WalletApp {
         }
     }
 
-    pub(super) fn show_details(&mut self, ui: &mut egui::Ui) {
+    fn request_error(&self) -> String {
+        let Ok(name) = self.name.complete() else {
+            return "Wallet name too long. Clear it or replace the entire name.".into();
+        };
+        if name.is_empty() {
+            return "Enter a wallet name, such as My-Wallet.".into();
+        }
+        if name.len() > MAX_WALLET_NAME_LENGTH {
+            return format!(
+                "Use up to {MAX_WALLET_NAME_LENGTH} ASCII characters for the wallet name."
+            );
+        }
+        if crate::model::validate_name(name).is_err() {
+            return "Start the wallet name with A–Z, a–z or 0–9. Dots, underscores and hyphens are allowed after that (no spaces).".into();
+        }
+
+        let prefix = if self.setup == WalletSetup::Create && !self.advanced_details {
+            "Open Advanced preview options. "
+        } else {
+            ""
+        };
+        let Ok(path) = self.path.complete() else {
+            return format!("{prefix}The path was cut short. Clear it or replace the entire path.");
+        };
+        if path.len() > MAX_DERIVATION_PATH_LENGTH {
+            return format!(
+                "{prefix}Use up to {MAX_DERIVATION_PATH_LENGTH} ASCII characters for the path."
+            );
+        }
+        let kind = match self.curve {
+            Curve::Secp256k1 => "an Ethereum BIP-44",
+            Curve::Ed25519 => "a fully hardened Solana",
+        };
+        let example = account_path(self.curve, 0);
+        format!("{prefix}Use {kind} path, such as {example}.")
+    }
+
+    /// Return true on each failed submission, even when the message is unchanged.
+    pub(super) fn show_details(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut submitted = false;
         theme::stepper(ui, self.setup_steps(), 0);
         let mut group = std::mem::take(&mut self.details_tabs);
         group.show(ui, |ui, tabs| {
@@ -314,19 +354,21 @@ impl WalletApp {
             if !tabs.submit(ui, "Continue") {
                 return ControlFlow::Continue(());
             }
-            let request = match self.request() {
-                Ok(request) => request,
-                Err(error) => {
-                    self.message = error.user_message().into();
-                    return ControlFlow::Continue(());
-                }
+            submitted = true;
+            let Ok(request) = self.request() else {
+                self.message = self.request_error();
+                return ControlFlow::Continue(());
             };
             if self.expected_identifier(&request).is_err() {
-                self.message = match self.curve {
-                    Curve::Secp256k1 => "Enter a 0x-prefixed Ethereum address or leave it blank.",
-                    Curve::Ed25519 => "Enter a 0x-prefixed Ed25519 public key or leave it blank.",
-                }
-                .into();
+                let field = match self.curve {
+                    Curve::Secp256k1 => "Ethereum address",
+                    Curve::Ed25519 => "Ed25519 public key",
+                };
+                self.message = if self.expected.complete().is_err() {
+                    format!("The {field} was cut short. Clear it or replace the entire value.")
+                } else {
+                    format!("Enter a 0x-prefixed {field} or leave it blank.")
+                };
             } else {
                 self.message.clear();
                 self.stage = Stage::Secrets;
@@ -335,6 +377,7 @@ impl WalletApp {
             ControlFlow::Continue(())
         });
         self.details_tabs = group;
+        submitted && self.stage == Stage::Details
     }
 
     fn path_hint(&self, ui: &mut egui::Ui) {

@@ -1046,6 +1046,33 @@ mod tests {
     }
 
     #[test]
+    fn pasting_a_cached_address_selects_its_wallet_but_not_its_account() {
+        let ctx = test_ui::context();
+        let mut app = super::super::tests::test_app();
+        let address = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+        app.wallets = vec![
+            WalletSummary::named("alpha".into()),
+            WalletSummary {
+                ethereum_address: Some("eth0".into()),
+                ethereum_accounts: vec!["eth0".into(), address.into()],
+                ..WalletSummary::named("beta".into())
+            },
+        ];
+        ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_SEARCH), true));
+        let mut draw = |events| {
+            let mut input = test_ui::screen(660., 440.);
+            input.events = events;
+            test_ui::panel(&ctx, input, |ui| app.wallet_browser(ui, &ctx, true))
+        };
+        draw(vec![]);
+        let output = draw(vec![Event::Paste(address.into())]);
+        test_ui::text_rect(&output, "beta");
+        assert!(!test_ui::labels(&output).any(|label| label == "alpha"));
+        let account = app.account_view.selection().unwrap();
+        assert!(account.snippet(Sdk::Node).contains("index: 0"));
+    }
+
+    #[test]
     fn search_keeps_its_position_and_the_whole_field_clickable() {
         for width in [144.0, 320.0] {
             let ctx = test_ui::context();

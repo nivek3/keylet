@@ -160,10 +160,10 @@ pub struct WalletSummary {
 }
 
 /// Match public display fields without allocating lowercase copies for every row.
-fn matches_query(query: &str, fields: &[&str]) -> bool {
+fn matches_query<'a>(query: &str, fields: impl IntoIterator<Item = &'a str>) -> bool {
     let query = query.trim().as_bytes();
     query.is_empty()
-        || fields.iter().any(|field| {
+        || fields.into_iter().any(|field| {
             field
                 .as_bytes()
                 .windows(query.len())
@@ -370,14 +370,13 @@ impl WalletSummary {
     }
 
     pub fn matches(&self, query: &str) -> bool {
-        matches_query(
-            query,
-            &[
-                self.name.as_str(),
-                self.ethereum_address.as_deref().unwrap_or(""),
-                self.solana_address.as_deref().unwrap_or(""),
-            ],
-        )
+        let fields = std::iter::once(&self.name)
+            .chain(&self.ethereum_address)
+            .chain(&self.solana_address)
+            .chain(&self.ethereum_accounts)
+            .chain(&self.solana_accounts)
+            .chain(self.saved_accounts.iter().map(|saved| &saved.address));
+        matches_query(query, fields.map(String::as_str))
     }
 }
 
@@ -607,7 +606,7 @@ impl SignerSummary {
         };
         matches_query(
             query,
-            &[
+            [
                 self.name.as_str(),
                 curve,
                 self.public_key.as_deref().unwrap_or(""),
@@ -790,6 +789,26 @@ mod tests {
                 .validate_identifier(&format!("0x{}\n", "0".repeat(64)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wallet_search_includes_cached_and_remembered_addresses_but_not_paths() {
+        let mut summary = WalletSummary {
+            ethereum_address: Some("eth0".into()),
+            solana_address: Some("sol0".into()),
+            ..WalletSummary::named("public-test".into())
+        };
+        assert!(summary.matches("eth0"));
+        assert!(summary.matches("sol0"));
+
+        summary.ethereum_accounts = vec!["eth0".into(), "eth1".into()];
+        summary.solana_accounts = vec!["sol0".into(), "sol1".into()];
+        let path = "m/44'/501'/42'/0'";
+        summary.remember(Curve::Ed25519, path, "sol42");
+        assert!(summary.matches(" TH1 "));
+        assert!(summary.matches("sol1"));
+        assert!(summary.matches("sol42"));
+        assert!(!summary.matches(path));
     }
 
     #[test]

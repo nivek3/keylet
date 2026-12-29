@@ -338,27 +338,6 @@ impl WalletApp {
         self.deletion = None;
     }
 
-    fn reveal_wallet(&mut self) -> Result<()> {
-        self.wipe_draft();
-        let name = self.name.complete()?;
-        self.secure_input.set(true)?;
-        let context = macos::AuthContext::new(
-            &format!("show the seed phrase for wallet \"{name}\""),
-            false,
-        );
-        let mut wallet = match self.vault.read(name, &context) {
-            Ok(wallet) => wallet,
-            Err(error) => {
-                let _ = self.secure_input.set(false);
-                return Err(error);
-            }
-        };
-        self.revealed
-            .show(std::mem::take(&mut wallet.mnemonic), Instant::now());
-        self.message.clear();
-        Ok(())
-    }
-
     fn navigate_back(&mut self, destination: Stage) {
         match destination {
             Stage::Wallets => return self.show_wallets(),
@@ -731,7 +710,8 @@ impl eframe::App for WalletApp {
             self.revealed.clear();
         }
         let phrase_visible = self.revealed.visible(now, focused).is_some();
-        let contains_secrets = phrase_visible
+        let contains_secrets = self.revealed.pending()
+            || phrase_visible
             || self.importing_signer()
             || matches!(
                 self.stage,

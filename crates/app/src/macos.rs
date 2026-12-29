@@ -217,6 +217,53 @@ impl AuthContext {
     }
 }
 
+/// Bind the owner check and the later Keychain read to the same foreground window.
+/// The callback carries only the authentication outcome, never the wallet.
+pub(crate) fn authorize_phrase(
+    name: &str,
+    reply: impl Fn(Result<()>) + Send + Sync + 'static,
+) -> Result<impl Fn(&Vault, &str) -> Result<Option<StoredWallet>> + 'static> {
+    let mtm = MainThreadMarker::new().ok_or(WalletError::Configuration)?;
+    let app = NSApplication::sharedApplication(mtm);
+    let window = app.keyWindow().ok_or(WalletError::Cancelled)?;
+    let focused = move || {
+        let key = app.keyWindow();
+        if app.isHidden()
+            || !window.isVisible()
+            || window.isMiniaturized()
+            || key.as_deref().is_some_and(|other| other != &*window)
+        {
+            return Err(WalletError::Cancelled);
+        }
+        Ok(app.isActive() && window.isKeyWindow() && key.is_some())
+    };
+    if !focused()? {
+        return Err(WalletError::Cancelled);
+    }
+    let reason = format!("show the seed phrase for wallet \"{name}\"");
+    let context = AuthContext::new(&reason, false);
+    context.evaluate_owner(&reason, move |success, no_error, code| {
+        reply(match (success, no_error, code) {
+            (true, true, 0) => Ok(()),
+            (false, false, -2 | -4 | -9) => Err(WalletError::Cancelled),
+            _ => Err(WalletError::Authentication),
+        });
+    });
+    Ok(move |vault: &Vault, name: &str| {
+        if !focused()? {
+            return Ok(None);
+        }
+        // SAFETY: this request owns the context and the owner check has completed.
+        // The read must not open another prompt after the focus check.
+        unsafe { context.0.setInteractionNotAllowed(true) };
+        let wallet = vault.read(name, &context)?;
+        if !focused()? {
+            return Err(WalletError::Cancelled);
+        }
+        Ok(Some(wallet))
+    })
+}
+
 impl Drop for AuthContext {
     fn drop(&mut self) {
         // SAFETY: invalidating a context this wrapper owns is always valid; later evaluations fail instead of prompting.
